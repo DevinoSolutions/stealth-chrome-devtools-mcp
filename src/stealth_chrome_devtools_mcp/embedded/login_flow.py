@@ -12,7 +12,8 @@ OUTCOME, never a credential: ``logged_in``, ``already_logged_in``, ``needs_totp`
    (``background=True``), marked internal and sealed. It is never adopted by
    ``tab_binding``, so the network interceptor and dynamic hooks never arm it;
 3. navigate to the entry's ``login_url`` and wait up to :data:`FIELD_WAIT_S` for a
-   field (:mod:`login_form`);
+   field (:mod:`login_form`); an entry with no ``login_url`` (T-22231) opens its
+   site's home page and finds the form itself (:func:`_discover`);
 4. before EACH field, re-read that frame's URL from the browser (not from page
    script) and require :func:`origin_allowed`; a page that fails it gets nothing
    typed and the call raises;
@@ -42,7 +43,7 @@ import contextvars
 import time
 import urllib.parse
 from collections.abc import Callable
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple
 
 from nodriver import cdp
 
@@ -57,9 +58,11 @@ from stealth_chrome_devtools_mcp.embedded import (
     tab_open,
     text_entry,
     vault_crypto,
+    vault_site,
     vault_store,
     window_sizing,
 )
+from stealth_chrome_devtools_mcp.embedded.click_target import InputSent, synthetic_click
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.embedded.tool_errors import (
     ToolError,
@@ -77,6 +80,11 @@ if TYPE_CHECKING:
 FORBIDDEN_FLAGS = browser_trust.FORBIDDEN_FLAGS
 
 FIELD_WAIT_S = 15.0
+#: How many sign-in links or buttons a site's home page is followed through to a form,
+#: and how long each page is given to show a form or a link (the longest the whole
+#: walk can take is about 4 x 8 s, inside :data:`LOGIN_BUDGET_S` with the typing).
+DISCOVER_HOPS = 3
+DISCOVER_WAIT_S = 8.0
 OUTCOME_WAIT_S = 15.0
 #: The longest a whole login (open the tab, type, read the outcome) may take; a
 #: two-step login with every wait spent is about 70 s.
@@ -575,18 +583,137 @@ async def _wait_for(
 # ---------------------------------------------------------------- the login
 
 
-async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
-    hosts = [str(host) for host in cast("list[object]", entry["hosts"])]
-    _at("loading the login page")
-    navigated = await tab.send(cdp.page.navigate(str(entry["login_url"])))
-    if len(navigated) > 2 and navigated[2]:  # noqa: PLR2004  PERMANENT(errorText of Page.navigate)
-        # Chrome's own net error name (``net::ERR_...``): never page content.
-        return "needs_user", f"the login page could not be loaded ({navigated[2]})"
+class _Found(NamedTuple):
+    """The page showing a sign-in form: its probe, its URL, and the URL a later
+    visit (:func:`_confirm`) goes back to, which is where the form was found."""
 
-    _at("waiting for the login form")
-    state, url = await _wait_for(tab, FIELD_WAIT_S, _has_form)
-    if not _has_form(state, url):
-        return await _no_form(tab, hosts, str(entry["login_url"]), url)
+    state: dict[str, bool]
+    url: str
+    form_url: str
+
+
+async def _navigate(tab: Tab, url: str) -> str | None:
+    """Load ``url`` in the sealed tab: ``None``, or Chrome's own net error name
+    (``net::ERR_...``, never page content) when it could not be loaded."""
+    navigated = await tab.send(cdp.page.navigate(url))
+    if len(navigated) > 2 and navigated[2]:  # noqa: PLR2004  PERMANENT(errorText of Page.navigate)
+        return str(navigated[2])
+    return None
+
+
+async def _find_form(
+    tab: Tab, entry: dict[str, object], hosts: list[str]
+) -> _Found | tuple[str, str]:
+    """The page that shows the sign-in form, or the outcome that ends the login.
+
+    Most specific first. An entry's own ``login_url`` is opened first, exactly as it
+    always was. When it shows no form AND its site's home page may be typed on by the
+    entry's own host list (no entry is widened), the home page is tried next
+    (:func:`_discover`), so a sign-in page that moved is found again; if that finds
+    nothing the login URL's own outcome stands. An entry with no ``login_url`` goes
+    straight to discovery, and fails with a ``ToolError`` that names the site and
+    says how to give the page."""
+    login_url = entry.get("login_url")
+    stopped: tuple[str, str] | None = None
+    if login_url is not None:
+        _at("loading the login page")
+        error = await _navigate(tab, str(login_url))
+        if error:
+            return "needs_user", f"the login page could not be loaded ({error})"
+        _at("waiting for the login form")
+        state, url = await _wait_for(tab, FIELD_WAIT_S, _has_form)
+        if _has_form(state, url):
+            return _Found(state, url, str(login_url))
+        stopped = await _no_form(tab, hosts, str(login_url), url)
+        if stopped[0] != "needs_user" or not origin_allowed(
+            f"https://{entry['site']}/", hosts
+        ):
+            return stopped
+    found = await _discover(tab, str(entry["site"]), hosts)
+    if isinstance(found, _Found):
+        return found
+    if stopped is not None:
+        return stopped
+    raise ToolError(
+        f"no sign-in form was found on {entry['site']} ({found}); a person can give "
+        "the sign-in page with `stealthy login edit LABEL --login-url https://...`"
+    )
+
+
+async def _discover(tab: Tab, site: str, hosts: list[str]) -> _Found | str:
+    """Open ``https://<site>/`` and walk to a sign-in form: the form the page shows,
+    else the likeliest sign-in link or button (:func:`login_form.rank_links`), at most
+    :data:`DISCOVER_HOPS` times. A link is followed only when its target passes the
+    host gate, and a page that is off the gate is never read. Returns the page with
+    the form, or why none was found (a sentence, never page content)."""
+    _at("loading the site's home page")
+    error = await _navigate(tab, f"https://{site}/")
+    if error:
+        return f"the home page could not be loaded ({error})"
+    followed: set[str] = set()
+    for _hop in range(DISCOVER_HOPS + 1):
+        step = await _form_or_link(tab, hosts, followed)
+        if not isinstance(step, dict):
+            return step
+        if len(followed) == DISCOVER_HOPS:
+            break
+        followed.add(_key(step))
+        _at("following a sign-in link")
+        await _follow(tab, step)
+    return f"no sign-in form was reached within {DISCOVER_HOPS} steps"
+
+
+def _key(record: dict[str, object]) -> str:
+    """What identifies a link or button across polls: its target, else its text."""
+    return str(record.get("href") or record.get("text"))
+
+
+async def _form_or_link(
+    tab: Tab, hosts: list[str], followed: set[str]
+) -> _Found | dict[str, object] | str:
+    """Poll the page for up to :data:`DISCOVER_WAIT_S`: its form (a :class:`_Found`),
+    else the likeliest not-yet-followed sign-in link, else why there is neither."""
+    _at("looking for the sign-in form or link")
+    deadline = time.monotonic() + DISCOVER_WAIT_S
+    while True:
+        state = await login_form.probe(tab)
+        url, _loader = await _main(tab)
+        if _has_form(state, url):
+            return _Found(state, url, url)
+        if not origin_allowed(url, hosts):
+            return "the page moved to a host outside the site"
+        ranked = login_form.rank_links(
+            await login_form.link_records(tab), lambda href: origin_allowed(href, hosts)
+        )
+        fresh = [record for record in ranked if _key(record) not in followed]
+        if fresh:
+            return fresh[0]
+        if time.monotonic() >= deadline:
+            return "no sign-in form, link or button was found"
+        await asyncio.sleep(POLL_S)
+
+
+async def _follow(tab: Tab, record: dict[str, object]) -> None:
+    """Take one step toward a form: navigate to an anchor's (already gated) target,
+    else press the control, through the one synthetic click the click tool uses."""
+    href = str(record.get("href") or "")
+    if urllib.parse.urlsplit(href).scheme in ("http", "https"):
+        await _navigate(tab, href)
+        return
+    element = await login_form.link_element(tab, record)
+    if element is not None:
+        await synthetic_click(element, "a sign-in control", InputSent())
+
+
+async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
+    try:
+        hosts = vault_site.hosts_of(entry)
+    except vault_site.SiteError as exc:  # a vault edited by hand: nothing is typed
+        raise ToolError(f"this login's site cannot limit a password: {exc}") from None
+    found = await _find_form(tab, entry, hosts)
+    if not isinstance(found, _Found):
+        return found
+    state, _url, form_url = found
     if state["otp"] and not (state["username"] or state["password"]):
         return _TOTP
     if state["username"]:
@@ -596,7 +723,7 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
             stopped = await _after_username(tab, hosts)
             if stopped is not None:
                 return stopped
-    return await _password_step(tab, entry, hosts)
+    return await _password_step(tab, entry, hosts, form_url)
 
 
 _TOTP = ("needs_totp", "a one-time code is being asked for")
@@ -634,7 +761,7 @@ class _Baseline(NamedTuple):
 
 
 async def _password_step(
-    tab: Tab, entry: dict[str, object], hosts: list[str]
+    tab: Tab, entry: dict[str, object], hosts: list[str], form_url: str
 ) -> tuple[str, str]:
     took = await _type_into(tab, "password", entry["password"], hosts)
     _at("reading the form after the password was typed")
@@ -644,7 +771,7 @@ async def _password_step(
     url, before = await _main(tab)
     urls = login_evidence.urls_for(hosts, url)
     marks = await login_evidence.session_marks(tab, urls)
-    baseline = _Baseline(urls, marks, str(entry["login_url"]), bool(typed.get("error")))
+    baseline = _Baseline(urls, marks, form_url, bool(typed.get("error")))
     _at("pressing Enter after the password")
     await text_entry.press_enter(tab)
     _at("waiting for the page's answer")
@@ -825,8 +952,7 @@ async def _confirm(tab: Tab, hosts: list[str], login_url: str) -> tuple[str, str
     """A cookie appeared: visit the login page again. A site that took the sign-in
     sends the person on; one that shows its form again did not (or cannot be told,
     and then the answer is ``needs_user``, never a guessed ``logged_in``)."""
-    navigated = await tab.send(cdp.page.navigate(login_url))
-    if len(navigated) > 2 and navigated[2]:  # noqa: PLR2004  PERMANENT(errorText of Page.navigate)
+    if await _navigate(tab, login_url):
         return "needs_user", "a cookie was set but the login page could not be checked"
     state, url = await _wait_for(
         tab,

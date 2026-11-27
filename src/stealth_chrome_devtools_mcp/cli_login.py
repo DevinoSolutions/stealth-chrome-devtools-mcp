@@ -48,7 +48,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
-from stealth_chrome_devtools_mcp import cli_login_device
+from stealth_chrome_devtools_mcp import cli_login_device, cli_login_site
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -125,9 +125,23 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     verb("init", "create the vault (asks for a new passphrase twice)")
 
     add = verb("add", "add a login; the password is asked for at a hidden prompt")
-    add.epilog = "Whatever is left out is asked for when this runs at a terminal."
+    add.epilog = (
+        "Whatever is left out is asked for when this runs at a terminal. "
+        "`add amazon.ca` needs only the username and password: the label is the "
+        "site's name (amazon), the sign-in form is found on the site, and the "
+        "password is typed only on amazon.ca and its subdomains."
+    )
     add.add_argument(
-        "label", nargs="?", help="a-z, 0-9 and '-'; what agents call it by"
+        "label",
+        nargs="?",
+        help="a site (amazon.ca), a sign-in page (https://...) or a label (a-z, 0-9 "
+        "and '-'; what agents call it by)",
+    )
+    add.add_argument(
+        "--label",
+        dest="named_label",
+        metavar="NAME",
+        help="the label, when the first word is a site or a page",
     )
     add.add_argument("--site", help="the site this login is for")
     kind = add.add_mutually_exclusive_group()
@@ -690,93 +704,6 @@ def _cmd_destroy(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _check_add(args: argparse.Namespace) -> None:
-    """Refuse a flag that does not fit the kind BEFORE asking for a passphrase."""
-    if args.via:
-        stray = [
-            flag
-            for flag, given in (
-                ("--host", args.host),
-                ("--user", args.user),
-                ("--show-username", args.show_username),
-                ("--password-stdin", args.password_stdin),
-            )
-            if given
-        ]
-        if stray:
-            raise _RefusedError(
-                f"{', '.join(stray)} do not apply to a --via login", code=2
-            )
-    elif args.allow_consent:
-        raise _RefusedError("--allow-consent applies to a --via login", code=2)
-    elif args.password_stdin and not args.user:
-        raise _RefusedError("--password-stdin reads stdin, so give --user", code=2)
-
-
-def _ask_add(args: argparse.Namespace) -> None:
-    """Ask for what an ``add`` was not given: its label, its site, how it signs
-    in (an empty sign-in page means through another login) and its username.
-    Every visible question comes before the first hidden one."""
-    kind_known = bool(args.login_url or args.via)
-    if kind_known:
-        _check_add(args)  # what the flags alone decide, before any question
-    later = [] if kind_known else ["--login-url or --via"]
-    if args.login_url and not args.user:
-        later.append("--user")
-    _fill(
-        args,
-        {
-            "label": ("LABEL", "label (a-z, 0-9 and '-'; what agents call it by)"),
-            "site": ("--site", "site this login is for (example.com)"),
-        },
-        also=later,
-    )
-    if not kind_known:
-        args.login_url = _ask(
-            "login_url",
-            "--login-url or --via",
-            "sign-in page, https://... (empty: sign in through another login)",
-            optional=True,
-        )
-        if not args.login_url:
-            _fill(args, {"via": ("--via", "label of the login to sign in through")})
-    _check_add(args)
-    if not args.via:
-        _fill(args, {"user": ("--user", "username")})
-
-
-def _cmd_add(args: argparse.Namespace) -> int:
-    _ask_add(args)
-    header, key, entries = _open()
-    if args.label in entries:
-        raise _RefusedError(
-            f"{args.label!r} already exists; `stealthy login edit` changes it"
-        )
-    if args.via:
-        entries[args.label] = {
-            "kind": "provider",
-            "site": args.site,
-            "via": args.via,
-            "allow_consent": args.allow_consent,
-        }
-    else:
-        host = urllib.parse.urlsplit(args.login_url).hostname
-        entries[args.label] = {
-            "kind": "password",
-            "site": args.site,
-            "login_url": args.login_url,
-            "hosts": [h.lower() for h in args.host] or ([host] if host else []),
-            "username": args.user,
-            "password": _password(args),
-            "show_username": args.show_username,
-            "frozen": None,
-        }
-    _write(header, key, entries)
-    _reload_backend(key)
-    print(f"added {args.label}")
-    return 0
-
-
 def _row(label: str, entry: dict[str, object], usernames: bool) -> str:
     kind = entry.get("kind")
     if kind == "provider":
@@ -784,7 +711,7 @@ def _row(label: str, entry: dict[str, object], usernames: bool) -> str:
     else:
         hosts = entry.get("hosts")
         names = [str(host) for host in hosts] if isinstance(hosts, list) else []
-        detail = f"hosts {','.join(names)}"
+        detail = f"hosts {','.join(names)}" if names else "any page of the site"
         if usernames:
             detail += f"  user {entry.get('username')}"
     state = f"FROZEN {entry['frozen']}" if entry.get("frozen") else "ok"
@@ -836,6 +763,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     entry.update(
         {field: value for field, value in changes.items() if value is not None}
     )
+    if args.login_url and "hosts" not in entry:  # a site-only login given a page
+        entry["hosts"] = [urllib.parse.urlsplit(args.login_url).hostname]
     if args.password or args.password_stdin:
         entry["password"] = _password(args)
     if not provider:
@@ -962,7 +891,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
 
 _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "init": _cmd_init,
-    "add": _cmd_add,
+    "add": cli_login_site.cmd_add,
     "list": _cmd_list,
     "edit": _cmd_edit,
     "remove": _cmd_remove,

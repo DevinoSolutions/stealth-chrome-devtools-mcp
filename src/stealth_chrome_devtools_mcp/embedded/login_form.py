@@ -21,6 +21,15 @@ decoy password field a page plants is not "the" password field.
 
 A one-time-code field is never also reported as the username.
 
+**Finding the way to a form** (T-22231). A login that names only its site opens the
+site's home page, and when no form is showing there it follows the likeliest sign-in
+link or button. :func:`link_records` reads the visible links and buttons of the top
+document (text, ``aria-label``, ``title`` and the browser-resolved ``href``, nothing
+else), :func:`rank_links` orders them by how much they look like "sign in" (a few
+languages; "sign out" and "sign in with Google" never count, "sign up" counts against),
+and :func:`link_element` hands back the one to click. Which of them may be FOLLOWED is
+the caller's host gate, passed in as ``allowed``.
+
 **Where.** The top document and its DIRECT child frames, top first (a login widget
 in one iframe is common; a frame inside a frame is not a login form a vault should
 type into). A child frame that Chrome serves from another process answers nothing
@@ -33,6 +42,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import re
 from typing import TYPE_CHECKING
 
 from nodriver import cdp
@@ -43,6 +54,8 @@ from stealth_chrome_devtools_mcp.embedded import page_natives
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from nodriver import Tab
     from nodriver.core.element import Element
 
@@ -134,6 +147,48 @@ _ACTION_JS = """const form = (target) => {
     return fallback && fallback.hasAttribute('formaction')
         ? fallback.formAction : target.form.action;
 };"""
+
+
+#: The controls a person would press to reach a sign-in form, in document order, as the
+#: browser's own isolated world sees them. ``reach`` is shared by both scripts below.
+_REACH_JS = """
+const reach = Array.from(document.querySelectorAll(
+    'a[href], button, [role=button], [role=link], '
+    + 'input[type=submit], input[type=button]'
+)).filter(visible).slice(0, 200);
+const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+const textOf = (el) => clean(el.innerText || el.value);
+"""
+
+#: Answers a list of ``{"index", "text", "label", "title", "href"}``; ``href`` is the
+#: resolved target of an anchor, ``null`` for anything else.
+LINKS_JS = (
+    "(() => {"
+    + _LIB_JS
+    + _REACH_JS
+    + """
+    return reach.map((el, index) => ({
+        index,
+        text: textOf(el),
+        label: clean(el.getAttribute('aria-label')),
+        title: clean(el.getAttribute('title')),
+        href: el.localName === 'a' && typeof el.href === 'string' ? el.href : null,
+    }));
+})()"""
+)
+
+
+def _find_link_js(record: dict[str, object]) -> str:
+    """The control a :data:`LINKS_JS` record described, or ``null`` when the page
+    changed under it (the same index must still carry the same text)."""
+    index, text = int(str(record["index"])), json.dumps(str(record["text"]))
+    return (
+        "(() => {"
+        + _LIB_JS
+        + _REACH_JS
+        + f"const el = reach[{index}]; return el && textOf(el) === {text} ? el : null;"
+        + "})()"
+    )
 
 
 def _find_js(kind: str) -> str:
@@ -249,6 +304,109 @@ async def find_field(tab: Tab, kind: str) -> tuple[Element, str] | None:
     return None
 
 
+async def link_records(tab: Tab) -> list[dict[str, object]]:
+    """What the top document offers to press (see :data:`LINKS_JS`); empty when the
+    page has no world to ask (it is navigating)."""
+    top = (await _frame_ids(tab))[0]
+    result = await _evaluate(tab, top, LINKS_JS, by_value=True)
+    rows = None if result is None else result.value
+    return (
+        [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+    )
+
+
+async def link_element(tab: Tab, record: dict[str, object]) -> Element | None:
+    """The control ``record`` (from :func:`link_records`) described, or ``None``."""
+    top = (await _frame_ids(tab))[0]
+    result = await _evaluate(tab, top, _find_link_js(record), by_value=False)
+    if result is None or result.object_id is None or result.subtype == "null":
+        return None
+    node = await tab.send(cdp.dom.describe_node(object_id=result.object_id))
+    return nodriver_element.create(node, tab)
+
+
+_SIGN_IN = re.compile(
+    r"\b(sign[\s-]?in|log[\s-]?in|logon|se connecter|connexion|identifiez-vous|"
+    r"ouvrir une session|iniciar sesi[oó]n|inicia sesi[oó]n|acceder|ingresar|entrar|"
+    r"iniciar sess[aã]o|anmelden|einloggen|anmeldung|accedi|accesso|inloggen|"
+    r"aanmelden)\b",
+    re.IGNORECASE,
+)
+_ACCOUNT = re.compile(r"\b(account|compte|cuenta|konto|conta)\b", re.IGNORECASE)
+#: Never a way in: leaving, or signing in elsewhere (a button for another provider).
+_NOT_A_WAY_IN = re.compile(
+    r"sign[\s-]?out|log[\s-]?out|d[ée]connexion|cerrar sesi[oó]n|abmelden|"
+    r"(sign|log)[\s-]?in (with|using)|continue (with|using)|"
+    r"(avec|con|mit) (google|apple|facebook|microsoft|github)",
+    re.IGNORECASE,
+)
+#: A way to join, not to enter: it lowers a score, it does not cancel a "sign in".
+_JOIN = re.compile(
+    r"sign[\s-]?up|register|create (an )?account|subscribe|newsletter|forgot|"
+    r"inscri|cr[ée]er un compte|registrar|crear cuenta|registrieren",
+    re.IGNORECASE,
+)
+_HREF_SIGN_IN = re.compile(
+    r"sign[-_]?in|log[-_]?in|logon|connexion|/session/new", re.IGNORECASE
+)
+_HREF_ACCOUNT = re.compile(r"/accounts?\b|/auth\b", re.IGNORECASE)
+_SHORT = 24
+_SCORES = {
+    "text": 100,
+    "short": 10,
+    "label": 90,
+    "href": 60,
+    "account": 20,
+    "join": -40,
+}
+
+
+def _score(record: dict[str, object]) -> int:
+    text, label, title = (
+        str(record.get(field) or "") for field in ("text", "label", "title")
+    )
+    hint, everything = f"{label} {title}", f"{text} {label} {title}"
+    if _NOT_A_WAY_IN.search(everything):
+        return 0
+    score = 0
+    if _SIGN_IN.search(text):
+        score += _SCORES["text"] + (_SCORES["short"] if len(text) <= _SHORT else 0)
+    if _SIGN_IN.search(hint):
+        score += _SCORES["label"]
+    elif _ACCOUNT.search(everything):
+        score += _SCORES["account"]
+    href = str(record.get("href") or "")
+    if _HREF_SIGN_IN.search(href):
+        score += _SCORES["href"]
+    elif _HREF_ACCOUNT.search(href):
+        score += _SCORES["account"] // 2
+    if score and _JOIN.search(everything):
+        score += _SCORES["join"]
+    return score
+
+
+def rank_links(
+    records: list[dict[str, object]], allowed: Callable[[str], bool]
+) -> list[dict[str, object]]:
+    """The records that look like a way to a sign-in form, likeliest first (ties in
+    document order). An anchor is kept only when its target passes ``allowed`` (the
+    caller's host gate); a ``javascript:`` anchor has no target and is kept like a
+    button, since pressing it cannot leave the page."""
+
+    def reachable(record: dict[str, object]) -> bool:
+        href = record.get("href")
+        if not isinstance(href, str) or not href:
+            return True
+        return href.lower().startswith("javascript:") or allowed(href)
+
+    scored = [(_score(record), record) for record in records if reachable(record)]
+    ranked = sorted(
+        (pair for pair in scored if pair[0] > 0),
+        key=lambda pair: (-pair[0], int(str(pair[1].get("index", 0)))),
+    )
+    return [record for _points, record in ranked]
+
+
 async def form_action(tab: Tab, kind: str, frame_id: str) -> str | None:
     """Where the form around the visible ``kind`` field of ``frame_id`` submits to,
     as an absolute URL the browser resolved, or ``None`` when that field is in no
@@ -318,6 +476,9 @@ __all__ = [
     "find_field",
     "form_action",
     "holds",
+    "link_element",
+    "link_records",
     "probe",
+    "rank_links",
     "wait_for_frame",
 ]

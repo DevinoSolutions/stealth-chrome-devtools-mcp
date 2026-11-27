@@ -13,6 +13,13 @@ passes.
                              "username", "password", "show_username", "frozen"},
                  "<label>": {"kind": "provider", "site", "via", "allow_consent"}}}
 
+A password entry may leave out ``login_url`` and ``hosts`` (T-22231): it then names
+only its ``site``, the backend finds the sign-in form itself, and the password may be
+typed on that site and its subdomains (:mod:`vault_site`). The file format is the
+same; a backend older than that feature still opens the vault and lists such an entry,
+but its ``login`` of it fails with "unexpected" (it reads ``hosts``), and its CLI
+refuses every write to the vault, naming the entry, until it is upgraded.
+
 **What this module hands out.** Never a password as text: :func:`entry` wraps it
 in :class:`secret_registry.Secret`; :func:`public_entries` (what ``list_logins``
 shows a model) has no ``password`` key and has a ``username`` only for an entry
@@ -48,6 +55,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     secret_registry,
     vault_crypto,
     vault_mode,
+    vault_site,
 )
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 from stealth_chrome_devtools_mcp.settings import get_settings
@@ -60,10 +68,7 @@ AUDIT_PATH = backend_registry.STATE_DIR / "vault-audit.jsonl"
 LOOPBACK_HOST = "127.0.0.1"
 
 _LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
-_HOST_RE = re.compile(
-    r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-    r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*"
-)
+_HOST_RE = vault_site.HOST_RE
 _KINDS = ("password", "provider")
 _AUDIT_KEYS = ("label", "instance", "caller", "outcome")
 
@@ -137,6 +142,9 @@ def _check_flags(label: str, entry: Entry) -> None:
 def _validate_password_entry(label: str, entry: Entry) -> None:
     _require_text(label, entry, "username")
     _require_text(label, entry, "password")
+    if entry.get("login_url") is None:
+        _validate_site_entry(label, entry)
+        return
     host = _login_url_host(entry.get("login_url"))
     if host is None:
         raise _fail(
@@ -157,6 +165,15 @@ def _validate_password_entry(label: str, entry: Entry) -> None:
         )
     if host not in hosts:
         raise _fail(label, f"hosts must include the login URL's host {host}")
+
+
+def _validate_site_entry(label: str, entry: Entry) -> None:
+    """A password entry with no sign-in URL: its site decides where it is typed."""
+    if "hosts" in entry:
+        raise _fail(label, "hosts apply only to a login that has a login_url")
+    why = vault_site.site_problem(entry.get("site"))
+    if why:
+        raise _fail(label, why)
 
 
 def _validate_provider_entry(
