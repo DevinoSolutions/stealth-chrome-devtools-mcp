@@ -244,7 +244,9 @@ def profile_refusal(user_data_dir: str | None) -> str | None:
     if enabled:
         return (
             "this browser's profile has chrome://flags experiments turned on; "
-            "vault logins are refused in it"
+            "vault logins are refused in it. They are set in this profile itself "
+            "(a named session, or the shared default): a plain spawn_browser() "
+            "clone drops them while a vault exists, so log in from one"
         )
     return None
 

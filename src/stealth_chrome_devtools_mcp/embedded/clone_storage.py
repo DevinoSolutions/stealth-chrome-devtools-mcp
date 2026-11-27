@@ -37,6 +37,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     clone_trash,
     fleet_session,
     profile_copy,
+    profile_flags,
     profile_lock,
     profile_offload,
     profile_seed,
@@ -529,6 +530,8 @@ def _copy_clone_from_source(
         _copy_profile_tree(seed.path, clone, clone_root, seed.kind, disposable=True),
         clone,
     )
+    if dropped := profile_flags.drop_experiments(clone):  # only while a vault exists
+        selection[profile_flags.REPORT_KEY] = dropped
     return selection
 
 
