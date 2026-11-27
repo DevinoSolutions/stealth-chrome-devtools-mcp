@@ -65,6 +65,12 @@ def _windows_key() -> str:
     return msvcrt.getwch()
 
 
+def _read_byte(fd: int) -> bytes:
+    import os
+
+    return os.read(fd, 1)
+
+
 def _pending(fd: int) -> bool:
     import select
 
@@ -72,19 +78,41 @@ def _pending(fd: int) -> bool:
 
 
 def _read_posix(prompt: str, write: Callable[[str], None]) -> str:
+    """Raw-mode read straight from the descriptor. ``sys.stdin.read`` is NOT used: its
+    buffer takes every byte that has arrived (an arrow key's three come together), so
+    the ``select`` that asks whether more of the key is coming would see nothing and
+    the rest of the key would become part of the secret."""
+    import codecs
     import termios
     import tty
 
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
+    decoder = codecs.getincrementaldecoder(sys.stdin.encoding or "utf-8")("replace")
+
+    def char() -> str:
+        while True:  # feed bytes until they make one character (UTF-8 is multibyte)
+            data = _read_byte(fd)
+            if not data:
+                return ""
+            text = decoder.decode(data)
+            if text:
+                return text
 
     def key() -> str:
-        char = sys.stdin.read(1)
-        if char != _ESC:
-            return char
-        while _pending(fd):  # an escape sequence (an arrow key): drop all of it
-            sys.stdin.read(1)
-        return key()
+        first = char()
+        if first != _ESC:
+            return first
+        if not _pending(fd):  # a lone Escape: no key to drop but itself
+            return key()
+        lead = char()  # a key that sends more: drop exactly its own bytes, so what
+        if lead == "[":  # was typed or pasted right after it is still read
+            nxt = char()  # a Linux console function key is ESC [ [ A
+            while (nxt and not ("@" <= nxt <= "~")) or nxt == "[":
+                nxt = char()  # parameters, then one final byte
+        elif lead == "O":
+            char()  # SS3: one final byte
+        return key()  # (anything else was Alt + a key: both dropped)
 
     try:
         tty.setraw(fd)

@@ -81,8 +81,12 @@ def test_an_empty_secret_is_empty():
 
 
 class Tty:
-    def __init__(self, text="", *, tty=True):
-        self._chars = iter(text)
+    """A terminal as ``sys.stdin`` shows it. ``read`` is never right: a buffered read
+    takes bytes the descriptor's ``select`` would then not see."""
+
+    encoding = "utf-8"
+
+    def __init__(self, *, tty=True):
         self._tty = tty
 
     def isatty(self):
@@ -92,7 +96,7 @@ class Tty:
         return 7
 
     def read(self, _n):
-        return next(self._chars, "")
+        raise AssertionError("a secret is read from the descriptor, not sys.stdin")
 
 
 def test_without_a_terminal_it_is_getpass_exactly(monkeypatch):
@@ -133,21 +137,31 @@ class FakeTermios:
         self.calls.append(("set", fd, when, attrs))
 
 
-def posix(monkeypatch, text):
+def posix(monkeypatch, data: bytes):
+    """A raw descriptor holding *data*: ``_read_byte`` takes ONE byte, and ``_pending``
+    (``select`` on that descriptor) is true while any is left, as the real ones are."""
     termios = FakeTermios()
+    left = bytearray(data)
     tty = types.SimpleNamespace(setraw=lambda fd: termios.calls.append(("raw", fd)))
+
+    def read_byte(_fd):
+        taken = bytes(left[:1])
+        del left[:1]
+        return taken
+
     monkeypatch.setitem(sys.modules, "termios", termios)
     monkeypatch.setitem(sys.modules, "tty", tty)
     monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(sys, "stdin", Tty(text))
-    monkeypatch.setattr(secret_prompt, "_pending", lambda _fd: False)
+    monkeypatch.setattr(sys, "stdin", Tty())
+    monkeypatch.setattr(secret_prompt, "_read_byte", read_byte)
+    monkeypatch.setattr(secret_prompt, "_pending", lambda _fd: bool(left))
     return termios
 
 
 def test_on_posix_the_terminal_is_raw_while_typing_and_restored_after(
     monkeypatch, capsys
 ):
-    termios = posix(monkeypatch, "abc\x7f\r")
+    termios = posix(monkeypatch, b"abc\x7f\r")
     assert secret_prompt.read_secret("pw: ") == "ab"
     assert termios.calls == [
         ("get", 7),
@@ -158,17 +172,85 @@ def test_on_posix_the_terminal_is_raw_while_typing_and_restored_after(
 
 
 def test_on_posix_ctrl_c_restores_the_terminal_and_interrupts(monkeypatch):
-    termios = posix(monkeypatch, "ab\x03")
+    termios = posix(monkeypatch, b"ab\x03")
     with pytest.raises(KeyboardInterrupt):
         secret_prompt.read_secret("pw: ")
     assert termios.calls[-1] == ("set", 7, 1, ["saved"])
 
 
-def test_on_posix_an_arrow_key_is_dropped_whole(monkeypatch):
-    posix(monkeypatch, "a\x1b[Ab\r")
-    pending = iter([True, True, False])  # "[" and "A" follow the escape
-    monkeypatch.setattr(secret_prompt, "_pending", lambda _fd: next(pending, False))
+def test_on_posix_an_arrow_key_that_arrives_with_its_neighbours_is_dropped_whole(
+    monkeypatch, capsys
+):
+    """The three bytes of an arrow key come in ONE chunk with the keys around it. The
+    reader must not take them through a buffer: ``[A`` would be part of the secret."""
+    posix(monkeypatch, b"ab\x1b[Ac\r")
+    assert secret_prompt.read_secret("pw: ") == "abc"
+    assert capsys.readouterr().err == "pw: ***\r\n"
+
+
+@pytest.mark.parametrize("sequence", [b"\x1b[A", b"\x1b[1;5C", b"\x1bOP", b"\x1b[3~"])
+def test_on_posix_every_escape_sequence_is_dropped_whole(monkeypatch, sequence):
+    posix(monkeypatch, b"a" + sequence + b"b\r")
     assert secret_prompt.read_secret("pw: ") == "ab"
+
+
+def test_on_posix_multibyte_characters_are_one_character_and_one_star(
+    monkeypatch, capsys
+):
+    posix(monkeypatch, "pä€ss".encode() + b"\r")
+    assert secret_prompt.read_secret("pw: ") == "pä€ss"
+    assert capsys.readouterr().err == "pw: *****\r\n"
+
+
+def test_on_posix_end_of_input_is_eof_and_restores_the_terminal(monkeypatch):
+    termios = posix(monkeypatch, b"ab")
+    with pytest.raises(EOFError):
+        secret_prompt.read_secret("pw: ")
+    assert termios.calls[-1] == ("set", 7, 1, ["saved"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a POSIX pseudo-terminal")
+@pytest.mark.parametrize(
+    ("typed", "secret", "echo"),
+    [
+        (b"ab\x1b[Ac\r", "abc", "pw: ***\r\n"),  # an arrow key in the same chunk
+        (b"abc\x7fd\r", "abd", "pw: ***\b \b*\r\n"),
+        ("néo\r".encode(), "néo", "pw: ***\r\n"),
+    ],
+)
+def test_on_a_real_pseudo_terminal_the_whole_chunk_is_read_correctly(
+    monkeypatch, capsys, typed, secret, echo
+):
+    """The real descriptor, the real ``select`` and a buffered ``sys.stdin``: bytes the
+    terminal delivers in one chunk, as a paste or an arrow key does."""
+    import os
+    import pty
+    import termios
+    import threading
+    import time
+
+    master, slave = pty.openpty()
+    stdin = os.fdopen(slave, "r", encoding="utf-8", closefd=False)
+
+    def type_once_raw():
+        for _ in range(500):  # the terminal is raw once ICANON is off
+            if not termios.tcgetattr(slave)[3] & termios.ICANON:
+                break
+            time.sleep(0.01)
+        os.write(master, typed)
+
+    monkeypatch.setattr(sys, "stdin", stdin)
+    typist = threading.Thread(target=type_once_raw)
+    try:
+        typist.start()
+        assert secret_prompt.read_secret("pw: ") == secret
+        typist.join()
+        assert capsys.readouterr().err == echo
+        assert termios.tcgetattr(slave)[3] & termios.ICANON  # restored
+    finally:
+        stdin.detach()
+        os.close(master)
+        os.close(slave)
 
 
 # ------------------------------------------------------------------ the one caller
