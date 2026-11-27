@@ -5,9 +5,11 @@ an ``https://`` URL is the sign-in page (its host, without ``www.``, is the site
 word with a dot is a site, anything else is a label, as it always was. When only a
 site or a URL was given the label is made from it (``amazon.ca`` is ``amazon``;
 ``--label`` names it otherwise), and a label that is taken is refused, never
-suffixed. What is then asked for is the username and the password, nothing else. A
+suffixed. What is then asked for is the vault passphrase FIRST (a wrong one stops
+the command before anything else is typed), then the username, then the password. A
 login given a site and no sign-in URL stores no ``login_url``: the backend finds the
-form itself, and the password may be typed on that site and its subdomains only.
+form itself, and the password may be typed on that site and its ``www.`` only
+(plus a host a redirect from there reaches inside the site).
 
 Its own module because ``cli_login`` is at its line cap, on ``cli_login_device``'s
 precedent: ``cli_login`` keeps the parser, the prompts and the vault's file, and this
@@ -112,8 +114,9 @@ def _check_add(args: argparse.Namespace) -> None:
 def _ask_add(args: argparse.Namespace) -> None:
     """Ask for what an ``add`` was not given: its label, its site, how it signs
     in (an empty sign-in page means through another login) and its username.
-    Every visible question comes before the first hidden one. A site with no
-    sign-in page asks for the username only."""
+    The passphrase comes next (``cmd_add`` opens the vault), then the username,
+    then the password; every refusal that needs no secret comes before the
+    passphrase. A site with no sign-in page asks for the username only."""
     from stealth_chrome_devtools_mcp.cli_login import _ask, _fill
 
     kind_known = bool(args.login_url or args.via or args.site_only)
@@ -140,6 +143,13 @@ def _ask_add(args: argparse.Namespace) -> None:
         if not args.login_url:
             _fill(args, {"via": ("--via", "label of the login to sign in through")})
     _check_add(args)
+
+
+def _ask_user(args: argparse.Namespace) -> None:
+    """The username, asked once the vault is open and the label is known free, so a
+    wrong passphrase or a taken label costs nothing typed."""
+    from stealth_chrome_devtools_mcp.cli_login import _fill
+
     if not args.via:
         _fill(args, {"user": ("--user", "username")})
 
@@ -194,6 +204,7 @@ def cmd_add(args: argparse.Namespace) -> int:
     header, key, entries = _open()
     if args.label in entries:
         raise _RefusedError(_taken(args, entries))
+    _ask_user(args)
     entries[args.label] = _entry(args)
     _write(header, key, entries)
     _reload_backend(key)

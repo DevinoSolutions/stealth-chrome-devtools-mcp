@@ -402,7 +402,7 @@ A person stores logins once; an agent asks the backend to sign one in by label. 
 ```bash
 stealthy login init                                   # new passphrase, typed twice; ties the vault to this OS account
                                                       # `stealthy vault ...` is the same command under another name
-stealthy vault add amazon.ca                          # asks only for the username and the password
+stealthy vault add amazon.ca                          # asks for the passphrase (checked at once), then the username, then the password; typing shows `*`
 stealthy vault add amazon.ca --label shop             # a name of your own (default: the site's name, here `amazon`)
 stealthy vault add amazon.ca --login-url https://www.amazon.ca/ap/signin   # a specific sign-in page (a site with two portals): tried first; the password is then typed only on its host
 stealthy vault unlock --for 8h                        # puts the key in the backend's memory
