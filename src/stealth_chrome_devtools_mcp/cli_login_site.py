@@ -192,10 +192,10 @@ def _entry(args: argparse.Namespace) -> dict[str, object]:
 
 def cmd_add(args: argparse.Namespace) -> int:
     """``stealthy login add``; see the module docstring."""
+    from stealth_chrome_devtools_mcp import cli_login_fleet
     from stealth_chrome_devtools_mcp.cli_login import (
         _open,
         _RefusedError,
-        _reload_backend,
         _write,
     )
 
@@ -207,6 +207,6 @@ def cmd_add(args: argparse.Namespace) -> int:
     _ask_user(args)
     entries[args.label] = _entry(args)
     _write(header, key, entries)
-    _reload_backend(key)
+    cli_login_fleet.refresh(key)
     print(f"added {args.label}")
     return 0
