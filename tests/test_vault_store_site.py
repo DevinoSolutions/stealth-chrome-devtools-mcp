@@ -5,6 +5,8 @@ Synthetic credentials; a vault file under a temporary directory.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from stealth_chrome_devtools_mcp.embedded import (
@@ -141,3 +143,12 @@ def test_the_gate_of_the_stored_entries_is_asked_through_the_one_matcher():
     assert not allowed("https://www.amazon.ca/ap/signin", work)
     assert allowed("https://accounts.example.com/signin", work)
     assert not allowed("https://www.example.com/", work)
+
+
+def test_an_audit_line_names_the_host_only_when_a_walk_found_the_form():
+    vault_store.audit("amazon", "i1", "agent", "logged_in", host="www.amazon.ca")
+    vault_store.audit("work", "i1", "agent", "logged_in")
+    lines = [json.loads(x) for x in vault_store.AUDIT_PATH.read_text().splitlines()]
+    assert lines[0]["host"] == "www.amazon.ca"
+    assert "host" not in lines[1]  # a login URL's entry leaves the line as it was
+    assert set(lines[1]) == {"time", "label", "instance", "caller", "outcome"}

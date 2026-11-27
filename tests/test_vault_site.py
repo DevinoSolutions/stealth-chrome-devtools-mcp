@@ -22,7 +22,8 @@ from vault_helpers import password_entry
         ("my-bank2", vault_site.Target(label="my-bank2")),
         ("amazon.ca", vault_site.Target(site="amazon.ca")),
         ("Amazon.CA", vault_site.Target(site="amazon.ca")),
-        ("www.amazon.ca", vault_site.Target(site="www.amazon.ca")),
+        # ``www.`` is the same word for a bare site and for a URL's host
+        ("www.amazon.ca", vault_site.Target(site="amazon.ca")),
         (
             "https://www.amazon.ca/ap/signin",
             vault_site.Target(
@@ -40,6 +41,14 @@ from vault_helpers import password_entry
 )
 def test_the_first_word_is_a_url_a_site_or_a_label(word, expected):
     assert vault_site.parse_target(word) == expected
+
+
+def test_www_is_stripped_the_same_way_from_a_url_and_a_bare_word():
+    assert (
+        vault_site.parse_target("www.amazon.ca").site
+        == vault_site.parse_target("https://www.amazon.ca/").site
+        == "amazon.ca"
+    )
 
 
 @pytest.mark.parametrize(
@@ -69,7 +78,9 @@ def test_a_word_with_a_dot_that_is_not_a_bare_host_is_refused(word):
         "co.uk", "com.au", "co.jp", "qc.ca", "github.io", "herokuapp.com",
         "vercel.app", "netlify.app", "pages.dev", "blogspot.com", "web.app",
         "firebaseapp.com", "azurewebsites.net", "cloudfront.net", "appspot.com",
-        "wordpress.com",
+        # not in the old hand-written list: the vendored Public Suffix List knows them
+        "k12.ca.us", "cc.ca.us", "x.kawasaki.jp", "foo.ck", "dyndns.org", "gov.br",
+        "s3.amazonaws.com", "org.il", "cdn.cloudflare.net",
     ],
 )  # fmt: skip
 def test_a_public_suffix_or_shared_hosting_parent_is_refused(site):
@@ -78,7 +89,11 @@ def test_a_public_suffix_or_shared_hosting_parent_is_refused(site):
 
 
 def test_a_site_under_a_shared_parent_is_its_owners_and_is_accepted():
-    for site in ("you.github.io", "bbc.co.uk", "app.vercel.app", "amazon.ca"):
+    for site in (
+        "you.github.io", "bbc.co.uk", "app.vercel.app", "amazon.ca", "ox.ac.uk",
+        "city.kawasaki.jp",  # an exception rule of the list: it IS registrable
+        "www.ck.com",
+    ):  # fmt: skip
         assert vault_site.site_problem(site) is None
 
 
@@ -102,6 +117,10 @@ def test_a_site_with_one_label_is_refused():
         ("you.github.io", "you"),
         ("shop.example.org", "example"),
         ("my-bank2.com", "my-bank2"),
+        ("ox.ac.uk", "ox"),
+        ("login.k12.ca.us", "login"),
+        ("city.kawasaki.jp", "city"),
+        ("xn--bcher-kva.de", "xn--bcher-kva"),
     ],
 )
 def test_the_label_is_the_name_left_of_the_public_suffix(host, label):
@@ -113,6 +132,11 @@ def test_an_address_has_no_name_to_use():
         vault_site.default_label("127.0.0.1")
 
 
+def test_a_public_suffix_has_no_name_to_use():
+    with pytest.raises(vault_site.SiteError, match="public suffix"):
+        vault_site.default_label("co.uk")
+
+
 # ------------------------------------------------------------ the gate
 
 
@@ -120,7 +144,6 @@ def test_an_address_has_no_name_to_use():
     ("host", "allowed"),
     [
         ("amazon.ca", True),
-        ("www.amazon.ca", True),
         ("a.b.amazon.ca", True),
         ("evilamazon.ca", False),
         ("amazon.ca.evil.com", False),
@@ -132,14 +155,24 @@ def test_an_address_has_no_name_to_use():
 )
 def test_the_site_matches_on_a_dot_boundary(host, allowed):
     assert vault_site.host_in_site(host, "amazon.ca") is allowed
-    assert (host in vault_site.SiteHosts("amazon.ca")) is allowed
 
 
-def test_a_site_only_entry_is_typed_on_https_pages_of_the_site_only():
+@pytest.mark.parametrize("site", ["amazon.ca", "www.amazon.ca"])
+def test_the_gate_starts_as_the_site_and_www_and_nothing_else(site):
+    hosts = vault_site.SiteHosts(site)
+    assert list(hosts) == ["amazon.ca", "www.amazon.ca"]
+    for host in ("accounts.amazon.ca", "a.b.amazon.ca", "evilamazon.ca", "amazon.ca."):
+        assert host not in hosts
+
+
+def test_a_site_only_entry_is_typed_on_https_pages_of_the_site_and_www_only():
     hosts = vault_site.hosts_of({"kind": "password", "site": "amazon.ca"})
     allowed = login_flow.origin_allowed
     assert allowed("https://www.amazon.ca/ap/signin", hosts)
     assert allowed("https://amazon.ca/", hosts)
+    assert not allowed(
+        "https://accounts.amazon.ca/", hosts
+    )  # not until it is landed on
     assert not allowed("http://www.amazon.ca/ap/signin", hosts)  # https only
     assert not allowed("https://www.amazon.ca:8443/", hosts)  # the default port only
     assert not allowed("https://evilamazon.ca/", hosts)
@@ -147,6 +180,50 @@ def test_a_site_only_entry_is_typed_on_https_pages_of_the_site_only():
     assert not allowed("https://amazon.ca@evil.com/", hosts)  # userinfo trick
     assert not allowed("https://user:pw@www.amazon.ca/", hosts)
     assert not allowed("chrome-error://chromewebdata/", hosts)
+
+
+def test_a_host_the_tab_lands_on_from_the_gate_joins_it_when_it_is_in_the_site():
+    hosts = vault_site.SiteHosts("amazon.ca")
+    hosts.land("https://accounts.amazon.ca/signin")  # a redirect from amazon.ca
+    assert "accounts.amazon.ca" in hosts
+    assert login_flow.origin_allowed("https://accounts.amazon.ca/x", hosts)
+    assert not login_flow.origin_allowed("https://other.amazon.ca/x", hosts)
+    assert not login_flow.origin_allowed("https://evil.example/", hosts)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://evilamazon.ca/",  # another site
+        "https://amazon.ca.evil.com/",
+        "http://accounts.amazon.ca/",  # not https
+        "https://accounts.amazon.ca:8443/",  # not the default port
+        "https://user@accounts.amazon.ca/",  # userinfo
+        "https://amazon.ca@accounts.evil.com/",
+    ],
+)
+def test_a_landing_that_is_not_https_on_the_site_does_not_join_the_gate(url):
+    hosts = vault_site.SiteHosts("amazon.ca")
+    hosts.land(url)
+    assert list(hosts) == ["amazon.ca", "www.amazon.ca"]
+
+
+def test_coming_back_from_another_site_does_not_join_the_gate():
+    hosts = vault_site.SiteHosts("amazon.ca")
+    hosts.land("https://sso.example/")  # off the gate
+    hosts.land("https://accounts.amazon.ca/")  # it did not come from the gate
+    assert "accounts.amazon.ca" not in hosts
+    hosts.land("https://www.amazon.ca/")  # back on the gate
+    hosts.land("https://accounts.amazon.ca/")
+    assert "accounts.amazon.ca" in hosts
+
+
+def test_a_page_that_is_not_a_web_page_says_nothing_about_where_the_tab_came_from():
+    hosts = vault_site.SiteHosts("amazon.ca")
+    hosts.land("about:blank")
+    hosts.land("chrome-error://chromewebdata/")
+    hosts.land("https://accounts.amazon.ca/")
+    assert "accounts.amazon.ca" in hosts
 
 
 def test_an_entry_with_a_login_url_keeps_its_exact_host_list():
@@ -162,13 +239,16 @@ def test_an_entry_with_a_login_url_keeps_its_exact_host_list():
     assert not allowed("https://x.accounts.example.com/", hosts)  # no subdomains
 
 
-def test_the_cookie_read_covers_the_site_and_the_subdomain_the_page_is_on():
+def test_the_cookie_read_covers_every_host_on_the_gate():
     hosts = vault_site.hosts_of({"kind": "password", "site": "amazon.ca"})
-    urls = login_evidence.urls_for(hosts, "https://www.amazon.ca/ap/signin?x=1")
-    assert urls == ["https://amazon.ca/", "https://www.amazon.ca/"]
-    assert login_evidence.urls_for(hosts, "https://evil.example/") == [
-        "https://amazon.ca/"
+    assert login_evidence.urls_for(hosts, "https://www.amazon.ca/ap/signin?x=1") == [
+        "https://amazon.ca/",
+        "https://www.amazon.ca/",
     ]
+    hosts.land("https://accounts.amazon.ca/")
+    assert "https://accounts.amazon.ca/" in login_evidence.urls_for(
+        hosts, "https://evil.example/"
+    )
 
 
 @pytest.mark.parametrize("site", ["com", "co.uk", "github.io", "", "a b.com"])
@@ -177,3 +257,41 @@ def test_a_site_only_entry_with_a_site_that_cannot_bound_a_password_has_no_gate(
     "every .com host" for a password."""
     with pytest.raises(vault_site.SiteError):
         vault_site.hosts_of({"kind": "password", "site": site})
+
+
+def test_the_gate_text_names_both_hosts():
+    text = vault_site.gate_text("www.amazon.ca")
+    assert "https://amazon.ca/" in text and "https://www.amazon.ca/" in text
+
+
+# ------------------------------------------------------------ odd spellings of a host
+
+TRAILING_DOT = "https://amazon.ca./ap/signin"
+PUNYCODE = "xn--bcher-kva.de"
+
+
+@pytest.mark.parametrize(
+    "hosts",
+    [["amazon.ca"], vault_site.SiteHosts("amazon.ca")],
+    ids=["exact list", "site only"],
+)
+def test_a_host_with_a_trailing_dot_is_another_host_and_is_refused(hosts):
+    assert not login_flow.origin_allowed(TRAILING_DOT, hosts)
+    assert not login_flow.origin_allowed("https://www.amazon.ca./", hosts)
+    assert login_flow.origin_allowed("https://amazon.ca/ap/signin", hosts)
+
+
+def test_a_host_is_compared_in_the_form_a_url_has_it():
+    """Chrome hands a URL's host as lower-case punycode: a stored punycode host
+    matches that, and the Unicode spelling or a look-alike does not."""
+    for hosts in ([PUNYCODE], vault_site.SiteHosts(PUNYCODE)):
+        assert login_flow.origin_allowed(f"https://{PUNYCODE}/login", hosts)
+        assert login_flow.origin_allowed(f"https://{PUNYCODE.upper()}/login", hosts)
+        assert not login_flow.origin_allowed("https://bücher.de/login", hosts)
+        assert not login_flow.origin_allowed("https://xn--bcher-kva.de./login", hosts)
+        assert not login_flow.origin_allowed("https://xn--bcher-kvb.de/login", hosts)
+
+
+def test_a_site_must_be_written_as_punycode_not_unicode():
+    assert vault_site.site_problem(PUNYCODE) is None
+    assert vault_site.site_problem("bücher.de") is not None

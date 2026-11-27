@@ -81,7 +81,7 @@ def test_with_the_username_given_a_site_asks_nothing_visible(term):
 def test_the_site_is_lower_cased_and_the_label_is_its_name(term):
     init(term)
     assert add(term, "WWW.Amazon.CA", "--user", USER) == 0
-    assert decrypted()["amazon"]["site"] == "www.amazon.ca"
+    assert decrypted()["amazon"]["site"] == "amazon.ca"  # www. is never part of a site
 
 
 def test_a_site_under_a_two_part_suffix_is_named_for_its_owner(term):
@@ -272,3 +272,40 @@ def test_edit_refuses_hosts_on_a_site_only_login(term):
     assert code == 1
     assert "hosts" in term.err
     assert vault_store.VAULT_PATH.read_bytes() == before
+
+
+def test_edit_site_says_where_a_site_only_login_may_now_be_typed(term):
+    init(term)
+    assert add(term, "amazon.ca", "--user", USER) == 0
+    code = term.run("edit", "amazon", "--site", "www.amazon.com", hidden=[PASSPHRASE])
+    assert code == 0
+    assert decrypted()["amazon"]["site"] == "www.amazon.com"
+    assert "https://amazon.com/ and https://www.amazon.com/ only" in term.out
+
+
+def test_edit_site_of_a_login_with_a_page_says_nothing_about_a_gate(term):
+    init(term)
+    assert add(term, "amazon.ca", "--login-url", URL, "--user", USER) == 0
+    code = term.run("edit", "amazon", "--site", "amazon.com", hidden=[PASSPHRASE])
+    assert code == 0
+    assert "only" not in term.out  # its hosts are the page's, unchanged
+    assert decrypted()["amazon"]["hosts"] == ["accounts.example.com"]
+
+
+def test_edit_refuses_a_site_that_cannot_limit_a_password(term):
+    init(term)
+    assert add(term, "amazon.ca", "--user", USER) == 0
+    before = vault_store.VAULT_PATH.read_bytes()
+    code = term.run("edit", "amazon", "--site", "co.uk", hidden=[PASSPHRASE])
+    assert code == 1
+    assert "public suffix" in term.err
+    assert vault_store.VAULT_PATH.read_bytes() == before
+
+
+def test_audit_shows_the_host_a_sign_in_form_was_found_on(term):
+    vault_store.audit("amazon", "inst-1", "agent", "logged_in", host="www.amazon.ca")
+    vault_store.audit("work", "inst-1", "agent", "logged_in")
+    assert term.run("audit", hidden=[]) == 0
+    first, second = term.out.splitlines()
+    assert first.endswith("logged_in  form on www.amazon.ca")
+    assert second.endswith("logged_in")

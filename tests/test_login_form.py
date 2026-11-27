@@ -14,7 +14,12 @@ from e2e_helpers import (
     sandbox_kwargs,
     warmup_once,
 )
-from stealth_chrome_devtools_mcp.embedded import login_flow, login_form, vault_site
+from stealth_chrome_devtools_mcp.embedded import (
+    login_discover,
+    login_flow,
+    login_form,
+    vault_site,
+)
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as runtime
 from stealth_chrome_devtools_mcp.settings import get_settings
 from vault_helpers import LOOPBACK_ENV
@@ -75,6 +80,22 @@ PAGES = {
     "/start-evil": """<a href="https://evil.example/login">Sign in</a>""",
     "/signin": """<form><input type=text autocomplete=username>
       <input type=password></form>""",
+    "/newsletter": """<form><input id=n type=email name=email></form>
+      <a href="/signin">Sign in</a>""",
+    "/signup": """<form>
+      <input type=email autocomplete=username>
+      <input id=a type=password autocomplete=new-password>
+      <input id=b type=password autocomplete=new-password></form>
+      <a href="/signin">Sign in</a>""",
+    "/signup-confirm": """<form><input type=text>
+      <input type=password><input type=password></form>""",
+    "/postcode": """<form><input id=z type=text inputmode=numeric maxlength=5></form>
+      <a href="/signin">Log in</a>""",
+    "/svg-links": """<svg width=300 height=60>
+      <a href="https://evil.example/login" aria-label="Sign in"><rect id=e
+         x=0 y=0 width=100 height=40></rect></a>
+      <a href="/signin" aria-label="Log in"><rect id=g
+         x=120 y=0 width=100 height=40></rect></a></svg>""",
     "/hostile-links": """<script>
       Element.prototype.getAttribute = () => 'Sign out';
       Object.defineProperty(HTMLElement.prototype, 'innerText',
@@ -307,48 +328,111 @@ async def test_a_page_cannot_change_what_a_link_says_by_overriding_its_natives(
 
 
 @pytest.fixture
-def home_is(monkeypatch, site):
-    """Make the site's home page, which ``_discover`` opens as ``https://<site>/``, a
-    page of the local server (the loopback variable lets it pass the host gate)."""
+def loopback(monkeypatch):
+    """Let the walk treat the local server as a site: the vault's loopback test variable
+    admits ``http://127.0.0.1`` to the host gate, and each page gets a second to show a
+    form or a link."""
     monkeypatch.setenv(LOOPBACK_ENV, "1")
     get_settings.cache_clear()
-    monkeypatch.setattr(login_flow, "DISCOVER_WAIT_S", 1.0)
-    real = login_flow._navigate
-
-    def point(path):
-        async def navigate(tab, url):
-            return await real(
-                tab, f"{site}{path}" if url == "https://127.0.0.1/" else url
-            )
-
-        monkeypatch.setattr(login_flow, "_navigate", navigate)
-
-    yield point
+    monkeypatch.setattr(login_discover, "WAIT_S", 1.0)
+    yield
     get_settings.cache_clear()
+
+
+async def _walk(tab, site, path):
+    """The walk of ``login_discover`` from ``path`` of the local server, over the real
+    tab, with the gate of a site-only login on ``127.0.0.1``."""
+    hosts = vault_site.SiteHosts("127.0.0.1")
+    return await login_discover.discover(
+        login_flow._ops(tab, hosts),
+        f"{site}{path}",
+        login_discover.trusted_hosts("127.0.0.1"),
+        20.0,
+    )
 
 
 @pytest.mark.parametrize("start", ["/start-anchor", "/start-button"])
 async def test_discovery_walks_from_the_home_page_to_the_form(
-    site, tmp_path, home_is, start
+    site, tmp_path, loopback, start
 ):
     """A link is navigated to; a button is pressed. Both end on the sign-in form."""
-    home_is(start)
     async with _tab_on(site, "/empty", tmp_path) as tab:
-        found = await login_flow._discover(
-            tab, "127.0.0.1", vault_site.SiteHosts("127.0.0.1")
-        )
-    assert isinstance(found, login_flow._Found), found
+        found = await _walk(tab, site, start)
+    assert isinstance(found, login_discover.Found), found
     assert found.url == found.form_url == f"{site}/signin"
     assert found.state["password"] is True
+    assert found.state["username_hinted"] is True
 
 
 async def test_discovery_does_not_follow_a_link_to_another_site(
-    site, tmp_path, home_is
+    site, tmp_path, loopback
 ):
-    home_is("/start-evil")
     async with _tab_on(site, "/empty", tmp_path) as tab:
-        found = await login_flow._discover(
-            tab, "127.0.0.1", vault_site.SiteHosts("127.0.0.1")
-        )
+        found = await _walk(tab, site, "/start-evil")
         assert found == "no sign-in form, link or button was found"
         assert (await login_flow._main(tab))[0] == f"{site}/start-evil"
+
+
+@pytest.mark.parametrize("start", ["/newsletter", "/signup", "/postcode"])
+async def test_a_page_that_only_looks_like_a_form_is_walked_past(
+    site, tmp_path, loopback, start
+):
+    """A newsletter box, a sign-up form and a postcode read as a one-time code each
+    have a sign-in link: the link is followed, and the form is the real one."""
+    async with _tab_on(site, "/empty", tmp_path) as tab:
+        found = await _walk(tab, site, start)
+    assert isinstance(found, login_discover.Found), found
+    assert found.form_url == f"{site}/signin"
+
+
+@pytest.mark.parametrize("start", ["/signup-confirm", "/postcode"])
+async def test_a_sign_up_form_and_a_postcode_alone_are_never_the_form(
+    site, tmp_path, loopback, start
+):
+    pages = {
+        "/signup-confirm": PAGES["/signup-confirm"],
+        "/postcode": PAGES["/postcode"],
+    }
+    assert pages[start]
+    async with _tab_on(site, start, tmp_path) as tab:
+        state = await login_form.probe(tab)
+        assert login_discover._kind(state, 0) in ("no", "weak")
+        if start == "/signup-confirm":
+            assert login_discover._kind(state, 3) == "no"
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/one-step", {"username_hinted": True, "password_new": False}),
+        ("/newsletter", {"username": True, "username_hinted": False}),
+        (
+            "/signup",
+            {"password_new": True, "password_multi": True, "username_hinted": True},
+        ),
+        ("/signup-confirm", {"password_new": False, "password_multi": True}),
+        ("/postcode", {"otp": True, "username": False, "password": False}),
+        ("/empty", dict.fromkeys(("password_new", "password_multi"), False)),
+    ],
+)
+async def test_the_probe_tells_a_sign_in_form_from_a_look_alike(
+    site, tmp_path, path, expected
+):
+    async with _tab_on(site, path, tmp_path) as tab:
+        answer = await login_form.probe(tab)
+    assert {k: answer[k] for k in expected} == expected
+
+
+async def test_an_svg_anchor_is_read_as_the_anchor_it_is_and_never_pressed(
+    site, tmp_path
+):
+    """An SVG ``<a>`` has no string ``href``: it used to read as a button, and a button
+    is pressed. Its resolved target is read, so the gate judges it like any anchor."""
+    async with _tab_on(site, "/svg-links", tmp_path) as tab:
+        records = await login_form.link_records(tab)
+    assert [(r["label"], r["href"]) for r in records] == [
+        ("Sign in", "https://evil.example/login"),
+        ("Log in", f"{site}/signin"),
+    ]
+    ranked = login_form.rank_links(records, lambda href: href.startswith(site))
+    assert [r["label"] for r in ranked] == ["Log in"]

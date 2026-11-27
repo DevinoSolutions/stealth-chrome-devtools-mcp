@@ -728,6 +728,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_edit(args: argparse.Namespace) -> int:
+    from stealth_chrome_devtools_mcp.embedded import vault_site
+
     _fill(args, {"label": _LABEL})
     header, key, entries = _open()
     entry = entries.get(args.label)
@@ -772,6 +774,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     _write(header, key, entries)
     _reload_backend(key)
     print(f"updated {args.label}")
+    if args.site and not provider and entry.get("login_url") is None:
+        print(f"{args.label}: {vault_site.gate_text(args.site)}")
     return 0
 
 
@@ -883,6 +887,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             print(
                 f"{row['time']}  {row['label']}  {row['instance']}  "
                 f"{row['caller']}  {row['outcome']}"
+                + (f"  form on {row['host']}" if row.get("host") else "")
             )
         except (ValueError, KeyError, TypeError):
             print(line)

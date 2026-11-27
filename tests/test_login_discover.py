@@ -4,24 +4,42 @@ No browser. :func:`login_form.rank_links` is pure, and ``login_flow._find_form``
 against a tiny scripted web: each page has the probe the form detector would give, the
 links and buttons it shows, and where a pressed button leads. The primitives that touch
 Chrome (navigate, probe, read the links, press) are replaced by that web; the choices
-under test (the order of the attempts, the host gate, the hop limit, the failure) are
-the real ones.
+under test (the order of the attempts, the host gate, the hop limit, what counts as the
+form, the failure) are the real ones.
 """
 
 from __future__ import annotations
 
-import pytest
+import time
+from unittest import mock
 
-from stealth_chrome_devtools_mcp.embedded import login_flow, login_form, vault_site
+import pytest
+from nodriver.core.connection import ProtocolException
+
+from stealth_chrome_devtools_mcp.embedded import (
+    login_discover,
+    login_flow,
+    login_form,
+    vault_site,
+)
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 HOME = "https://amazon.ca/"
 SIGN_IN = "https://www.amazon.ca/ap/signin"
-NO_FORM = dict.fromkeys(
-    ("username", "password", "otp", "password_has_value", "error"), False
-)
-USERNAME_STEP = {**NO_FORM, "username": True}
-BOTH = {**NO_FORM, "username": True, "password": True}
+NO_FORM = dict.fromkeys(login_form.PROBE_KEYS, False)
+#: What a real sign-in step looks like to the probe.
+USERNAME_STEP = {**NO_FORM, "username": True, "username_hinted": True}
+BOTH = {**USERNAME_STEP, "password": True}
+#: What a page that is NOT a sign-in form looks like.
+NEWSLETTER = {**NO_FORM, "username": True}  # an email box, no autocomplete=username
+POSTCODE = {**NO_FORM, "otp": True}  # a numeric field of a few digits, read as a code
+SIGN_UP = {**BOTH, "password_new": True}  # autocomplete=new-password
+SIGN_UP_CONFIRM = {
+    **NO_FORM,
+    "username": True,
+    "password": True,
+    "password_multi": True,
+}
 
 
 def link(text="Sign in", href=None, index=0, **more):
@@ -101,6 +119,13 @@ def test_an_anchor_whose_target_fails_the_gate_is_dropped_but_a_button_is_kept()
     assert [r["index"] for r in got] == [3, 1, 2]  # the better target first
 
 
+def test_an_anchor_whose_target_could_not_be_resolved_is_dropped_not_pressed():
+    """An SVG ``<a>`` whose ``href`` the page script could not turn into a URL reads
+    ``''``. It is an anchor, so it is never pressed like a button."""
+    svg = anchor("Sign in", "", 0)
+    assert login_form.rank_links([svg], _everything) == []
+
+
 # ------------------------------------------------------------------ the scripted web
 
 
@@ -112,24 +137,29 @@ class Web:
         self.url = "about:blank"
         self.visits: list[str] = []
         self.clicks: list[str] = []
-        self.reads = 0
+        self.probed: list[str] = []
+        self.reads: list[str] = []
+        self.refuse: Exception | None = None
 
     def page(self):
         return self.pages.get(self.url, {})
 
     async def navigate(self, _tab, url):
+        if self.refuse is not None:
+            raise self.refuse
         self.visits.append(url)
         self.url = self.redirects.get(url, url)
         return None if self.url in self.pages else "net::ERR_NAME_NOT_RESOLVED"
 
     async def probe(self, _tab, frame_id=None):
+        self.probed.append(self.url)
         return {**NO_FORM, **self.page().get("state", {})}
 
     async def main(self, _tab):
         return self.url, "loader"
 
     async def records(self, _tab):
-        self.reads += 1
+        self.reads.append(self.url)
         return self.page().get("links", [])
 
     async def element(self, _tab, record):
@@ -151,12 +181,13 @@ def web(monkeypatch):
         monkeypatch.setattr(login_form, "probe", site.probe)
         monkeypatch.setattr(login_form, "link_records", site.records)
         monkeypatch.setattr(login_form, "link_element", site.element)
-        monkeypatch.setattr(login_flow, "synthetic_click", site.click)
+        monkeypatch.setattr(login_discover, "synthetic_click", site.click)
         return site
 
     monkeypatch.setattr(login_flow, "POLL_S", 0.0)
     monkeypatch.setattr(login_flow, "FIELD_WAIT_S", 0.05)
-    monkeypatch.setattr(login_flow, "DISCOVER_WAIT_S", 0.05)
+    monkeypatch.setattr(login_discover, "POLL_S", 0.0)
+    monkeypatch.setattr(login_discover, "WAIT_S", 0.05)
     return make
 
 
@@ -173,8 +204,15 @@ def url_entry(login_url, hosts, site="amazon.ca"):
     }
 
 
-async def find(entry):
-    return await login_flow._find_form(None, entry, vault_site.hosts_of(entry))
+async def find(entry, hosts=None):
+    hosts = vault_site.hosts_of(entry) if hosts is None else hosts
+    return await login_flow._find_form(None, entry, hosts)
+
+
+def gave_up(found):
+    """``(outcome, detail)`` of a walk that found no form."""
+    assert isinstance(found, tuple), found
+    return found
 
 
 # ------------------------------------------------------------------ a site, no URL
@@ -199,15 +237,6 @@ async def test_the_sign_in_link_is_followed_to_the_form(web):
     found = await find(site_entry())
     assert found == (USERNAME_STEP, SIGN_IN, SIGN_IN)
     assert site.visits == [HOME, SIGN_IN]
-
-
-async def test_a_redirect_to_a_subdomain_of_the_site_is_followed(web):
-    site = web(
-        {"https://www.amazon.ca/": {"state": BOTH}}, {HOME: "https://www.amazon.ca/"}
-    )
-    found = await find(site_entry())
-    assert found.url == "https://www.amazon.ca/"
-    assert site.visits == [HOME]
 
 
 async def test_a_button_with_no_target_is_pressed(web):
@@ -247,34 +276,30 @@ async def test_a_link_to_another_site_is_never_followed(web):
             },
         }
     )
-    with pytest.raises(ToolError, match=r"amazon\.ca.*--login-url"):
-        await find(site_entry())
+    outcome, detail = gave_up(await find(site_entry()))
+    assert outcome == "needs_user"
+    assert "amazon.ca" in detail
+    assert "--login-url" in detail
     assert site.visits == [HOME]  # nothing was opened but the home page
 
 
-async def test_a_page_that_left_the_site_is_not_read_for_links(web):
-    site = web(
-        {"https://evil.example/": {"links": [anchor("Sign in", SIGN_IN)]}},
-        {HOME: "https://evil.example/"},
-    )
-    with pytest.raises(ToolError, match="outside the site"):
-        await find(site_entry())
-    assert site.reads == 0
-
-
-async def test_nothing_found_is_an_error_naming_the_site_and_the_way_out(web):
+async def test_nothing_found_is_the_needs_user_outcome_naming_the_site_and_the_way_out(
+    web,
+):
+    """The ONE convention: a page that is not what was hoped is an outcome, for an
+    entry with a login URL and for one without."""
     web({HOME: {"links": [link("Pricing", "https://amazon.ca/pricing")]}})
-    with pytest.raises(ToolError) as caught:
-        await find(site_entry(site="amazon.ca"))
-    message = str(caught.value)
-    assert "amazon.ca" in message
-    assert "--login-url" in message
+    outcome, detail = gave_up(await find(site_entry(site="amazon.ca")))
+    assert outcome == "needs_user"
+    assert "no sign-in form was found on amazon.ca" in detail
+    assert "--login-url" in detail
 
 
-async def test_a_home_page_that_cannot_load_is_the_same_error(web):
+async def test_a_home_page_that_cannot_load_is_the_same_outcome(web):
     web({})
-    with pytest.raises(ToolError, match="could not be loaded"):
-        await find(site_entry())
+    outcome, detail = gave_up(await find(site_entry()))
+    assert outcome == "needs_user"
+    assert "could not be loaded" in detail
 
 
 async def test_the_walk_stops_after_three_steps(web):
@@ -284,16 +309,252 @@ async def test_the_walk_stops_after_three_steps(web):
             "links": [anchor("Sign in", f"https://amazon.ca/s{step + 1}")]
         }
     site = web(pages)
-    with pytest.raises(ToolError, match="within 3 steps"):
-        await find(site_entry())
+    outcome, detail = gave_up(await find(site_entry()))
+    assert outcome == "needs_user" and "within 3 steps" in detail
     assert site.visits == [HOME, *(f"https://amazon.ca/s{n}" for n in (1, 2, 3))]
 
 
 async def test_a_link_that_leads_back_is_not_followed_twice(web):
     site = web({HOME: {"links": [anchor("Sign in", HOME)]}})
-    with pytest.raises(ToolError):
-        await find(site_entry())
+    gave_up(await find(site_entry()))
     assert site.visits.count(HOME) == 2  # the first open, and the one step
+
+
+# ------------------------------------------------------------------ HIGH-1: whose page
+
+
+UGC = "https://attacker.medium.com/login"
+
+
+def medium_entry():
+    return site_entry(site="medium.com")
+
+
+async def test_a_ugc_subdomain_link_that_outranks_the_sites_own_button_is_not_followed(
+    web,
+):
+    """The reviewer's scenario: a page lets anyone create ``attacker.medium.com`` and
+    its link reads exactly "Sign in"; the site's own control is a plainer button. The
+    link ranks first, is a subdomain of the site, and must still never be opened."""
+    site = web(
+        {
+            "https://medium.com/": {
+                "links": [
+                    anchor("Sign in", UGC, 0),
+                    link("Account", None, 1, goes="https://medium.com/m/signin"),
+                ]
+            },
+            "https://medium.com/m/signin": {"state": BOTH},
+        }
+    )
+    hosts = vault_site.hosts_of(medium_entry())
+    found = await find(medium_entry(), hosts)
+    assert found.form_url == "https://medium.com/m/signin"
+    assert UGC not in site.visits
+    assert "attacker.medium.com" not in hosts  # a scraped host never joins the gate
+
+
+async def test_a_link_to_a_subdomain_the_page_is_not_on_is_not_followed(web):
+    """Only the site, ``www.<site>`` and the host of the page itself: ``accounts.`` is
+    in the site and still not a link target."""
+    site = web(
+        {HOME: {"links": [anchor("Sign in", "https://accounts.amazon.ca/signin")]}}
+    )
+    outcome, _detail = gave_up(await find(site_entry()))
+    assert outcome == "needs_user"
+    assert site.visits == [HOME]
+
+
+async def test_a_link_to_the_host_the_page_is_already_on_is_followed(web):
+    web(
+        {
+            "https://www.amazon.ca/": {
+                "links": [anchor("Sign in", "https://www.amazon.ca/login")]
+            },
+            "https://www.amazon.ca/login": {"state": BOTH},
+        },
+        {HOME: "https://www.amazon.ca/"},
+    )
+    assert (await find(site_entry())).form_url == "https://www.amazon.ca/login"
+
+
+async def test_a_redirect_from_the_site_to_www_signin_still_works(web):
+    site = web({SIGN_IN: {"state": USERNAME_STEP}}, {HOME: SIGN_IN})
+    hosts = vault_site.hosts_of(site_entry())
+    found = await find(site_entry(), hosts)
+    assert found.url == SIGN_IN
+    assert site.visits == [HOME]
+    assert login_flow.origin_allowed(SIGN_IN, hosts)
+
+
+async def test_a_redirect_to_accounts_on_the_site_still_works(web):
+    accounts = "https://accounts.amazon.ca/signin"
+    site = web({accounts: {"state": USERNAME_STEP}}, {HOME: accounts})
+    hosts = vault_site.hosts_of(site_entry())
+    found = await find(site_entry(), hosts)
+    assert found.url == accounts
+    assert "accounts.amazon.ca" in hosts  # landed on from the gate, so on the gate now
+    assert login_flow.origin_allowed(accounts, hosts)
+    assert not login_flow.origin_allowed("https://other.amazon.ca/", hosts)
+    assert site.visits == [HOME]
+
+
+async def test_a_redirect_that_leaves_the_site_is_not_read_for_links(web):
+    site = web(
+        {"https://evil.example/": {"links": [anchor("Sign in", SIGN_IN)]}},
+        {HOME: "https://evil.example/"},
+    )
+    outcome, detail = gave_up(await find(site_entry()))
+    assert outcome == "needs_user" and "outside the site" in detail
+    assert site.reads == []
+
+
+async def test_the_walk_says_where_the_form_was_found(web):
+    web({HOME: {"links": [anchor("Sign in", SIGN_IN)]}, SIGN_IN: {"state": BOTH}})
+    login_flow._FORM_HOST.set("")
+    await find(site_entry())
+    assert login_flow._FORM_HOST.get() == "www.amazon.ca"
+
+
+async def test_a_form_the_login_url_showed_is_not_a_walks_find(web):
+    web({"https://accounts.example.com/signin": {"state": BOTH}})
+    login_flow._FORM_HOST.set("")
+    entry = url_entry(LOGIN, ["accounts.example.com"], "example.com")
+    await find(entry)
+    assert login_flow._FORM_HOST.get() == ""
+
+
+# ------------------------------------------------------------------ MEDIUM-1: what counts
+
+
+@pytest.mark.parametrize(
+    ("state", "hop", "kind"),
+    [
+        (BOTH, 0, "form"),
+        ({**NO_FORM, "password": True}, 0, "form"),
+        (USERNAME_STEP, 0, "form"),  # autocomplete=username
+        (NEWSLETTER, 0, "weak"),
+        (NEWSLETTER, 1, "form"),  # after a sign-in link was followed
+        (POSTCODE, 0, "no"),
+        (POSTCODE, 1, "form"),  # a one-time-code step, after a link
+        (SIGN_UP, 0, "no"),
+        (SIGN_UP, 2, "no"),
+        (SIGN_UP_CONFIRM, 0, "no"),
+        ({**NO_FORM, "password": True, "password_new": True}, 1, "no"),
+        (NO_FORM, 0, "no"),
+    ],
+)
+def test_what_counts_as_the_sign_in_form(state, hop, kind):
+    assert login_discover._kind(state, hop) == kind
+
+
+async def test_a_newsletter_box_is_not_the_form_when_a_sign_in_link_exists(web):
+    site = web(
+        {
+            HOME: {"state": NEWSLETTER, "links": [anchor("Sign in", SIGN_IN)]},
+            SIGN_IN: {"state": USERNAME_STEP},
+        }
+    )
+    found = await find(site_entry())
+    assert found.form_url == SIGN_IN
+    assert site.visits == [HOME, SIGN_IN]
+
+
+async def test_a_newsletter_box_alone_is_taken_when_there_is_nothing_else(web):
+    """No link to follow: the page's one username field is the best there is, and the
+    login goes on (a wrong guess is a username typed, never a password)."""
+    web({HOME: {"state": NEWSLETTER}})
+    assert (await find(site_entry())).form_url == HOME
+
+
+async def test_a_postcode_field_read_as_a_code_is_not_the_form(web):
+    site = web(
+        {
+            HOME: {"state": POSTCODE, "links": [anchor("Log in", SIGN_IN)]},
+            SIGN_IN: {"state": BOTH},
+        }
+    )
+    assert (await find(site_entry())).form_url == SIGN_IN
+    assert site.visits == [HOME, SIGN_IN]
+
+
+async def test_a_postcode_field_alone_is_never_taken_from_the_home_page(web):
+    web({HOME: {"state": POSTCODE}})
+    outcome, _detail = gave_up(await find(site_entry()))
+    assert outcome == "needs_user"
+
+
+@pytest.mark.parametrize("sign_up", [SIGN_UP, SIGN_UP_CONFIRM], ids=["new", "confirm"])
+async def test_a_sign_up_form_is_never_the_form(web, sign_up):
+    """Typing the password of a good login into a sign-up form gets it frozen."""
+    site = web(
+        {
+            HOME: {"state": sign_up, "links": [anchor("Sign in", SIGN_IN)]},
+            SIGN_IN: {"state": BOTH},
+        }
+    )
+    assert (await find(site_entry())).form_url == SIGN_IN
+    assert site.visits == [HOME, SIGN_IN]
+
+
+@pytest.mark.parametrize("sign_up", [SIGN_UP, SIGN_UP_CONFIRM], ids=["new", "confirm"])
+async def test_a_sign_up_form_with_no_link_to_follow_is_still_not_taken(web, sign_up):
+    web({HOME: {"state": sign_up}})
+    outcome, _detail = gave_up(await find(site_entry()))
+    assert outcome == "needs_user"
+
+
+async def test_a_one_time_code_page_after_a_followed_link_is_the_codes_outcome(web):
+    web(
+        {
+            HOME: {"links": [anchor("Sign in", SIGN_IN)]},
+            SIGN_IN: {"state": {**NO_FORM, "otp": True}},
+        }
+    )
+    assert (await find(site_entry())).state["otp"] is True
+
+
+async def test_the_login_urls_own_fallback_follows_the_same_rules(web):
+    entry = url_entry(LOGIN, ["accounts.example.com"], "example.com")
+    web(
+        {
+            LOGIN: {},
+            "https://accounts.example.com/": {
+                "state": NEWSLETTER,
+                "links": [anchor("Log in", "https://accounts.example.com/new")],
+            },
+            "https://accounts.example.com/new": {"state": BOTH},
+        }
+    )
+    found = await find(entry)
+    assert found.form_url == "https://accounts.example.com/new"
+
+
+# ------------------------------------------------------------------ MEDIUM-2: origin first
+
+
+async def test_the_origin_is_checked_before_the_page_is_read(web):
+    """An off-site redirect lands on a page that has a form and a sign-in link: the
+    browser is asked nothing about it."""
+    off = "https://evil.example/"
+    site = web(
+        {off: {"state": BOTH, "links": [anchor("Sign in", SIGN_IN)]}}, {HOME: off}
+    )
+    outcome, detail = gave_up(await find(site_entry()))
+    assert outcome == "needs_user" and "outside the site" in detail
+    assert site.probed == [] and site.reads == []
+
+
+async def test_a_page_the_walk_pressed_its_way_off_the_site_is_not_read(web):
+    site = web(
+        {
+            HOME: {"links": [link("Log in", None, goes="https://evil.example/login")]},
+            "https://evil.example/login": {"state": BOTH},
+        }
+    )
+    outcome, detail = gave_up(await find(site_entry()))
+    assert outcome == "needs_user" and "outside the site" in detail
+    assert "https://evil.example/login" not in site.probed
 
 
 # ------------------------------------------------------------------ a login URL
@@ -309,34 +570,58 @@ async def test_the_login_url_is_tried_first_and_the_home_page_not_at_all(web):
     assert site.visits == [LOGIN]
 
 
-async def test_a_login_url_with_no_form_falls_back_to_the_home_page(web):
+async def test_a_login_url_with_no_form_falls_back_to_the_login_urls_own_host(web):
     site = web(
         {
             LOGIN: {},
-            "https://example.com/": {
-                "links": [anchor("Log in", "https://example.com/new")]
+            "https://accounts.example.com/": {
+                "links": [anchor("Log in", "https://accounts.example.com/new")]
             },
-            "https://example.com/new": {"state": BOTH},
+            "https://accounts.example.com/new": {"state": BOTH},
+        }
+    )
+    entry = url_entry(LOGIN, ["accounts.example.com"], "example.com")
+    found = await find(entry)
+    assert found.form_url == "https://accounts.example.com/new"
+    assert site.visits[:2] == [LOGIN, "https://accounts.example.com/"]
+
+
+async def test_the_fallback_is_not_dead_when_the_hosts_are_www_only(web):
+    """``hosts=[www.x]``: the fallback used to open ``https://x/``, which the entry
+    could not be typed on, so it never ran."""
+    login = "https://www.example.com/signin"
+    site = web(
+        {
+            login: {},
+            "https://www.example.com/": {
+                "links": [anchor("Log in", "https://www.example.com/new")]
+            },
+            "https://www.example.com/new": {"state": BOTH},
+        }
+    )
+    entry = url_entry(login, ["www.example.com"], "example.com")
+    assert (await find(entry)).form_url == "https://www.example.com/new"
+    assert site.visits[:2] == [login, "https://www.example.com/"]
+
+
+async def test_the_fallback_opens_the_login_urls_own_host_and_no_other(web):
+    """Whatever else the entry may be typed on, the walk starts at the root of the host
+    the login URL is on: it never opens the site's home page instead."""
+    site = web(
+        {
+            LOGIN: {},
+            "https://accounts.example.com/": {},
+            "https://example.com/": {"state": BOTH},
         }
     )
     entry = url_entry(LOGIN, ["accounts.example.com", "example.com"], "example.com")
-    found = await find(entry)
-    assert found.form_url == "https://example.com/new"
-    assert site.visits[:2] == [LOGIN, "https://example.com/"]
-
-
-async def test_the_fallback_never_widens_the_entry(web):
-    """The home page's host is not one the entry may be typed on: it is not opened,
-    and the login URL's own outcome stands."""
-    site = web({LOGIN: {}, "https://example.com/": {"state": BOTH}})
-    entry = url_entry(LOGIN, ["accounts.example.com"], "example.com")
     assert (await find(entry))[0] == "needs_user"
-    assert site.visits == [LOGIN]
+    assert "https://example.com/" not in site.visits
 
 
 async def test_a_fallback_that_finds_nothing_leaves_the_login_urls_outcome(web):
-    web({LOGIN: {}, "https://example.com/": {}})
-    entry = url_entry(LOGIN, ["accounts.example.com", "example.com"], "example.com")
+    web({LOGIN: {}, "https://accounts.example.com/": {}})
+    entry = url_entry(LOGIN, ["accounts.example.com"], "example.com")
     outcome, detail = await find(entry)
     assert outcome == "needs_user"
     assert "no username or password field" in detail
@@ -365,3 +650,222 @@ async def test_a_hand_edited_site_that_cannot_limit_a_password_types_nothing():
     entry = {"kind": "password", "site": "com", "username": "u", "password": "p"}
     with pytest.raises(ToolError, match="cannot limit a password"):
         await login_flow._sealed_login(None, entry)
+
+
+# ------------------------------------------------------------------ LOW-5 .. LOW-6
+
+
+def test_two_controls_that_share_a_target_or_have_no_text_have_different_keys():
+    icon_a = link("", None, 3, label="Sign in")
+    icon_b = link("", None, 4, label="Log in")
+    script_a = link("Sign in", "javascript:void(0)", 0)
+    script_b = link("Log in", "javascript:void(0)", 1)
+    keys = {login_discover._key(r) for r in (icon_a, icon_b, script_a, script_b)}
+    assert len(keys) == 4
+
+
+async def test_the_second_of_two_javascript_controls_is_still_pressed(web):
+    """The first press changes nothing the walk can see; both controls share the target
+    ``javascript:void(0)``. A key made of the target alone would call the second one
+    already followed."""
+    site = web(
+        {
+            HOME: {
+                "links": [
+                    link("Sign in", "javascript:void(0)", 0, goes=HOME),
+                    link("Log in", "javascript:void(0)", 1, goes="https://amazon.ca/l"),
+                ]
+            },
+            "https://amazon.ca/l": {"state": BOTH},
+        }
+    )
+    assert (await find(site_entry())).form_url == "https://amazon.ca/l"
+    assert site.clicks == ["Sign in", "Log in"]
+
+
+def test_a_link_goes_to_the_site_www_or_the_host_the_page_is_on_and_no_other():
+    trusted = login_discover.trusted_hosts("www.amazon.ca")
+    assert trusted == {"amazon.ca", "www.amazon.ca"}
+
+    def ok(href, here):
+        return login_discover._link_ok(href, here, trusted, lambda _url: True)
+
+    assert ok("https://amazon.ca/x", "https://accounts.amazon.ca/")
+    assert ok("https://www.amazon.ca/x", "https://accounts.amazon.ca/")
+    assert ok(
+        "https://accounts.amazon.ca/x", "https://accounts.amazon.ca/"
+    )  # same page host
+    assert not ok("https://accounts.amazon.ca/x", "https://www.amazon.ca/")
+    assert not ok("https://attacker.medium.com/x", "https://medium.com/")
+    assert not ok("not a url", HOME)
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        "https://www.amazon.ca%2fevil.example/",
+        "https://www.amazon.ca%00/",
+        "https://%77ww.amazon.ca/",
+    ],
+)
+def test_a_link_whose_host_holds_a_percent_is_not_followed(href):
+    trusted = login_discover.trusted_hosts("amazon.ca")
+    assert not login_discover._link_ok(href, HOME, trusted, lambda _url: True)
+    assert login_discover._link_ok(SIGN_IN, HOME, trusted, lambda _url: True)
+
+
+async def test_a_step_the_browser_refuses_is_a_clean_tool_error(web):
+    site = web(
+        {HOME: {"links": [anchor("Sign in", SIGN_IN)]}, SIGN_IN: {"state": BOTH}}
+    )
+    original = site.navigate
+
+    async def refuse_the_second(tab, url):
+        if url == SIGN_IN:
+            raise ProtocolException({"code": -32000, "message": "Cannot navigate"})
+        return await original(tab, url)
+
+    with mock.patch.object(login_flow, "_navigate", refuse_the_second):
+        with pytest.raises(ToolError, match=r"refused a step.*-32000") as caught:
+            await find(site_entry())
+    assert "Cannot navigate" not in str(caught.value)  # never the browser's own text
+
+
+async def test_a_link_that_cannot_load_is_the_outcome_not_an_exception(web):
+    web({HOME: {"links": [anchor("Sign in", "https://amazon.ca/gone")]}})
+    outcome, detail = gave_up(await find(site_entry()))
+    assert outcome == "needs_user" and "could not be loaded" in detail
+
+
+# ------------------------------------------------------------------ LOW-8: the budget
+
+
+async def test_the_walk_is_bounded_by_its_budget(web, monkeypatch):
+    """A page that shows nothing is waited on for :data:`WAIT_S` per page; the budget
+    ends the whole walk first."""
+    site = web({HOME: {}})
+    monkeypatch.setattr(login_discover, "WAIT_S", 30.0)
+    monkeypatch.setattr(login_discover, "POLL_S", 0.01)
+    ops = login_flow._ops(None, vault_site.hosts_of(site_entry()))
+    started = time.monotonic()
+    found = await login_discover.discover(
+        ops, HOME, login_discover.trusted_hosts("amazon.ca"), 0.2
+    )
+    assert isinstance(found, str) and "took longer than 0.2 s" in found
+    assert time.monotonic() - started < 5
+    assert site.visits == [HOME]
+
+
+async def test_a_site_only_login_walks_for_its_site_budget_and_a_url_for_the_fallbacks(
+    web, monkeypatch
+):
+    spent = []
+
+    async def spy(_ops, home, _trusted, budget):
+        spent.append((home, budget))
+        return "nothing"
+
+    monkeypatch.setattr(login_discover, "discover", spy)
+    web({LOGIN: {}})
+    await find(site_entry())
+    await find(url_entry(LOGIN, ["accounts.example.com"], "example.com"))
+    assert spent == [
+        ("https://amazon.ca/", login_discover.SITE_BUDGET_S),
+        ("https://accounts.example.com/", login_discover.FALLBACK_BUDGET_S),
+    ]
+
+
+def test_finding_the_form_and_typing_it_fit_the_login_budget():
+    typing = 70.0  # a two-step login with every wait spent (the comment on the budget)
+    first_try = login_flow.FIELD_WAIT_S + 2.0  # the login URL's wait and its re-reads
+    assert login_discover.SITE_BUDGET_S + typing <= login_flow.LOGIN_BUDGET_S
+    assert (
+        first_try + login_discover.FALLBACK_BUDGET_S + typing
+        <= login_flow.LOGIN_BUDGET_S
+    )
+
+
+# ------------------------------------------------------------------ the host, said
+
+
+class _Browser:
+    config = type("Config", (), {"port": 9})()
+
+
+class _Manager:
+    async def get_instance(self, _instance_id):
+        return {"browser": _Browser(), "options": None}
+
+
+@pytest.fixture
+def one_login(monkeypatch):
+    """``login_flow.run`` with everything that touches Chrome replaced, and the walk's
+    answer scripted: what is real is how ``run`` reports where the form was found."""
+    import contextlib
+
+    from stealth_chrome_devtools_mcp.embedded import (
+        debug_port_guard,
+        login_seal,
+        vault_store,
+    )
+
+    entry = {"kind": "password", "site": "amazon.ca", "frozen": None}
+    audits: list[tuple[tuple, dict]] = []
+
+    async def nothing(*_args):
+        return None
+
+    async def closed(*_args):
+        return True
+
+    @contextlib.asynccontextmanager
+    async def watch(_browser):
+        yield
+
+    async def sealed(_tab, _entry):
+        login_flow._FORM_HOST.set("accounts.amazon.ca")
+        return "logged_in", "signed in (a session cookie)"
+
+    monkeypatch.setattr(vault_store, "entry", lambda _label: entry)
+    monkeypatch.setattr(vault_store, "audit", lambda *a, **k: audits.append((a, k)))
+    monkeypatch.setattr(login_flow, "_check_launch", nothing)
+    monkeypatch.setattr(login_flow, "_open_sealed_tab", nothing)
+    monkeypatch.setattr(login_flow, "_sealed_login", sealed)
+    monkeypatch.setattr(login_flow, "_finish", closed)
+    monkeypatch.setattr(login_seal, "begin", lambda *_a: None)
+    monkeypatch.setattr(debug_port_guard, "watch", watch)
+    monkeypatch.setattr(debug_port_guard, "closed_windows", lambda _b: 0)
+    return audits
+
+
+async def test_the_result_and_the_audit_line_say_where_the_form_was_found(one_login):
+    result = await login_flow.run(_Manager(), "inst-1", "amazon", "agent")
+    assert result["outcome"] == "logged_in"
+    assert result["detail"].endswith(
+        "(the sign-in form was found on accounts.amazon.ca)"
+    )
+    assert one_login == [
+        (("amazon", "inst-1", "agent", "logged_in"), {"host": "accounts.amazon.ca"})
+    ]
+
+
+async def test_a_login_the_walk_did_not_help_leaves_the_result_and_audit_as_before(
+    one_login, monkeypatch
+):
+    async def sealed(_tab, _entry):
+        return "logged_in", "signed in (a session cookie)"
+
+    monkeypatch.setattr(login_flow, "_sealed_login", sealed)
+    result = await login_flow.run(_Manager(), "inst-1", "amazon", "agent")
+    assert result["detail"] == "signed in (a session cookie)"
+    assert one_login == [(("amazon", "inst-1", "agent", "logged_in"), {"host": None})]
+
+
+def test_a_percent_host_is_dropped_even_when_it_is_the_pages_own_host():
+    """The one case the host rules alone would let through: the page the browser is on
+    and the link name the same ``%`` host, which Chrome does not parse as written."""
+    trusted = login_discover.trusted_hosts("amazon.ca")
+    here = "https://www.amazon.ca%2fevil.example/"
+    assert not login_discover._link_ok(
+        "https://www.amazon.ca%2fevil.example/login", here, trusted, lambda _u: True
+    )

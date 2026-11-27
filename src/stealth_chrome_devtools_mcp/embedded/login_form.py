@@ -61,6 +61,18 @@ if TYPE_CHECKING:
 
 KINDS = ("username", "password")
 
+#: What :func:`probe` answers, every one a boolean.
+PROBE_KEYS = (
+    "username",
+    "password",
+    "otp",
+    "password_has_value",
+    "error",
+    "password_new",
+    "password_multi",
+    "username_hinted",
+)
+
 #: The longest :func:`wait_for_frame` waits for the page to produce a frame.
 FRAME_WAIT_S = 2.0
 
@@ -78,8 +90,9 @@ const visible = (el) => {
 };
 const inputs = Array.from(document.querySelectorAll('input')).filter(visible);
 const autocomplete = (el) => (el.getAttribute('autocomplete') || '').toLowerCase();
+const says = (el, token) => autocomplete(el).split(/\\s+/).includes(token);
 const isOtp = (el) => {
-    if (autocomplete(el).split(/\\s+/).includes('one-time-code')) return true;
+    if (says(el, 'one-time-code')) return true;
     const mode = (el.getAttribute('inputmode') || '').toLowerCase();
     return mode === 'numeric' && el.maxLength > 0 && el.maxLength <= 8;
 };
@@ -111,8 +124,11 @@ const usernames = () => {
 };
 """
 
-#: Answers ``{"username", "password", "otp", "password_has_value", "error"}``, all
-#: booleans.
+#: Answers ``{"username", "password", "otp", "password_has_value", "error",
+#: "password_new", "password_multi", "username_hinted"}``, all booleans. The last
+#: three tell a sign-in form from a sign-up form and from a newsletter box: a password
+#: field the page calls ``new-password``, two or more password fields (a confirmation),
+#: and a field that says ``autocomplete=username``.
 PROBE_JS = (
     "(() => {"
     + _LIB_JS
@@ -123,6 +139,11 @@ PROBE_JS = (
         otp: otps.length > 0,
         password_has_value: passwords.some((el) => el.value !== ''),
         error: errors().length > 0,
+        password_new: passwords.some((el) => says(el, 'new-password')),
+        password_multi: passwords.length >= 2,
+        username_hinted: inputs.some(
+            (el) => !isOtp(el) && textual(el) && says(el, 'username')
+        ),
     };
 })()"""
 )
@@ -161,18 +182,29 @@ const textOf = (el) => clean(el.innerText || el.value);
 """
 
 #: Answers a list of ``{"index", "text", "label", "title", "href"}``; ``href`` is the
-#: resolved target of an anchor, ``null`` for anything else.
+#: resolved target of an anchor (an SVG ``<a>``'s too, read from its ``baseVal``; ``''``
+#: when it cannot be resolved), ``null`` for anything else, which is pressed, not
+#: followed.
 LINKS_JS = (
     "(() => {"
     + _LIB_JS
     + _REACH_JS
     + """
+    const target = (el) => {
+        if (el.localName !== 'a') return null;
+        if (typeof el.href === 'string') return el.href;
+        try {
+            return new URL(el.href.baseVal, el.baseURI).href;
+        } catch (e) {
+            return '';
+        }
+    };
     return reach.map((el, index) => ({
         index,
         text: textOf(el),
         label: clean(el.getAttribute('aria-label')),
         title: clean(el.getAttribute('title')),
-        href: el.localName === 'a' && typeof el.href === 'string' ? el.href : null,
+        href: target(el),
     }));
 })()"""
 )
@@ -279,9 +311,7 @@ async def probe(tab: Tab, frame_id: str | None = None) -> dict[str, bool]:
     With ``frame_id`` that one frame; without, the top document and its direct
     child frames together (a flag is true when any of them has it)."""
     frames = [cdp.page.FrameId(frame_id)] if frame_id else await _frame_ids(tab)
-    answer = dict.fromkeys(
-        ("username", "password", "otp", "password_has_value", "error"), False
-    )
+    answer = dict.fromkeys(PROBE_KEYS, False)
     for frame in frames:
         result = await _evaluate(tab, frame, PROBE_JS, by_value=True)
         if result is not None and isinstance(result.value, dict):
@@ -390,13 +420,16 @@ def rank_links(
 ) -> list[dict[str, object]]:
     """The records that look like a way to a sign-in form, likeliest first (ties in
     document order). An anchor is kept only when its target passes ``allowed`` (the
-    caller's host gate); a ``javascript:`` anchor has no target and is kept like a
-    button, since pressing it cannot leave the page."""
+    caller's host gate), and one whose target could not be resolved is dropped; a
+    ``javascript:`` anchor has no target and is kept like a button, whose press is
+    judged by where the tab then is."""
 
     def reachable(record: dict[str, object]) -> bool:
         href = record.get("href")
-        if not isinstance(href, str) or not href:
+        if href is None:
             return True
+        if not isinstance(href, str) or not href:
+            return False
         return href.lower().startswith("javascript:") or allowed(href)
 
     scored = [(_score(record), record) for record in records if reachable(record)]
@@ -472,6 +505,7 @@ async def clear_passwords(tab: Tab) -> None:
 __all__ = [
     "KINDS",
     "PROBE_JS",
+    "PROBE_KEYS",
     "clear_passwords",
     "find_field",
     "form_action",
