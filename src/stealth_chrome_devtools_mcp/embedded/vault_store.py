@@ -402,14 +402,22 @@ def freeze(label: str) -> None:
     raise vault_crypto.VaultError("the vault file kept changing; nothing was frozen")
 
 
-def audit(label: str, instance_id: str, caller: str, outcome: str) -> None:
-    """Append one line to the audit log: time, label, instance, caller, outcome.
+def audit(
+    label: str,
+    instance_id: str,
+    caller: str,
+    outcome: str,
+    host: str | None = None,
+) -> None:
+    """Append one line to the audit log: time, label, instance, caller, outcome, and
+    the ``host`` a sign-in form was found on when a walk of the site found it (T-22231).
 
     Never a secret and never a username. Best effort: a log that cannot be
     written is reported (without detail) and does not break the login."""
     record = {
         "time": datetime.now(tz=timezone.utc).isoformat(timespec="seconds"),
         **dict(zip(_AUDIT_KEYS, (label, instance_id, caller, outcome), strict=True)),
+        **({"host": host} if host else {}),
     }
     line = secret_registry.redact(json.dumps(record, separators=(",", ":"))) + "\n"
     try:

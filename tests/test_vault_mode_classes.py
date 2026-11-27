@@ -989,6 +989,8 @@ NAVIGATION_SITES = {
     ("embedded/browser_manager.py", "BrowserManager.navigate"): "the `navigate` tool: refuse_urls runs first",
     ("embedded/browser_trust.py", "profile_refusal"): "the product's own page read",
     ("embedded/login_flow.py", "_open_sealed_tab"): "about:blank",
+    ("embedded/login_discover.py", "_walk"): "the home page of the vault entry's own site or login host (a person's, never an agent's), through login_flow's one navigation",
+    ("embedded/login_discover.py", "_follow"): "a sign-in link found on that site, whose target passed the entry's host gate and is the site, www or the page's own host, through login_flow's one navigation",
     ("embedded/login_flow.py", "_navigate"): "THE login navigation: the vault entry's login_url or its site's home page (a person's, never an agent's), or a sign-in link found there whose target passed the entry's host gate",
     ("embedded/login_persistence.py", "_set_restore_pref"): "chrome://settings, the product's own (why WebUI pages are hidden, not blanked)",
     ("embedded/navigation_milestone.py", "_send_navigate.send"): "the navigate tool's URL, after refuse_urls",

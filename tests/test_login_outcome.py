@@ -139,7 +139,7 @@ class RevisitTab:
 
 
 def revisit(monkeypatch, state, url):
-    async def wait_for(_tab, _seconds, ready):
+    async def wait_for(_tab, _seconds, ready, _hosts=None):
         assert ready(state, url) in (True, False)
         return state, url
 
