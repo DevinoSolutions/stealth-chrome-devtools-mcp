@@ -21,7 +21,7 @@ import pathlib
 import pytest
 
 from fakes import FakeBrowserManager, call_tool
-from stealth_chrome_devtools_mcp import cli_login
+from stealth_chrome_devtools_mcp import cli_login, cli_login_fleet
 from stealth_chrome_devtools_mcp.embedded import (
     backend_registry,
     dynamic_hook_ai_interface,
@@ -32,7 +32,14 @@ from stealth_chrome_devtools_mcp.embedded import (
     vault_store,
 )
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
-from vault_helpers import LOOPBACK_ENV, make_vault, password_entry, reset
+from vault_helpers import (
+    LOOPBACK_ENV,
+    FakeBackend,
+    fake_fleet,
+    make_vault,
+    password_entry,
+    reset,
+)
 
 SRC = (
     pathlib.Path(__file__).resolve().parents[1] / "src" / "stealth_chrome_devtools_mcp"
@@ -647,7 +654,7 @@ def test_unlock_runs_the_census_before_a_passphrase_is_asked(monkeypatch, capsys
         cli_login, "_hidden", lambda _p: pytest.fail("a passphrase was asked for")
     )
     posted = []
-    monkeypatch.setattr(cli_login, "_post_key", lambda *a: posted.append(a))
+    monkeypatch.setattr(cli_login_fleet, "hand_key", lambda *a: posted.append(a))
     assert _run("unlock", duration=None) == 1
     err = capsys.readouterr().err
     assert "has run X" in err
@@ -660,7 +667,15 @@ def test_unlock_goes_on_when_every_backend_is_clean(monkeypatch, capsys):
     monkeypatch.setattr(cli_login, "_require_terminal", lambda _what: None)
     monkeypatch.setattr(cli_login, "_backend_problems", list)
     monkeypatch.setattr(cli_login, "_hidden", lambda _p: "correct horse")
-    monkeypatch.setattr(cli_login, "_post_key", lambda *a: (200, {"entries": 1}))
+    monkeypatch.setattr(
+        cli_login_fleet,
+        "hand_key",
+        lambda *a: [
+            cli_login_fleet.Report(
+                cli_login_fleet.own_release(), 1, "unlocked", "1 logins", True
+            )
+        ],
+    )
     assert _run("unlock", duration=None) == 0
     assert "unlocked" in capsys.readouterr().out
 
@@ -673,11 +688,7 @@ def test_unlock_says_why_when_the_backend_refuses_the_key_as_tainted(
     monkeypatch.setattr(cli_login, "_require_terminal", lambda _what: None)
     monkeypatch.setattr(cli_login, "_backend_problems", list)
     monkeypatch.setattr(cli_login, "_hidden", lambda _p: "correct horse")
-    monkeypatch.setattr(
-        cli_login,
-        "_post_key",
-        lambda *a: (409, {"error": "this backend has run create_dynamic_hook"}),
-    )
+    fake_fleet(monkeypatch, {1: FakeBackend("9.9", mode="refuses")})
     assert _run("unlock", duration=None) == 1
     err = capsys.readouterr().err
     assert "this backend has run create_dynamic_hook" in err
@@ -690,10 +701,10 @@ def test_status_reports_a_backend_that_ran_caller_python_and_a_disagreement(
     monkeypatch.setattr(
         cli_login, "_backend_problems", lambda: ["the backend on port 7 has run X"]
     )
+    gone = FakeBackend("9.9")
+    fake_fleet(monkeypatch, {7: gone})
     monkeypatch.setattr(
-        cli_login,
-        "_request",
-        lambda *a, **k: (200, {"exists": False, "unlocked": False, "expires_in": None}),
+        gone, "answer", lambda *a: _Reply(200, {"exists": False, "unlocked": False})
     )
     assert _run("status") == 0
     out = capsys.readouterr().out
@@ -703,7 +714,6 @@ def test_status_reports_a_backend_that_ran_caller_python_and_a_disagreement(
 
 def test_status_says_so_when_every_backend_is_clean(monkeypatch, capsys):
     monkeypatch.setattr(cli_login, "_backend_problems", list)
-    monkeypatch.setattr(cli_login, "_request", _no_backend)
     assert _run("status") == 0
     assert "no registered backend has run caller Python" in capsys.readouterr().out
 

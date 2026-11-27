@@ -22,13 +22,16 @@ from stealth_chrome_devtools_mcp import cli, cli_login, secret_prompt
 from stealth_chrome_devtools_mcp.embedded import (
     backend_token,
     device_key,
+    singleton,
     vault_crypto,
     vault_routes,
     vault_store,
 )
 from vault_helpers import (
     PASSPHRASE,
+    FakeBackend,
     fake_account_store,
+    fake_fleet,
     make_vault,
     password_entry,
     provider_entry,
@@ -497,7 +500,19 @@ def backend(monkeypatch):
         reply = client.request(method, path, json=body, headers=AUTH)
         return reply.status_code, reply.json()
 
+    entry = {"port": 1, "version": singleton._server_version(), "pid": 1}
+
+    def census():
+        return [dict(entry)], []
+
+    def ask_one(asked, path, method="GET", body=None):
+        sent.append((method, path))
+        reply = client.request(method, path, json=body, headers=AUTH)
+        return cli_login._Answer(1, asked, reply)
+
     monkeypatch.setattr(cli_login, "_request", request)
+    monkeypatch.setattr(cli_login, "_census", census)
+    monkeypatch.setattr(cli_login, "_ask_one", ask_one)
     return sent
 
 
@@ -509,7 +524,8 @@ def test_unlock_hands_the_key_to_the_backend_and_prints_no_secret(term, backend)
     assert "1 logins" in term.out
     assert PASSPHRASE not in term.out + term.err
     assert PASSWORD not in term.out + term.err
-    assert [m for m, _ in backend] == ["POST"]
+    # the caller-Python gate asks first, then the key goes out: one POST
+    assert [m for m, p in backend if p != vault_routes.CALLER_PYTHON_PATH] == ["POST"]
 
 
 def test_unlock_for_sets_the_expiry(term, backend):
@@ -521,7 +537,7 @@ def test_unlock_for_sets_the_expiry(term, backend):
 def test_unlock_with_a_wrong_passphrase_never_reaches_the_backend(term, backend):
     make_vault({"work": password_entry()})
     assert term.run("unlock", hidden=["wrong"]) == 1
-    assert backend == []
+    assert [m for m, _ in backend if m == "POST"] == []  # no key was sent
     assert vault_store.status()["unlocked"] is False
 
 
@@ -554,14 +570,14 @@ def test_lock_drops_the_key_and_status_says_so(term, backend):
     assert term.run("lock") == 0
     assert vault_store.status()["unlocked"] is False
     assert term.run("status") == 0
-    assert "backend: locked" in term.out
+    assert ": locked" in term.out
 
 
 def test_status_and_lock_without_a_backend_are_news_not_errors(term):
     make_vault({"work": password_entry()})
     assert term.run("status") == 0
     assert "exists" in term.out
-    assert "no backend" in term.out
+    assert "none is registered" in term.out
     assert term.run("lock") == 0
 
 
@@ -600,16 +616,12 @@ def test_a_write_with_no_backend_just_succeeds(term):
 
 def test_the_key_is_sent_as_base64_of_32_bytes(term, monkeypatch):
     make_vault({"work": password_entry()})
-    seen = {}
-
-    def request(method, path, body=None):
-        seen["body"] = body
-        return 200, {"unlocked": True, "entries": 1}
-
-    monkeypatch.setattr(cli_login, "_request", request)
+    one = FakeBackend(singleton._server_version())
+    fake_fleet(monkeypatch, {1: one})
     assert term.run("unlock", hidden=[PASSPHRASE]) == 0
-    assert len(base64.b64decode(seen["body"]["key"])) == 32
-    assert seen["body"]["ttl_seconds"] is None
+    (body,) = one.keys
+    assert len(base64.b64decode(body["key"])) == 32
+    assert body["ttl_seconds"] is None
 
 
 # ------------------------------------------------------------------------- audit

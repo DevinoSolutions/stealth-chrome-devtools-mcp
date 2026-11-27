@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING
 
 from stealth_chrome_devtools_mcp import (
     cli_login_device,
+    cli_login_fleet,
     cli_login_site,
     secret_prompt,
 )
@@ -407,46 +408,6 @@ def _request(method: str, path: str, body: object = None) -> tuple[int, dict]:
     return reply.status_code, payload if isinstance(payload, dict) else {}
 
 
-def _post_key(key: bytes, ttl_seconds: float | None) -> tuple[int, dict]:
-    import base64
-
-    from stealth_chrome_devtools_mcp.embedded import vault_routes
-
-    return _request(
-        "POST",
-        vault_routes.UNLOCK_PATH,
-        {"key": base64.b64encode(key).decode("ascii"), "ttl_seconds": ttl_seconds},
-    )
-
-
-def _status_path() -> str:
-    from stealth_chrome_devtools_mcp.embedded import vault_routes
-
-    return vault_routes.STATUS_PATH
-
-
-def _reload_backend(key: bytes) -> None:
-    """After a write: if a running backend holds the vault unlocked, hand it the
-    key again so it registers the new passwords at once. Keeps the unlock's
-    remaining time (a limited unlock must not become unlimited here)."""
-    try:
-        code, state = _request("GET", _status_path())
-        if code != HTTPStatus.OK or state.get("unlocked") is not True:
-            return
-        code, _ = _post_key(key, state.get("expires_in"))
-    except _NoBackendError:
-        return
-    except _RefusedError as exc:
-        print(f"note: the running backend was not refreshed: {exc}", file=sys.stderr)
-        return
-    if code != HTTPStatus.OK:
-        print(
-            f"note: the running backend did not take the new vault (HTTP {code}); "
-            "run `stealthy login unlock` again",
-            file=sys.stderr,
-        )
-
-
 # -------------------------------------------------------------------- commands
 
 
@@ -454,7 +415,7 @@ def _reload_backend(key: bytes) -> None:
 class _Answer:
     """What one recorded backend said to one request."""
 
-    port: int
+    port: object
     entry: dict[str, object]
     reply: httpx.Response
 
@@ -513,50 +474,66 @@ def _backend_gone(entry: dict[str, object]) -> bool:
         return False
 
 
+def _census() -> tuple[list[dict[str, object]], list[str]]:
+    """THE one census of backends: ``(entries, problems)``, every backend the registry
+    records (with a port) and the sentence when the registry cannot be read. ``lock``,
+    ``destroy``, the caller-Python gate, ``unlock``, ``status`` and the re-key after a
+    write all ask these and no other."""
+    from stealth_chrome_devtools_mcp.embedded import backend_registry
+
+    problem = _registry_problem()
+    entries = [
+        dict(entry)
+        for entry in backend_registry.read_backends(backend_registry.SERVER_STATE_FILE)
+        if isinstance(entry.get("port"), int)
+    ]
+    return entries, [problem] if problem else []
+
+
+def _ask_one(
+    entry: dict[str, object], path: str, method: str = "GET", body: object = None
+) -> _Answer | str | None:
+    """One request to one recorded backend: its :class:`_Answer`; ``None`` when it is
+    DEAD; else the sentence saying nobody can vouch for it (it did not answer, or
+    refused a connection while its process runs)."""
+    import httpx
+
+    from stealth_chrome_devtools_mcp.embedded import backend_token, singleton
+
+    port = entry["port"]
+    url = urllib.parse.urlsplit(singleton._backend_http_url(port))._replace(path=path)
+    sent: dict[str, object] = {"headers": backend_token.auth_headers()}
+    if body is not None:
+        sent["json"] = body
+    who = f"the backend on port {port} (release {entry.get('version', '?')})"
+    try:
+        with httpx.Client(trust_env=False, timeout=5.0) as client:
+            reply = client.request(method, url.geturl(), **sent)
+    except httpx.ConnectError:
+        if _backend_gone(entry):
+            return None
+        return (
+            f"{who} (pid {entry.get('pid', '?')}) refused a connection but its "
+            "process is still running"
+        )
+    except httpx.HTTPError as exc:
+        return f"{who} did not answer ({type(exc).__name__})"
+    return _Answer(port, entry, reply)
+
+
 def _ask_each_backend(
     path: str, method: str = "GET"
 ) -> tuple[list[_Answer], list[str]]:
-    """Ask every backend the registry records: ``(answers, problems)``. A problem is
-    a backend nobody can vouch for: it did not answer, or refused a connection while
-    its process runs, or the registry itself cannot be read."""
-    import httpx
-
-    from stealth_chrome_devtools_mcp.embedded import (
-        backend_registry,
-        backend_token,
-        singleton,
-    )
-
+    """Ask every backend of the census: ``(answers, problems)``. A problem is a
+    backend nobody can vouch for, or the registry itself being unreadable."""
+    entries, problems = _census()
     answers: list[_Answer] = []
-    problems = []
-    registry = _registry_problem()
-    if registry is not None:
-        problems.append(registry)
-    for entry in backend_registry.read_backends(backend_registry.SERVER_STATE_FILE):
-        port = entry.get("port")
-        if not isinstance(port, int):
-            continue
-        url = urllib.parse.urlsplit(singleton._backend_http_url(port))._replace(
-            path=path
-        )
-        try:
-            with httpx.Client(trust_env=False, timeout=5.0) as client:
-                reply = client.request(
-                    method, url.geturl(), headers=backend_token.auth_headers()
-                )
-        except httpx.ConnectError:
-            if not _backend_gone(entry):
-                problems.append(
-                    f"the backend on port {port} (pid {entry.get('pid', '?')}) "
-                    "refused a connection but its process is still running"
-                )
-            continue
-        except httpx.HTTPError as exc:
-            problems.append(
-                f"the backend on port {port} did not answer ({type(exc).__name__})"
-            )
-            continue
-        answers.append(_Answer(port, entry, reply))
+    for entry in entries:
+        got = _ask_one(entry, path, method)
+        if isinstance(got, str):
+            problems.append(got)
+        elif got is not None:
+            answers.append(got)
     return answers, problems
 
 
@@ -777,7 +754,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     if not provider:
         entry["frozen"] = None
     _write(header, key, entries)
-    _reload_backend(key)
+    cli_login_fleet.refresh(key)
     print(f"updated {args.label}")
     if args.site and not provider and entry.get("login_url") is None:
         print(f"{args.label}: {vault_site.gate_text(args.site)}")
@@ -791,7 +768,7 @@ def _cmd_remove(args: argparse.Namespace) -> int:
         raise _RefusedError(f"there is no login {args.label!r}")
     del entries[args.label]
     _write(header, key, entries)
-    _reload_backend(key)
+    cli_login_fleet.refresh(key)
     print(f"removed {args.label}")
     return 0
 
@@ -809,30 +786,35 @@ def _cmd_unlock(args: argparse.Namespace) -> int:
         vault_crypto.open_sealed(key, document)
     except vault_crypto.VaultError as exc:
         raise _RefusedError(vault_crypto.refusal(exc)) from None
-    code, reply = _post_key(key, args.duration)
-    if code == HTTPStatus.OK:
-        until = (
-            f" for {args.duration:g}s" if args.duration else " until the backend exits"
+    reports = cli_login_fleet.hand_key(key, args.duration)
+    if not reports:
+        raise _NoBackendError(
+            "no backend is registered on this machine; any `stealthy` tool call "
+            "starts one"
         )
-        print(f"unlocked ({reply.get('entries')} logins){until}")
+    for report in reports:
+        print(report.line())
+    own = cli_login_fleet.own_release()
+    got = [r for r in reports if r.state == cli_login_fleet.UNLOCKED]
+    if any(r.own for r in got):
+        until = f" for {args.duration:g}s" if args.duration else " until it exits"
+        print(f"unlocked {len(got)} of {len(reports)} backends{until}")
         return 0
-    if code == HTTPStatus.UNAUTHORIZED:
-        raise _RefusedError("the backend refused this shell's token (HTTP 401)")
-    if code == HTTPStatus.CONFLICT and isinstance(reply.get("error"), str):
-        raise _RefusedError(f"the backend refused the key: {reply['error']}")
-    raise _RefusedError(f"the backend did not unlock (HTTP {code})")
+    if got:
+        raise _RefusedError(
+            f"unlocked {len(got)} backend(s), but none is release {own}, this "
+            "shell's own; the session you use may be one of the others"
+        )
+    why = "; ".join(r.detail for r in reports if r.detail)
+    raise _RefusedError(f"no backend was unlocked: {why}")
 
 
 def _cmd_lock(_args: argparse.Namespace) -> int:
-    from stealth_chrome_devtools_mcp.embedded import vault_routes
-
-    try:
-        code, _ = _request("POST", vault_routes.LOCK_PATH)
-    except _NoBackendError as exc:
-        print(f"nothing to lock: {exc}")
-        return 0
-    if code != HTTPStatus.OK:
-        raise _RefusedError(f"the backend did not lock (HTTP {code})")
+    warnings = _lock_everywhere()
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    if warnings:
+        raise _RefusedError("not every backend could be locked")
     print("locked")
     return 0
 
@@ -854,28 +836,11 @@ def _cmd_status(_args: argparse.Namespace) -> int:
             print(f"backends: ! {problem}")
     else:
         print("backends: no registered backend has run caller Python")
-    try:
-        code, state = _request("GET", _status_path())
-    except _NoBackendError as exc:
-        print(f"backend: {exc}")
-        return 0
-    if code != HTTPStatus.OK:
-        raise _RefusedError(
-            f"the backend did not answer the status request (HTTP {code})"
-        )
-    if state.get("exists") is not here:
-        print(
-            "warning: this shell and the backend disagree about whether a vault "
-            f"exists (shell: {here}, backend: {state.get('exists')}); they are "
-            "using different home directories, and the backend is not in vault mode "
-            "unless it sees the file"
-        )
-    if not state.get("unlocked"):
-        print("backend: locked")
-    elif state.get("expires_in") is None:
-        print("backend: unlocked until it exits")
-    else:
-        print(f"backend: unlocked, {state['expires_in']:.0f}s left")
+    reports = cli_login_fleet.status_reports(here)
+    if not reports:
+        print("backends: none is registered; any `stealthy` tool call starts one")
+    for report in reports:
+        print(report.line())
     return 0
 
 

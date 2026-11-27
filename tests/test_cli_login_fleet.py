@@ -1,0 +1,404 @@
+"""``unlock``, ``status``, ``lock`` and the re-key after a write reach EVERY backend.
+
+Found live (T-22231): ``unlock`` opened a 2.1.69 backend while the session ran 2.1.71,
+because the CLI used the ONE backend ``singleton`` resolves. The backends here are fakes
+registered in the census (``vault_helpers.fake_fleet``); ``cli_login._request``, the
+single-backend path, fails the test if anything asks it.
+"""
+
+from __future__ import annotations
+
+import base64
+from typing import ClassVar
+
+import httpx
+import pytest
+
+from stealth_chrome_devtools_mcp import cli_login, cli_login_fleet
+from stealth_chrome_devtools_mcp.embedded import (
+    backend_token,
+    singleton,
+    vault_crypto,
+    vault_routes,
+    vault_store,
+)
+from test_cli_login import PASSWORD, Terminal, init
+from vault_helpers import (
+    PASSPHRASE,
+    FakeBackend,
+    fake_fleet,
+    make_vault,
+    password_entry,
+    reset,
+)
+
+OWN = "2.1.71"
+
+
+@pytest.fixture(autouse=True)
+def vault(tmp_path, monkeypatch):
+    monkeypatch.setattr(vault_crypto, "SCRYPT_N", 2**10)
+    monkeypatch.setattr(vault_store, "VAULT_PATH", tmp_path / "vault.json")
+    monkeypatch.setattr(vault_store, "AUDIT_PATH", tmp_path / "audit.jsonl")
+    monkeypatch.setattr(singleton, "_server_version", lambda: OWN)
+    reset()
+
+    def not_the_resolved_one(*_a, **_k):
+        pytest.fail("a command used the ONE backend singleton resolves")
+
+    monkeypatch.setattr(cli_login, "_request", not_the_resolved_one)
+    yield
+    reset()
+
+
+@pytest.fixture
+def term(monkeypatch, capsys):
+    return Terminal(monkeypatch, capsys)
+
+
+def desktop():
+    """The reviewer's desktop: a dead 2.1.47, 2.1.69, 2.1.70 and two 2.1.71."""
+    return {
+        1: FakeBackend("2.1.47", mode="dead"),
+        39114: FakeBackend("2.1.69"),
+        2: FakeBackend("2.1.70"),
+        62132: FakeBackend(OWN),
+        3: FakeBackend(OWN),
+    }
+
+
+def unlock(term, *argv):
+    return term.run("unlock", *argv, hidden=[PASSPHRASE])
+
+
+def posts(sent, path=vault_routes.UNLOCK_PATH):
+    return sorted(port for port, method, p in sent if method == "POST" and p == path)
+
+
+@pytest.fixture(autouse=True)
+def _terminal(monkeypatch):
+    monkeypatch.setattr(cli_login, "_require_terminal", lambda _what: None)
+
+
+# ------------------------------------------------------------------ unlock
+
+
+def test_unlock_reaches_every_backend_of_every_release(term, monkeypatch):
+    make_vault({"work": password_entry()})
+    backends = desktop()
+    sent = fake_fleet(monkeypatch, backends)
+    assert unlock(term) == 0, term.err
+    assert posts(sent) == [1, 2, 3, 39114, 62132]  # the dead one is asked, skipped
+    assert all(b.unlocked for p, b in backends.items() if p != 1)
+    for line in (
+        "  2.1.69 port 39114: unlocked (1 logins)",
+        "  2.1.70 port 2: unlocked (1 logins)",
+        f"  {OWN} port 62132: unlocked (1 logins)",
+        f"  {OWN} port 3: unlocked (1 logins)",
+    ):
+        assert line in term.out.splitlines()
+    assert "2.1.47" not in term.out  # a dead backend is not a backend
+    assert "unlocked 4 of 4 backends until it exits" in term.out
+
+
+def test_unlock_prints_no_secret_and_sends_the_same_key_to_all(term, monkeypatch):
+    make_vault({"work": password_entry()})
+    backends = desktop()
+    fake_fleet(monkeypatch, backends)
+    assert unlock(term, "--for", "8h") == 0
+    bodies = [b.keys[0] for p, b in backends.items() if b.keys]
+    assert len({b["key"] for b in bodies}) == 1
+    assert len(base64.b64decode(bodies[0]["key"])) == 32
+    assert {b["ttl_seconds"] for b in bodies} == {28800}
+    everything = term.out + term.err
+    assert PASSPHRASE not in everything and bodies[0]["key"] not in everything
+    assert "for 28800s" in term.out
+
+
+def test_a_silent_a_refusing_and_an_old_backend_do_not_stop_the_others(
+    term, monkeypatch
+):
+    make_vault({"work": password_entry()})
+    backends = {
+        1: FakeBackend("2.1.60", mode="silent"),
+        2: FakeBackend("2.1.50", mode="old"),
+        3: FakeBackend("2.1.70", mode="refuses"),
+        4: FakeBackend(OWN),
+    }
+    fake_fleet(monkeypatch, backends)
+    monkeypatch.setattr(
+        cli_login, "_backend_problems", list
+    )  # the gate is its own test
+    assert unlock(term) == 0, term.err
+    assert backends[4].unlocked
+    assert "2.1.60 port 1: unreachable (the backend on port 1" in term.out
+    assert "2.1.50 port 2: refused (too old: it has no vault routes (HTTP 404))" in (
+        term.out
+    )
+    assert "2.1.70 port 3: refused (it refused the key: this backend has run" in (
+        term.out
+    )
+    assert f"{OWN} port 4: unlocked" in term.out
+    assert "unlocked 1 of 4 backends" in term.out
+
+
+def test_the_exit_code_says_whether_a_backend_of_this_release_was_unlocked(
+    term, monkeypatch
+):
+    """The incident: only the older backend took the key. That is not a success."""
+    make_vault({"work": password_entry()})
+    backends = {
+        39114: FakeBackend("2.1.69"),
+        62132: FakeBackend(OWN, mode="refuses"),
+    }
+    fake_fleet(monkeypatch, backends)
+    monkeypatch.setattr(cli_login, "_backend_problems", list)
+    assert unlock(term) == 1
+    assert backends[39114].unlocked  # it did take it, and the line says so
+    assert "2.1.69 port 39114: unlocked" in term.out
+    assert f"none is release {OWN}" in term.err
+    assert "shell's own" in term.err
+
+
+def test_nothing_unlocked_is_exit_1_and_says_why(term, monkeypatch):
+    make_vault({"work": password_entry()})
+    fake_fleet(monkeypatch, {1: FakeBackend(OWN, mode="refuses")})
+    monkeypatch.setattr(cli_login, "_backend_problems", list)
+    assert unlock(term) == 1
+    assert "no backend was unlocked" in term.err
+    assert "this backend has run create_dynamic_hook" in term.err
+
+
+def test_no_registered_backend_is_exit_3_as_before(term, monkeypatch):
+    make_vault({"work": password_entry()})
+    fake_fleet(monkeypatch, {1: FakeBackend("2.1.47", mode="dead")})
+    assert unlock(term) == 3
+    assert "no backend is registered" in term.err
+
+
+def test_a_wrong_passphrase_sends_no_key_to_any_backend(term, monkeypatch):
+    make_vault({"work": password_entry()})
+    sent = fake_fleet(monkeypatch, desktop())
+    assert term.run("unlock", hidden=["wrong"]) == 1
+    assert posts(sent) == []
+
+
+def test_the_census_gate_still_stops_unlock_when_a_backend_ran_caller_python(
+    term, monkeypatch
+):
+    """Unchanged: a backend that cannot vouch for itself stops the key going out."""
+    make_vault({"work": password_entry()})
+    sent = fake_fleet(
+        monkeypatch, {1: FakeBackend(OWN), 2: FakeBackend("2.1.50", mode="old")}
+    )
+    assert unlock(term) == 1
+    assert "nothing was unlocked" in term.err
+    assert posts(sent) == []
+
+
+# ------------------------------------------------------------------ the re-key
+
+
+def test_the_rekey_after_add_reaches_every_unlocked_backend(term, monkeypatch):
+    init(term)
+    backends = {
+        39114: FakeBackend("2.1.69", unlocked=True, expires_in=600.0),
+        62132: FakeBackend(OWN, unlocked=True, expires_in=None),
+        3: FakeBackend(OWN),  # locked: never handed a key
+        4: FakeBackend("2.1.47", mode="dead"),
+        5: FakeBackend("2.1.50", mode="old"),
+    }
+    sent = fake_fleet(monkeypatch, backends)
+    code = term.run(
+        "add",
+        "amazon.ca",
+        "--user",
+        "me@example.test",
+        hidden=[PASSPHRASE, PASSWORD, PASSWORD],
+    )
+    assert code == 0, term.err
+    assert posts(sent) == [39114, 62132]
+    assert backends[39114].keys[0]["ttl_seconds"] == 600.0  # a limit stays a limit
+    assert backends[62132].keys[0]["ttl_seconds"] is None
+    assert backends[3].unlocked is False and backends[3].keys == []
+    assert term.err == ""  # success is silent, as before
+
+
+def test_the_rekey_names_a_backend_that_did_not_take_the_new_vault(term, monkeypatch):
+    init(term)
+    refusing = FakeBackend(OWN, unlocked=True, mode="refuses")  # unlocked, key refused
+    fine = FakeBackend("2.1.69", unlocked=True)
+    sent = fake_fleet(monkeypatch, {1: refusing, 2: fine})
+    code = term.run(
+        "add", "amazon.ca", "--user", "u@example.test", hidden=[PASSPHRASE, "p", "p"]
+    )
+    assert code == 0
+    assert posts(sent) == [1, 2]  # the other one was still handed the key
+    assert len(fine.keys) == 1
+    assert f"note: the backend {OWN} on port 1 did not take the new vault" in term.err
+    assert "(HTTP 409)" in term.err
+    assert "stealthy login unlock" in term.err
+
+
+# ------------------------------------------------------------------ status, lock
+
+
+def test_status_lists_every_backend_with_its_lock_state(term, monkeypatch):
+    make_vault({"work": password_entry()})
+    fake_fleet(
+        monkeypatch,
+        {
+            1: FakeBackend("2.1.47", mode="dead"),
+            39114: FakeBackend("2.1.69", unlocked=True),
+            62132: FakeBackend(OWN, unlocked=True, expires_in=90.0),
+            3: FakeBackend(OWN),
+            4: FakeBackend("2.1.50", mode="old"),
+            5: FakeBackend("2.1.60", mode="silent"),
+        },
+    )
+    assert term.run("status") == 0
+    lines = term.out.splitlines()
+    assert "  2.1.69 port 39114: unlocked until it exits" in lines
+    assert f"  {OWN} port 62132: unlocked, 90s left" in lines
+    assert f"  {OWN} port 3: locked" in lines
+    assert any(line.startswith("  2.1.50 port 4: no vault status") for line in lines)
+    assert any(line.startswith("  2.1.60 port 5: unreachable") for line in lines)
+    assert "2.1.47" not in term.out
+
+
+def test_lock_locks_every_backend_not_only_the_resolved_one(term, monkeypatch):
+    make_vault({"work": password_entry()})
+    backends = {
+        1: FakeBackend("2.1.69", unlocked=True),
+        2: FakeBackend(OWN, unlocked=True),
+    }
+    sent = fake_fleet(monkeypatch, backends)
+    monkeypatch.setattr(
+        cli_login,
+        "_request",
+        lambda *_a, **_k: (_ for _ in ()).throw(cli_login._NoBackendError("none")),
+    )
+    assert term.run("lock") == 0
+    assert posts(sent, vault_routes.LOCK_PATH) == [1, 2]
+    assert not any(b.unlocked for b in backends.values())
+    assert term.out.strip() == "locked"
+
+
+def test_lock_says_so_and_fails_when_a_backend_did_not_lock(term, monkeypatch):
+    make_vault({"work": password_entry()})
+    fake_fleet(
+        monkeypatch,
+        {
+            1: FakeBackend("2.1.69", unlocked=True),
+            2: FakeBackend("2.1.60", mode="silent"),
+        },
+    )
+    monkeypatch.setattr(
+        cli_login,
+        "_request",
+        lambda *_a, **_k: (_ for _ in ()).throw(cli_login._NoBackendError("none")),
+    )
+    assert term.run("lock") == 1
+    assert "did not answer" in term.err
+
+
+# ------------------------------------------------------------------ one request to one backend
+
+
+class _Client:
+    seen: ClassVar[list[dict]] = []
+    outcome: ClassVar[object] = None
+
+    def __init__(self, **kw):
+        type(self).seen.append({"init": kw})
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        return False
+
+    def request(self, method, url, **kw):
+        type(self).seen.append({"method": method, "url": url, **kw})
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+@pytest.fixture
+def client(monkeypatch):
+    _Client.seen, _Client.outcome = [], None
+    monkeypatch.setattr(httpx, "Client", _Client)
+    return _Client
+
+
+def test_a_request_to_a_backend_keeps_the_token_and_trust_env_off(client, monkeypatch):
+    monkeypatch.setattr(backend_token, "auth_headers", lambda: {"Authorization": "t"})
+    client.outcome = type("R", (), {"status_code": 200, "json": lambda self: {}})()
+    got = cli_login._ask_one(
+        {"port": 4242, "version": OWN}, vault_routes.UNLOCK_PATH, "POST", {"key": "k"}
+    )
+    assert isinstance(got, cli_login._Answer) and got.port == 4242
+    init_kw, call = client.seen
+    assert init_kw["init"]["trust_env"] is False
+    assert call["headers"] == {"Authorization": "t"}
+    assert call["json"] == {"key": "k"}
+    assert call["url"].endswith(vault_routes.UNLOCK_PATH)
+    assert call["method"] == "POST"
+
+
+def test_a_request_without_a_body_sends_none(client):
+    client.outcome = type("R", (), {"status_code": 200, "json": lambda self: {}})()
+    cli_login._ask_one({"port": 1, "version": OWN}, vault_routes.STATUS_PATH)
+    assert "json" not in client.seen[1]
+
+
+def test_a_backend_that_does_not_answer_is_a_sentence_naming_its_release(
+    client, monkeypatch
+):
+    client.outcome = httpx.ReadTimeout("slow")
+    got = cli_login._ask_one({"port": 7, "version": "2.1.69"}, "/x")
+    assert got == "the backend on port 7 (release 2.1.69) did not answer (ReadTimeout)"
+
+
+@pytest.mark.parametrize(("gone", "dead"), [(True, True), (False, False)])
+def test_a_refused_connection_is_dead_or_a_running_process_that_will_not_answer(
+    client, monkeypatch, gone, dead
+):
+    client.outcome = httpx.ConnectError("refused")
+    monkeypatch.setattr(cli_login, "_backend_gone", lambda _entry: gone)
+    got = cli_login._ask_one({"port": 7, "version": "2.1.69", "pid": 9}, "/x")
+    if dead:
+        assert got is None
+    else:
+        assert "refused a connection but its process is still running" in got
+        assert "release 2.1.69" in got and "pid 9" in got
+
+
+def test_the_census_is_the_registry_with_a_port(monkeypatch, tmp_path):
+    from stealth_chrome_devtools_mcp.embedded import backend_registry
+
+    monkeypatch.setattr(backend_registry, "SERVER_STATE_FILE", tmp_path / "s.json")
+    monkeypatch.setattr(
+        backend_registry,
+        "read_backends",
+        lambda _p: [{"port": 5, "version": "a"}, {"version": "no port"}],
+    )
+    entries, problems = cli_login._census()
+    assert entries == [{"port": 5, "version": "a"}] and problems == []
+
+
+def test_no_command_but_lock_asks_the_one_resolved_backend():
+    """The shape of the fix: of the three verbs the incident touched, none may reach for
+    ``_request``; only ``_lock_everywhere``'s belt-and-braces call does."""
+    import ast
+    import inspect
+
+    users = [
+        node.name
+        for node in ast.walk(ast.parse(inspect.getsource(cli_login)))
+        if isinstance(node, ast.FunctionDef)
+        and any(isinstance(n, ast.Name) and n.id == "_request" for n in ast.walk(node))
+    ]
+    assert users == ["_lock_everywhere"]
+    assert "_request" not in inspect.getsource(cli_login_fleet)

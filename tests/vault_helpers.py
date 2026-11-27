@@ -158,3 +158,86 @@ def fake_account_store(monkeypatch, *, keeps=True, kind="keychain"):
     monkeypatch.setattr(device_key, "store_name", lambda: kind)
     monkeypatch.setattr(device_key, "_tool_run", run)
     return items
+
+
+class _Reply:
+    """What ``httpx.Response`` offers the CLI: ``status_code`` and ``json()``."""
+
+    def __init__(self, status_code, payload):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class FakeBackend:
+    """One backend of a desktop: its release, its lock state and how it answers.
+
+    ``mode``: ``"up"`` (has the vault routes), ``"old"`` (a release before them: every
+    vault route is 404), ``"dead"`` (its process is gone), ``"silent"`` (no answer),
+    ``"refuses"`` (answers ``409`` to a key)."""
+
+    def __init__(self, version, *, mode="up", unlocked=False, expires_in=None):
+        self.version, self.mode = version, mode
+        self.unlocked, self.expires_in = unlocked, expires_in
+        self.keys: list[dict] = []
+
+    def answer(self, method, path, body):
+        from stealth_chrome_devtools_mcp.embedded import vault_routes as routes
+
+        if self.mode == "old":
+            return _Reply(404, {})
+        if path == routes.CALLER_PYTHON_PATH:
+            return _Reply(200, {"ran": None})
+        if path == routes.STATUS_PATH:
+            return _Reply(
+                200,
+                {
+                    "exists": True,
+                    "unlocked": self.unlocked,
+                    "expires_in": self.expires_in,
+                },
+            )
+        if path == routes.UNLOCK_PATH:
+            if self.mode == "refuses":
+                return _Reply(
+                    409, {"error": "this backend has run create_dynamic_hook"}
+                )
+            self.keys.append(body)
+            self.unlocked, self.expires_in = True, body["ttl_seconds"]
+            return _Reply(200, {"unlocked": True, "entries": 1})
+        if path == routes.LOCK_PATH:
+            self.unlocked = False
+            return _Reply(200, {"unlocked": False})
+        return _Reply(404, {})
+
+
+def fake_fleet(monkeypatch, backends):
+    """Register *backends* (``{port: FakeBackend}``) as the registry's census and
+    answer each from its own state. Returns the list of ``(port, method, path)``
+    requests made. The one-backend ``_request`` stays what the test made it."""
+    from stealth_chrome_devtools_mcp import cli_login
+
+    entries = [{"port": p, "version": b.version, "pid": p} for p, b in backends.items()]
+    sent: list[tuple[int, str, str]] = []
+
+    def census():
+        return [dict(e) for e in entries], []
+
+    def ask_one(entry, path, method="GET", body=None):
+        port = entry["port"]
+        sent.append((port, method, path))
+        backend = backends[port]
+        if backend.mode == "dead":
+            return None
+        if backend.mode == "silent":
+            return (
+                f"the backend on port {port} (release {backend.version}) did not "
+                "answer (ReadTimeout)"
+            )
+        return cli_login._Answer(port, entry, backend.answer(method, path, body))
+
+    monkeypatch.setattr(cli_login, "_census", census)
+    monkeypatch.setattr(cli_login, "_ask_one", ask_one)
+    return sent

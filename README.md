@@ -405,7 +405,7 @@ stealthy login init                                   # new passphrase, typed tw
 stealthy vault add amazon.ca                          # asks for the passphrase (checked at once), then the username, then the password; typing shows `*`
 stealthy vault add amazon.ca --label shop             # a name of your own (default: the site's name, here `amazon`)
 stealthy vault add amazon.ca --login-url https://www.amazon.ca/ap/signin   # a specific sign-in page (a site with two portals): tried first; the password is then typed only on its host
-stealthy vault unlock --for 8h                        # puts the key in the backend's memory
+stealthy vault unlock --for 8h                        # puts the key in EVERY running backend's memory (one line each: release, port, unlocked/refused/unreachable)
 stealthy login add                                    # `login` and `vault` are the same command; with nothing given it asks for the label, site, sign-in page, username and password
 stealthy login add work --site example.com --login-url https://accounts.example.com/signin --user me@example.com   # the full form still works
 ```
