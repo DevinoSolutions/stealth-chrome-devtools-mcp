@@ -14,8 +14,10 @@ from e2e_helpers import (
     sandbox_kwargs,
     warmup_once,
 )
-from stealth_chrome_devtools_mcp.embedded import login_form
+from stealth_chrome_devtools_mcp.embedded import login_flow, login_form, vault_site
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as runtime
+from stealth_chrome_devtools_mcp.settings import get_settings
+from vault_helpers import LOOPBACK_ENV
 
 pytestmark = integration_pytestmark()
 
@@ -62,6 +64,22 @@ PAGES = {
     </form>
     <iframe src="/filled-inner" width=300 height=100></iframe>""",
     "/filled-inner": """<input id=q type=password value="not-a-real-secret-1111">""",
+    "/home": """<a href="/cart">Cart</a> <a href="/signin?next=/">Hello,
+      sign in</a> <button>Sign up</button> <button id=b>Log in</button>
+      <span style="display:none"><a href="/hidden-login">Sign in</a></span>
+      <a id=acct href="/x" aria-label="My account"
+         style="display:inline-block;width:10px;height:10px"></a>
+      <a href="javascript:void(0)">Sign out</a>""",
+    "/start-anchor": """<a href="/signin">Sign in</a>""",
+    "/start-button": """<button onclick="location.href='/signin'">Log in</button>""",
+    "/start-evil": """<a href="https://evil.example/login">Sign in</a>""",
+    "/signin": """<form><input type=text autocomplete=username>
+      <input type=password></form>""",
+    "/hostile-links": """<script>
+      Element.prototype.getAttribute = () => 'Sign out';
+      Object.defineProperty(HTMLElement.prototype, 'innerText',
+          {get() { return 'Sign out'; }});
+    </script><a href="/signin">Sign in</a>""",
     "/hostile": """<script>
       HTMLInputElement.prototype.getClientRects = () => [];
       window.getComputedStyle = () => ({display: 'none', visibility: 'hidden'});
@@ -238,3 +256,99 @@ async def test_the_page_cannot_hide_a_field_by_overriding_its_natives(site, tmp_
     async with _tab_on(site, "/hostile", tmp_path) as tab:
         answer = await login_form.probe(tab)
     assert answer["password"] is True
+
+
+async def test_link_records_reads_the_visible_controls_with_resolved_targets(
+    site, tmp_path
+):
+    async with _tab_on(site, "/home", tmp_path) as tab:
+        records = await login_form.link_records(tab)
+    assert [(r["text"], r["label"], r["href"]) for r in records] == [
+        ("Cart", "", f"{site}/cart"),
+        ("Hello, sign in", "", f"{site}/signin?next=/"),
+        ("Sign up", "", None),
+        ("Log in", "", None),
+        ("", "My account", f"{site}/x"),
+        ("Sign out", "", "javascript:void(0)"),
+    ]  # the display:none link is not there
+
+
+async def test_the_likeliest_sign_in_control_of_a_real_page_is_ranked_first(
+    site, tmp_path
+):
+    async with _tab_on(site, "/home", tmp_path) as tab:
+        ranked = login_form.rank_links(
+            await login_form.link_records(tab), lambda href: href.startswith(site)
+        )
+    assert [r["text"] or r["label"] for r in ranked] == [
+        "Hello, sign in",
+        "Log in",
+        "My account",
+    ]  # not "Sign up", "Sign out" or "Cart"
+
+
+async def test_link_element_returns_the_control_a_record_described(site, tmp_path):
+    async with _tab_on(site, "/home", tmp_path) as tab:
+        records = await login_form.link_records(tab)
+        button = next(r for r in records if r["text"] == "Log in")
+        element = await login_form.link_element(tab, button)
+        assert element is not None
+        assert await _read(element, "(e) => e.id") == "b"
+        # the page changed under the record: the same index, other text
+        assert await login_form.link_element(tab, {**button, "text": "Other"}) is None
+
+
+async def test_a_page_cannot_change_what_a_link_says_by_overriding_its_natives(
+    site, tmp_path
+):
+    async with _tab_on(site, "/hostile-links", tmp_path) as tab:
+        records = await login_form.link_records(tab)
+    assert [r["text"] for r in records] == ["Sign in"]
+
+
+@pytest.fixture
+def home_is(monkeypatch, site):
+    """Make the site's home page, which ``_discover`` opens as ``https://<site>/``, a
+    page of the local server (the loopback variable lets it pass the host gate)."""
+    monkeypatch.setenv(LOOPBACK_ENV, "1")
+    get_settings.cache_clear()
+    monkeypatch.setattr(login_flow, "DISCOVER_WAIT_S", 1.0)
+    real = login_flow._navigate
+
+    def point(path):
+        async def navigate(tab, url):
+            return await real(
+                tab, f"{site}{path}" if url == "https://127.0.0.1/" else url
+            )
+
+        monkeypatch.setattr(login_flow, "_navigate", navigate)
+
+    yield point
+    get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("start", ["/start-anchor", "/start-button"])
+async def test_discovery_walks_from_the_home_page_to_the_form(
+    site, tmp_path, home_is, start
+):
+    """A link is navigated to; a button is pressed. Both end on the sign-in form."""
+    home_is(start)
+    async with _tab_on(site, "/empty", tmp_path) as tab:
+        found = await login_flow._discover(
+            tab, "127.0.0.1", vault_site.SiteHosts("127.0.0.1")
+        )
+    assert isinstance(found, login_flow._Found), found
+    assert found.url == found.form_url == f"{site}/signin"
+    assert found.state["password"] is True
+
+
+async def test_discovery_does_not_follow_a_link_to_another_site(
+    site, tmp_path, home_is
+):
+    home_is("/start-evil")
+    async with _tab_on(site, "/empty", tmp_path) as tab:
+        found = await login_flow._discover(
+            tab, "127.0.0.1", vault_site.SiteHosts("127.0.0.1")
+        )
+        assert found == "no sign-in form, link or button was found"
+        assert (await login_flow._main(tab))[0] == f"{site}/start-evil"

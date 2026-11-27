@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### `stealthy vault add amazon.ca`: a login by its site (T-22231)
+
+Adding a login asked for a label, a site and a sign-in URL, work the tool can do itself. Now the first word of `add` is read for what it is, and a site is enough.
+
+- **`add`'s first word.** An `https://` URL is the sign-in page (its host, without `www.`, is the site). A word with a dot is a site: lower-cased, a bare host only (no scheme, path, port or credentials), at least two labels. Anything else is a label, as before. `--label NAME` names a login whose first word is a site or a URL. `stealthy vault add amazon.ca --login-url https://...` and the old full form (`add work --site example.com --login-url ... --user ...`) work as they did.
+- **The label.** Made from the site: the name left of its public suffix, `www.` and other subdomains dropped. `amazon.ca` and `www.amazon.ca` are `amazon`, `accounts.google.com` is `google`, `bbc.co.uk` is `bbc`. A label already in the vault is refused, never overwritten or suffixed, and the message names `--label`.
+- **What is asked.** Only the username and the password (and the passphrase). `--user` and `--password-stdin` skip those questions too.
+- **No sign-in URL needed.** A password login may now name only its site. The backend opens `https://<site>/` and uses the form the page shows; otherwise it follows the likeliest "sign in" / "log in" / "account" link or button (a few languages; never "sign up", "sign out" or "sign in with Google"), at most three steps, and only to a page the rule below allows. Email-then-password forms work as for any login. If nothing is found, `login` fails naming the site and `stealthy login edit LABEL --login-url https://...`, which gives it the page. A login with a sign-in URL tries it first, exactly as before; when it shows no form and its site's home page is a host the entry already allows, the home page is tried next.
+- **Where the password may be typed.** A login with a sign-in URL: unchanged, the URL's host plus any `--host`, an exact match; no existing entry is widened. A login with only a site: `https` pages of that host or a subdomain of it, matched on a dot boundary (`www.amazon.ca` yes; `evilamazon.ca` and `amazon.ca.evil.com` no), checked from the browser's frame tree before every field as before.
+- **Sites that are refused.** A public suffix or a shared-hosting parent, where every subdomain belongs to someone else (`co.uk`, `com.au`, `qc.ca`, `github.io`, `herokuapp.com`, `vercel.app`, `netlify.app`, `pages.dev`, `blogspot.com`, `web.app`, `cloudfront.net`, ...), and an IP address. The list is short and partial: no public-suffix library is a dependency, so a site under a suffix it lacks is accepted. For those sites give `--login-url`, which keeps the exact-host rule.
+- `list_logins` and `stealthy vault list` show the site as before; a login with no hosts reads `any page of the site`. `edit --login-url` on such a login gives it the page and its host.
+- **Vault files.** Same format and version. A vault opened by 2.1.70 or earlier still lists a site-only login, but its `login` of it fails as unexpected, and that release's `stealthy login add/edit/remove` refuse to write the vault, naming that login, until it is upgraded.
+- Tested: the host gate, the suffix list, the label rule and the discovery order against scripted pages; the link reader, a link, a button and an off-site link in a real headless Chrome on local pages. Not tested: a real site's sign-in page.
+
 ## 2.1.70
 
 ### The login vault's key needs this OS account as well as the passphrase (T-22092)
