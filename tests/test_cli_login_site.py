@@ -53,8 +53,8 @@ def test_a_site_asks_for_the_username_and_the_password_and_nothing_else(term):
     init(term)
     assert add(term, "amazon.ca", typed=[USER]) == 0
     assert term.out.strip().endswith("added amazon")
-    # one visible question (the username), then every hidden one
-    assert term.order == ["visible", "hidden", "hidden", "hidden"]
+    # the passphrase first, then the username, then the password twice
+    assert term.order == ["hidden", "visible", "hidden", "hidden"]
     assert term.asked == ["username: "]
     assert term.prompts == [
         "vault passphrase: ",
@@ -309,3 +309,66 @@ def test_audit_shows_the_host_a_sign_in_form_was_found_on(term):
     first, second = term.out.splitlines()
     assert first.endswith("logged_in  form on www.amazon.ca")
     assert second.endswith("logged_in")
+
+
+# ------------------------------------------------------------------ the order of asking
+
+
+def test_the_prompts_come_in_one_order_passphrase_username_password(term):
+    """Pinned: a person never types a username or a password for a vault the
+    passphrase does not open."""
+    init(term)
+    assert add(term, "amazon.ca", typed=[USER]) == 0
+    assert term.prompts[0] == "vault passphrase: "
+    assert term.asked == ["username: "]
+    assert term.order[:2] == ["hidden", "visible"]
+    assert term.prompts[1:] == [
+        "password for amazon: ",
+        "password for amazon (again): ",
+    ]
+
+
+def test_a_wrong_passphrase_stops_before_the_username_is_asked(term):
+    init(term)
+    before = vault_store.VAULT_PATH.read_bytes()
+    code = term.run(
+        "add",
+        "amazon.ca",
+        hidden=["not the passphrase", PASSWORD, PASSWORD],
+        typed=[USER],
+    )
+    assert code == 1
+    assert term.asked == []  # the username was never asked
+    assert term.prompts == ["vault passphrase: "]  # nor the password
+    assert vault_store.VAULT_PATH.read_bytes() == before
+
+
+def test_a_taken_label_stops_before_the_username_is_asked(term):
+    init(term)
+    assert add(term, "amazon.ca", typed=[USER]) == 0
+    code = term.run(
+        "add", "amazon.ca", hidden=[PASSPHRASE, PASSWORD, PASSWORD], typed=[USER]
+    )
+    assert code == 1
+    assert "--label" in term.err
+    assert term.asked == []
+    assert term.prompts == ["vault passphrase: "]
+
+
+def test_a_refusal_that_needs_no_secret_comes_before_the_passphrase(term):
+    init(term)
+    for word in ("co.uk", "1.2.3.4", "amazon.ca/signin"):
+        assert term.run("add", word, hidden=[PASSPHRASE], typed=[USER]) in (1, 2)
+        assert term.order == [], word  # nothing was asked, not even the passphrase
+
+
+def test_edit_opens_the_vault_before_it_asks_for_the_new_password(term):
+    init(term)
+    assert add(term, "amazon.ca", typed=[USER]) == 0
+    code = term.run("edit", "amazon", "--password", hidden=[PASSPHRASE, "n3w", "n3w"])
+    assert code == 0, term.err
+    assert term.prompts == [
+        "vault passphrase: ",
+        "password for amazon: ",
+        "password for amazon (again): ",
+    ]

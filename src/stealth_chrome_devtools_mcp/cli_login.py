@@ -38,7 +38,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import getpass
 import json
 import os
 import re
@@ -48,7 +47,11 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
-from stealth_chrome_devtools_mcp import cli_login_device, cli_login_site
+from stealth_chrome_devtools_mcp import (
+    cli_login_device,
+    cli_login_site,
+    secret_prompt,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -238,7 +241,9 @@ def _require_terminal(what: str) -> None:
 
 
 def _hidden(prompt: str) -> str:
-    return getpass.getpass(prompt)
+    """THE one prompt for a secret: ``*`` per character at a terminal (see
+    ``secret_prompt``), ``getpass`` without one."""
+    return secret_prompt.read_secret(prompt)
 
 
 def _missing(flags: Iterable[str]) -> _RefusedError:

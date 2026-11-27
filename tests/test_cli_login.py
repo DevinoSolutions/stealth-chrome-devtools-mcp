@@ -9,7 +9,6 @@ the real bearer-token middleware, so an unlock is the same request the CLI sends
 from __future__ import annotations
 
 import base64
-import getpass
 import io
 import json
 import sys
@@ -19,7 +18,7 @@ from fastmcp import FastMCP
 from starlette.middleware import Middleware
 from starlette.testclient import TestClient
 
-from stealth_chrome_devtools_mcp import cli, cli_login
+from stealth_chrome_devtools_mcp import cli, cli_login, secret_prompt
 from stealth_chrome_devtools_mcp.embedded import (
     backend_token,
     device_key,
@@ -84,7 +83,7 @@ class Terminal:
         answers = iter(hidden)
         lines = iter(typed)
 
-        def getpass_(prompt="Password: ", stream=None):
+        def getpass_(prompt="Password: "):
             self.prompts.append(prompt)
             self.order.append("hidden")
             return next(answers)
@@ -97,7 +96,7 @@ class Terminal:
                 raise EOFError
             return answer
 
-        self.monkeypatch.setattr(getpass, "getpass", getpass_)
+        self.monkeypatch.setattr(secret_prompt, "read_secret", getpass_)
         self.monkeypatch.setattr("builtins.input", input_)
         self.monkeypatch.setattr("sys.stdin", stdin or FakeStdin())
         code = cli.main(["login", *argv])
@@ -472,7 +471,7 @@ def test_a_cancelled_prompt_changes_nothing_and_exits_130(term, monkeypatch):
     def interrupted(*_a, **_k):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(getpass, "getpass", interrupted)
+    monkeypatch.setattr(secret_prompt, "read_secret", interrupted)
     monkeypatch.setattr("sys.stdin", FakeStdin())
     assert cli.main(["login", "remove", "work"]) == 130
     assert vault_store.VAULT_PATH.read_bytes() == before
@@ -662,8 +661,9 @@ def test_add_asks_for_everything_it_was_not_given(term):
         "password for work: ",
         "password for work (again): ",
     ]
-    # No visible question asks for a secret, and every one comes before the
-    # first hidden prompt: a password typed in rhythm cannot land in an echo.
+    # No visible question asks for a secret. The passphrase comes after the
+    # questions that need no secret and BEFORE the username, so a wrong one costs
+    # nothing typed; the password (a hidden prompt) comes last.
     assert [q.split(" ")[0] for q in term.asked] == [
         "label",
         "label",
@@ -672,7 +672,7 @@ def test_add_asks_for_everything_it_was_not_given(term):
         "username:",
     ]
     assert not any("pass" in question for question in term.asked)
-    assert term.order == ["visible"] * 5 + ["hidden"] * 3
+    assert term.order == ["visible"] * 4 + ["hidden", "visible", "hidden", "hidden"]
 
 
 def test_a_typed_label_or_page_that_cannot_be_stored_is_asked_for_again(term):
@@ -685,7 +685,7 @@ def test_a_typed_label_or_page_that_cannot_be_stored_is_asked_for_again(term):
     assert code == 0, term.err
     assert decrypted()["work"]["login_url"] == URL
     assert "a label is" in term.out and "https://" in term.out
-    assert term.order.index("hidden") == 6  # asked again before any secret
+    assert term.order.index("hidden") == 5  # asked again before the passphrase
 
 
 def test_a_terminal_that_ends_at_once_is_a_missing_answer(term):
