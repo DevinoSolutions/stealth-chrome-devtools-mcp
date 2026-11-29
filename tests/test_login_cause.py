@@ -1,0 +1,275 @@
+"""Every login outcome has one named cause and one fix (T-22231).
+
+The sentences below are the ones ``login_flow`` / ``login_frames`` really produce (copied
+from their ``return`` and ``raise`` sites), so a reworded sentence that no rule matches
+fails here as ``other`` instead of reaching a person as an answer with no next step.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from stealth_chrome_devtools_mcp import cli_login_why
+from stealth_chrome_devtools_mcp.embedded import login_cause, vault_store
+
+# (outcome, detail the flow says, the cause it must have)
+SENTENCES = [
+    (
+        "logged_in",
+        "signed in (a session cookie, and the login page sent us on)",
+        "signed_in",
+    ),
+    (
+        "already_logged_in",
+        "the login page sent the browser on without a form",
+        "signed_in",
+    ),
+    (
+        "use_provider",
+        "the provider account is signed in; use the site's own button",
+        "signed_in",
+    ),
+    (
+        "rejected",
+        "the login form came back after the attempt; this login is now frozen",
+        "password_rejected",
+    ),
+    ("needs_totp", "a one-time code is being asked for", "code_needed"),
+    ("timed_out", "the login did not finish within 120 s", "timed_out"),
+    ("locked", "the vault is locked", "vault_locked"),
+    (
+        "refused",
+        "there is no stored login named 'x'; `stealthy login list` shows the stored ones",
+        "unknown_login",
+    ),
+    (
+        "refused",
+        "this login was rejected earlier and is frozen so it is not retried into an account lockout; a person must run `stealthy login edit x`",
+        "frozen",
+    ),
+    (
+        "refused",
+        "the page is not on a host this login may be used on; nothing was typed: the form's action is on evil.example",
+        "host_not_allowed",
+    ),
+    (
+        "needs_user",
+        "the sign-in form is in a frame on secure.example, which this login does not allow, so nothing was typed",
+        "host_not_allowed",
+    ),
+    (
+        "needs_user",
+        "the login page could not be loaded (net::ERR_NAME_NOT_RESOLVED)",
+        "page_unreachable",
+    ),
+    (
+        "needs_user",
+        "no sign-in form was found on shop.example (the home page showed 3 controls)",
+        "no_form",
+    ),
+    (
+        "needs_user",
+        "no username or password field was found on the page (looked at: the page)",
+        "no_form",
+    ),
+    (
+        "needs_user",
+        "the username field did not take all of the typed text",
+        "typing_failed",
+    ),
+    ("needs_user", "the password field did not take the typed text", "typing_failed"),
+    (
+        "refused",
+        "the password field went away before it could be typed into",
+        "typing_failed",
+    ),
+    (
+        "needs_user",
+        "the page did not ask for a password after the username",
+        "no_password_step",
+    ),
+    ("needs_user", "the page went back to its first step", "not_confirmed"),
+    (
+        "needs_user",
+        "the page gave no clear answer within the time limit",
+        "not_confirmed",
+    ),
+    (
+        "needs_user",
+        "the page changed after the password but gave no sign of a session",
+        "not_confirmed",
+    ),
+    (
+        "needs_user",
+        "a cookie was set, but the login page still does not show a signed-in session",
+        "not_confirmed",
+    ),
+    (
+        "needs_user",
+        "a cookie was set but the login page could not be checked",
+        "not_confirmed",
+    ),
+    (
+        "refused",
+        "the browser's command line could not be read, so it cannot be shown free of proxy overrides",
+        "browser_not_ready",
+    ),
+    ("refused", "a DevTools inspector is open in this browser", "browser_not_ready"),
+]
+
+
+@pytest.mark.parametrize(("outcome", "detail", "cause"), SENTENCES)
+def test_each_sentence_the_flow_says_has_its_cause(outcome, detail, cause):
+    assert login_cause.of(outcome, detail) == cause
+
+
+@pytest.mark.parametrize(("outcome", "detail", "cause"), SENTENCES)
+def test_every_answer_but_a_sign_in_ends_with_a_command(outcome, detail, cause):
+    result = {"outcome": outcome, "detail": detail}
+    login_cause.attach(result, "shop")
+    assert result["cause"] == cause
+    if cause == "signed_in":
+        assert result["next"] == ""
+        assert result["detail"] == detail  # unchanged
+        return
+    assert result["next"].startswith("`stealthy ")
+    assert "`stealthy " in result["detail"]
+
+
+def test_a_command_the_detail_already_names_is_kept_not_replaced():
+    detail = "the form is in a frame on a.example; a person can allow it with `stealthy login edit shop --host b.example --host a.example`"
+    result = {"outcome": "needs_user", "detail": detail}
+    login_cause.attach(result, "shop")
+    assert result["detail"] == detail
+    assert (
+        result["next"] == "`stealthy login edit shop --host b.example --host a.example`"
+    )
+
+
+def test_a_sentence_no_rule_matches_is_other_and_still_names_a_command():
+    result = {"outcome": "needs_user", "detail": "something new happened"}
+    login_cause.attach(result, "shop")
+    assert result["cause"] == "other"
+    assert "`stealthy login why shop`" in result["detail"]
+
+
+def test_every_cause_the_rules_can_give_is_named_and_has_a_fix():
+    given = {cause for cause, _o, _p in login_cause._RULES} | {"other"}
+    assert given <= set(login_cause.CAUSES)
+    for cause in given - {"signed_in"}:
+        assert login_cause.fix(cause, "shop").startswith("`stealthy "), cause
+    assert login_cause.fix("signed_in", "shop") == ""
+    assert not set(login_cause._FIX) - set(login_cause.CAUSES)
+
+
+# ----------------------------------------------------------------- the why verb
+
+
+@pytest.fixture
+def audit(tmp_path, monkeypatch):
+    path = tmp_path / "audit.jsonl"
+    monkeypatch.setattr(vault_store, "AUDIT_PATH", path)
+    return path
+
+
+def _row(label, outcome, **more):
+    return {
+        "time": "2026-11-29T10:00:00+00:00",
+        "label": label,
+        "instance": "i-1",
+        "caller": "c",
+        "outcome": outcome,
+        **more,
+    }
+
+
+def _write(path, *rows):
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+
+
+def test_why_prints_the_last_attempt_its_cause_and_its_next_command(audit, capsys):
+    steps = [
+        {"n": 1, "did": "opening its tab", "ms": 2},
+        {
+            "n": 2,
+            "did": "loading the login page",
+            "ms": 30,
+            "page": "https://a.example/in",
+        },
+    ]
+    _write(
+        audit,
+        _row("shop", "logged_in", cause="signed_in"),
+        _row(
+            "shop",
+            "needs_user",
+            cause="no_form",
+            detail="no sign-in form was found on a.example",
+            next="`stealthy login edit shop --login-url https://...`",
+            trace=steps,
+        ),
+        _row("other", "added"),
+    )
+    args = type("A", (), {"label": "shop"})()
+    assert cli_login_why.cmd_why(args) == 0
+    out = capsys.readouterr().out
+    assert "last attempt on shop" in out and "needs_user" in out
+    assert "cause: no_form - no sign-in form was found on the page" in out
+    assert "it said: no sign-in form was found on a.example" in out
+    assert "next: `stealthy login edit shop --login-url https://...`" in out
+    assert "loading the login page" in out and "https://a.example/in" in out
+    assert "logged_in" not in out  # the NEWEST attempt, not an older one
+
+
+def test_why_without_a_label_takes_the_newest_attempt_of_any_login(audit, capsys):
+    _write(
+        audit,
+        _row("a", "logged_in", cause="signed_in"),
+        _row(
+            "b", "rejected", cause="password_rejected", next="`stealthy login edit b`"
+        ),
+    )
+    assert cli_login_why.cmd_why(type("A", (), {"label": None})()) == 0
+    assert "last attempt on b" in capsys.readouterr().out
+
+
+def test_why_says_so_when_nothing_was_attempted(audit, capsys):
+    assert cli_login_why.cmd_why(type("A", (), {"label": "nope"})()) == 0
+    assert "no login attempt of 'nope' has been recorded" in capsys.readouterr().out
+    _write(audit, _row("shop", "added"))
+    assert cli_login_why.cmd_why(type("A", (), {"label": None})()) == 0
+    assert "no login attempt has been recorded" in capsys.readouterr().out
+
+
+def test_why_says_an_old_line_had_no_cause_and_never_prints_control_characters(
+    audit, capsys
+):
+    bad = chr(27) + "[2J"
+    _write(
+        audit, _row("shop", "needs_user", trace=[{"n": 1, "did": "x" + bad, "ms": 1}])
+    )
+    cli_login_why.cmd_why(type("A", (), {"label": "shop"})())
+    out = capsys.readouterr().out
+    assert "recorded before causes were" in out
+    assert chr(27) not in out
+
+
+def test_the_audit_line_keeps_cause_next_and_detail_and_no_other_key(audit):
+    vault_store.audit(
+        "shop",
+        "i",
+        "c",
+        "needs_user",
+        facts={
+            "cause": "no_form",
+            "next": "`stealthy login list`",
+            "detail": "d" * 900,
+            "password": "leak",
+        },
+    )
+    row = json.loads(audit.read_text(encoding="utf-8"))
+    assert row["cause"] == "no_form" and row["next"] == "`stealthy login list`"
+    assert len(row["detail"]) == 600
+    assert "password" not in row and "leak" not in audit.read_text(encoding="utf-8")

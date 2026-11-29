@@ -762,7 +762,7 @@ async def test_a_login_the_browser_stops_answering_is_a_bounded_refusal(
                 await _run(iid)
         said = str(caught.value)
         assert "whether the form was already submitted is not known" in said
-        assert said.split(" [trace: ", maxsplit=1)[0].endswith("; its tab is closed")
+        assert said.split("; next: ", maxsplit=1)[0].endswith("; its tab is closed")
         assert "cleared" not in said
         assert not login_seal.sealing(iid)
         assert set(await _tab_ids(iid)) <= set(before)
@@ -806,7 +806,7 @@ async def test_a_timed_out_login_whose_tab_will_not_close_says_so(
                 await _run(iid)
         said = str(caught.value)
         assert reached.is_set(), f"the budget ended before the tab was open: {said}"
-        assert said.split(" [trace: ", maxsplit=1)[0].endswith(login_flow.UNCLOSED_NOTE)
+        assert said.split("; next: ", maxsplit=1)[0].endswith(login_flow.UNCLOSED_NOTE)
         assert "its tab is closed" not in said
         assert len(login_seal._unclosed.get(iid, ())) == 1
     assert audit_outcomes()[-1] == "timed_out"
@@ -1054,6 +1054,11 @@ async def test_a_rejection_explains_itself_and_a_page_that_echoes_is_redacted(
         assert hidden not in flat, hidden
     assert _saw(trace, "form")[-1] == ["username", "password"]
     assert trace[-1]["saw"] == {"outcome": "rejected"}
+    assert result["cause"] == "password_rejected"
+    assert result["next"] == "`stealthy login edit work`"
+    audit = json.loads(vault_store.AUDIT_PATH.read_text().splitlines()[-1])
+    assert (audit["cause"], audit["next"]) == (result["cause"], result["next"])
+    assert audit["detail"] == result["detail"] or audit["detail"] in result["detail"]
 
 
 async def test_a_page_with_no_form_says_what_it_held_and_what_to_run(site, tmp_path):
@@ -1073,7 +1078,10 @@ async def test_a_page_with_no_form_says_what_it_held_and_what_to_run(site, tmp_p
         r"/unknown \(read \d+\.\d s after it loaded, reading \d+\): 0 input", detail
     )
     assert "?" not in detail.split("(looked at:")[1]
-    assert "stealthy login audit --last" in result["detail"]
+    assert result["cause"] == "no_form"
+    assert result["detail"].endswith(
+        "; next: `stealthy login edit work --login-url https://...`"
+    )
     assert _saw(result["trace"], "frames")[-1][0]["inputs"] == 0
 
 

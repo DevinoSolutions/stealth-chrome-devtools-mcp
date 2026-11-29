@@ -52,16 +52,17 @@ from stealth_chrome_devtools_mcp.embedded import (
     browser_cmdline,
     browser_trust,
     debug_port_guard,
+    login_cause,
     login_discover,
     login_evidence,
     login_form,
     login_frames,
+    login_freeze,
     login_seal,
     login_trace,
     secret_registry,
     tab_open,
     text_entry,
-    vault_crypto,
     vault_site,
     vault_store,
     window_sizing,
@@ -176,7 +177,7 @@ async def run(
     docstring. Returns ``{"outcome", "label", "detail", "trace"}``; raises
     ``ToolError`` for a refusal (locked, unknown, frozen, a browser or a page that
     fails a guard), whose message ends with the trace as one line."""
-    outcome = "error"
+    outcome, facts = "error", {}
     token = login_trace.start()
     try:
         result = await _run(browser_manager, instance_id, label, caller)
@@ -187,11 +188,13 @@ async def run(
         # A timeout is its own outcome: the submit may already have gone through, so
         # it is not a refusal, and nothing says the site rejected the password.
         outcome = "timed_out" if isinstance(error, LoginTimedOutError) else "refused"
-        _explain(error, outcome)
+        facts = _explain(error, outcome)
         raise
     else:
         outcome = str(result["outcome"])
         login_trace.finish(outcome)
+        login_cause.attach(result, label)
+        facts = {key: str(result[key]) for key in ("cause", "next", "detail")}
         result.setdefault("trace", login_trace.snapshot())
         return result
     finally:
@@ -202,15 +205,21 @@ async def run(
             outcome,
             host=_FORM_HOST.get() or None,
             trace=login_trace.end(token),
+            facts=facts,
         )
 
 
-def _explain(error: ToolError, outcome: str) -> None:
-    """End a refusal's message with the trace as one line (when a step was taken)."""
+def _explain(error: ToolError, outcome: str) -> dict[str, str]:
+    """End a refusal's message with its fix and the trace as one line (when a step was
+    taken); the cause, fix and sentence the audit line keeps."""
     login_trace.finish(outcome)
+    say, label = str(error), _LABEL.get()
+    cause = login_cause.of(outcome, say)
+    facts = {"cause": cause, "next": login_cause.fix(cause, label, say), "detail": say}
+    say += login_cause.tail(cause, label, say)
     line = login_trace.compact(login_trace.snapshot())
-    if line:
-        error.args = (f"{error} [trace: {line}]",)
+    error.args = (f"{say} [trace: {line}]" if line else say,)
+    return facts
 
 
 async def _run(
@@ -290,9 +299,7 @@ def _answer(label: str, outcome: str, detail: str, windows: int) -> LoginResult:
     if _FORM_HOST.get():
         detail += f" (the sign-in form was found on {_FORM_HOST.get()})"
     if outcome == "rejected":
-        detail += _FROZEN_NOTE if _freeze(label) else _NOT_FROZEN_NOTE
-    if outcome == "needs_user" and "`stealthy " not in detail:
-        detail += _SEE_TRACE
+        detail += login_freeze.note(label)
     return {
         "outcome": outcome,
         "label": label,
@@ -386,36 +393,6 @@ async def _provider(
         "closed_devtools_windows": inner.get("closed_devtools_windows", 0),
         "trace": inner.get("trace", []),
     }
-
-
-_SEE_TRACE = (
-    "; `trace` lists each step it took and saw, and `stealthy login audit --last` "
-    "shows the same for the last attempt"
-)
-_FROZEN_NOTE = "; this login is now frozen"
-_NOT_FROZEN_NOTE = (
-    "; it could NOT be frozen (the vault could not be written), so it will not "
-    "stop another try: do not retry it"
-)
-
-
-def _freeze(label: str) -> bool:
-    """Freeze ``label``; ``False`` when the vault would not take the write."""
-    try:
-        vault_store.freeze(label)
-    except (
-        vault_store.VaultLocked,
-        KeyError,
-        OSError,
-        vault_crypto.VaultError,
-    ) as error:
-        debug_logger.log_warning(
-            "login_flow",
-            "_freeze",
-            f"could not freeze a login ({type(error).__name__})",
-        )
-        return False
-    return True
 
 
 async def _check_launch(options: object, browser: object) -> None:
