@@ -279,7 +279,7 @@ async def test_a_form_in_a_frame_on_a_host_not_allowed_says_so_and_how_to_allow_
 ):
     login_flow._LABEL.set("newegg")
     tab = _page(monkeypatch, FRAME)
-    outcome, detail = await login_flow._framed_elsewhere(tab, ENTRY, HOSTS, STATE)
+    outcome, detail = await login_flow._framed_elsewhere(tab, HOSTS, STATE)
     assert outcome == "needs_user"
     assert "the sign-in form is in a frame on secure.example.com" in detail
     assert "which this login does not allow" in detail
@@ -294,7 +294,7 @@ async def test_a_form_in_a_frame_on_a_host_not_allowed_says_so_and_how_to_allow_
 async def test_a_frame_of_another_process_is_judged_by_its_targets_url(monkeypatch):
     login_flow._LABEL.set("newegg")
     tab = _page(monkeypatch, FRAME, remote=True)
-    outcome, detail = await login_flow._framed_elsewhere(tab, ENTRY, HOSTS, STATE)
+    outcome, detail = await login_flow._framed_elsewhere(tab, HOSTS, STATE)
     assert outcome == "needs_user"
     assert "a frame on secure.example.com" in detail
 
@@ -303,9 +303,7 @@ async def test_the_command_names_every_host_because_host_replaces_them(monkeypat
     login_flow._LABEL.set("work")
     two = ["a.example.com", "partner.example.com"]
     tab = _page(monkeypatch, FRAME)
-    _outcome, detail = await login_flow._framed_elsewhere(
-        tab, {**ENTRY, "hosts": two}, [*two], STATE
-    )
+    _outcome, detail = await login_flow._framed_elsewhere(tab, [*two], STATE)
     assert "stealthy login edit work --host a.example.com " in detail
     assert detail.endswith("--host secure.example.com`")
     assert "--host partner.example.com" in detail
@@ -314,9 +312,8 @@ async def test_the_command_names_every_host_because_host_replaces_them(monkeypat
 async def test_a_login_with_no_sign_in_page_is_given_the_page_it_is_on(monkeypatch):
     login_flow._LABEL.set("shop")
     tab = _page(monkeypatch, FRAME)
-    site_only = {"site": "example.com", "login_url": None}
     hosts = login_flow.vault_site.SiteHosts("example.com")
-    _outcome, detail = await login_flow._framed_elsewhere(tab, site_only, hosts, STATE)
+    _outcome, detail = await login_flow._framed_elsewhere(tab, hosts, STATE)
     # an entry with no login URL has no host list to edit: it is given the page
     assert detail.endswith(
         f'`stealthy login edit shop --login-url "{TOP}" '
@@ -327,7 +324,7 @@ async def test_a_login_with_no_sign_in_page_is_given_the_page_it_is_on(monkeypat
 async def test_the_label_is_a_placeholder_when_none_is_known(monkeypatch):
     login_flow._LABEL.set("")
     tab = _page(monkeypatch, FRAME)
-    _outcome, detail = await login_flow._framed_elsewhere(tab, ENTRY, HOSTS, STATE)
+    _outcome, detail = await login_flow._framed_elsewhere(tab, HOSTS, STATE)
     assert "stealthy login edit LABEL --host" in detail
 
 
@@ -356,7 +353,7 @@ async def test_everything_else_is_left_to_the_type_time_gate(
     monkeypatch, why, frame_url, in_frame, hosts
 ):
     tab = _page(monkeypatch, frame_url, in_frame=in_frame)
-    assert await login_flow._framed_elsewhere(tab, ENTRY, hosts, STATE) is None, why
+    assert await login_flow._framed_elsewhere(tab, hosts, STATE) is None, why
 
 
 async def test_nothing_is_looked_for_when_no_field_will_be_typed(monkeypatch):
@@ -365,13 +362,13 @@ async def test_nothing_is_looked_for_when_no_field_will_be_typed(monkeypatch):
 
     monkeypatch.setattr(login_form, "find_field", never)
     none = {"username": False, "password": False, "otp": True}
-    assert await login_flow._framed_elsewhere(object(), ENTRY, HOSTS, none) is None
+    assert await login_flow._framed_elsewhere(object(), HOSTS, none) is None
 
 
 async def test_the_username_step_is_the_field_asked_for_first(monkeypatch):
     tab = _page(monkeypatch, FRAME, kind="username")
     state = {"username": True, "password": False, "otp": False}
-    outcome, detail = await login_flow._framed_elsewhere(tab, ENTRY, HOSTS, state)
+    outcome, detail = await login_flow._framed_elsewhere(tab, HOSTS, state)
     assert outcome == "needs_user"
     assert "secure.example.com" in detail
 
@@ -382,7 +379,7 @@ async def test_the_login_stops_there_and_types_nothing(monkeypatch):
     async def found(_tab, _entry, _hosts):
         return login_flow.login_discover.Found(STATE, TOP, TOP)
 
-    async def framed(_tab, _entry, _hosts, _state):
+    async def framed(_tab, _hosts, _state):
         return ("needs_user", "the sign-in form is in a frame on secure.example.com")
 
     async def type_into(*_args):
@@ -523,7 +520,7 @@ async def test_no_form_found_says_what_each_frame_held(monkeypatch):
                 FRAME,
                 answer={
                     "total": 3,
-                    "usable": {"email": 1},
+                    "usable": {"username": 1},
                     "hidden": {"offscreen": 2},
                 },
             ),
@@ -535,7 +532,7 @@ async def test_no_form_found_says_what_each_frame_held(monkeypatch):
         "no username or password field was found on the page (looked at: "
         "the page on partner.example.com: 0 input(s); "
         "a frame on secure.example.com (a host this login does not allow): "
-        "3 input(s); usable: 1 email; not usable: 2 offscreen; "
+        "3 input(s); usable: 1 username; not usable: 2 offscreen; "
         "a frame on partner.example.com: it could not be read; "
         "a frame on no host (a host this login does not allow): reading it failed "
         "(TypeError))"

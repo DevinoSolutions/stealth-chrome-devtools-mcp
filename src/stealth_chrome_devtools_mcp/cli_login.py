@@ -245,6 +245,12 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     audit.add_argument(
         "-n", type=int, default=_AUDIT_DEFAULT_LINES, help="how many lines (20)"
     )
+    audit.add_argument("--label", help="only this login's attempts")
+    audit.add_argument(
+        "--last",
+        action="store_true",
+        help="only the last attempt, with every step it took and saw",
+    )
 
 
 # --------------------------------------------------------------------- prompts
@@ -905,7 +911,9 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     except FileNotFoundError:
         print(cli_style.dim("no login has been attempted yet"))
         return 0
-    for line in lines[-args.n :] if args.n > 0 else []:
+    if args.label:
+        lines = [line for line in lines if _label_of(line) == args.label]
+    for line in lines[-1:] if args.last else lines[-args.n :] if args.n > 0 else []:
         try:
             row = json.loads(line)
             print(
@@ -913,9 +921,24 @@ def _cmd_audit(args: argparse.Namespace) -> int:
                 f"{row['caller']}  {_outcome(str(row['outcome']))}"
                 + (f"  form on {row['host']}" if row.get("host") else "")
             )
+            if args.last:
+                from stealth_chrome_devtools_mcp.embedded import login_trace
+
+                steps = login_trace.lines(row.get("trace"))
+                for step in steps or ["  (this attempt recorded no steps)"]:
+                    print(cli_style.dim(step))
         except (ValueError, KeyError, TypeError):
             print(line)
+    if args.last and not lines:
+        print(cli_style.dim("no such attempt has been recorded"))
     return 0
+
+
+def _label_of(line: str) -> object:
+    try:
+        return json.loads(line).get("label")
+    except (ValueError, AttributeError):
+        return None
 
 
 _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {

@@ -532,7 +532,7 @@ async def test_the_survey_says_why_the_traps_were_not_used(site, tmp_path, path)
     assert top.top is True
     assert top.world is True
     assert top.answer["total"] == 4  # the real email box and the three traps
-    assert top.answer["usable"] == {"email": 1}
+    assert top.answer["usable"] == {"username": 1}
     assert sum(top.answer["hidden"].values()) == 3
 
 

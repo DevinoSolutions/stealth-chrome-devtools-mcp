@@ -231,8 +231,9 @@ PROBE_JS = (
 )
 
 #: What the inputs of one document are, for a person who needs to know why none was
-#: used: ``{"total", "usable": {kind: n}, "hidden": {reason: n}}`` (never a value, a
-#: name or an id), or ``{"error": name}`` when the script itself failed.
+#: used: ``{"total", "usable": {kind: n}, "hidden": {reason: n}}`` with kind one of
+#: ``username``, ``password``, ``otp``, ``other`` (never a value, a name or an id), or
+#: ``{"error": name}`` when the script itself failed.
 _SURVEY_JS = (
     "(() => { try {"
     + _LIB_JS
@@ -243,13 +244,24 @@ _SURVEY_JS = (
         out.total += 1;
         const reason = why(el);
         const kind = el.type === 'password' ? 'password'
-            : el.type === 'email' ? 'email' : textual(el) ? 'text' : 'other';
+            : isOtp(el) ? 'otp' : textual(el) ? 'username' : 'other';
         const bucket = reason === '' ? out.usable : out.hidden;
         const key = reason === '' ? kind : reason;
         bucket[key] = (bucket[key] || 0) + 1;
     }
     return out;
 } catch (e) { return {error: String(e && e.name || 'error')}; } })()"""
+)
+
+#: The text of the errors a page is SHOWING (``errors()``), first three, as one string:
+#: the page's own words, which the caller scrubs and cuts.
+_ERROR_TEXT_JS = (
+    "(() => {"
+    + _LIB_JS
+    + """
+    return errors().slice(0, 3)
+        .map((el) => (el.innerText || '').trim()).filter(Boolean).join(' | ');
+})()"""
 )
 
 #: Sets every password input to ``''`` (visible or not), answers how many it found.
@@ -565,6 +577,22 @@ async def survey(tab: Tab) -> list[FrameSurvey]:
     return found
 
 
+async def error_text(tab: Tab) -> str:
+    """The visible error or alert text of the page and its frames (the page's own
+    words; the caller scrubs it), or ``""``."""
+    found = []
+    for frame in await _frame_ids(tab):
+        result = await _evaluate(tab, frame, _ERROR_TEXT_JS, by_value=True)
+        if result is not None and isinstance(result.value, str) and result.value:
+            found.append(result.value)
+    return " | ".join(found)
+
+
+def score(record: dict[str, object]) -> int:
+    """How much a control looks like a way to a sign-in form (:func:`rank_links`)."""
+    return _score(record)
+
+
 async def find_field(tab: Tab, kind: str) -> tuple[Element, str] | None:
     """The visible ``kind`` (``"username"`` or ``"password"``) field as
     ``(element, frame_id)``, or ``None``. The top document first, then each
@@ -824,6 +852,7 @@ __all__ = [
     "FrameSurvey",
     "RemoteField",
     "clear_passwords",
+    "error_text",
     "find_field",
     "form_action",
     "frame_count",
@@ -833,6 +862,7 @@ __all__ = [
     "probe",
     "rank_links",
     "remote_frame_url",
+    "score",
     "session_of",
     "survey",
     "wait_for_frame",

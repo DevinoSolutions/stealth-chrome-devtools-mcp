@@ -1,28 +1,38 @@
-"""A sign-in form in a frame this login does not allow (T-22231).
+"""The login's host gate, applied to frames, and what it tells a person (T-22231).
 
 ``login_flow._type_into`` refuses to type unless the frame of the field, the page
-around it and the form's action are all on the entry's hosts, and says only "not on a
-host" (it must not describe a page it does not trust). That is the right answer for a
-page that is wrong, and a poor one for the commonest right case: a sign-in page whose
-top document holds no input and whose one iframe, on a sibling host, holds the form.
-:func:`framed_elsewhere` is asked first. When the page around the form IS allowed, the
-frame's host is not, and allowing it would be enough (``https``, the default port), the
-outcome is ``needs_user`` naming the frame's host and the one command that allows it.
-Nothing is typed and nothing is widened: the gate is never something a page can talk
-the login out of, and ``stealthy login edit`` needs the passphrase.
+around it and the form's action are all on the entry's hosts. That is the right answer
+for a page that is wrong, and a poor one for the commonest right case: a sign-in page
+whose top document holds no input and whose one iframe, on a sibling host, holds the
+form. :func:`framed_elsewhere` is asked first. When the page around the form IS
+allowed, the frame's host is not, and allowing it would be enough (``https``, the
+default port), the outcome is ``needs_user`` naming the frame's host and the one
+command that allows it. Nothing is typed and nothing is widened: the gate is never
+something a page can talk the login out of, and ``stealthy login edit`` needs the
+passphrase.
 
-The caller's own gate, URL reader and landing note are passed in (this module cannot
-import ``login_flow``, which calls it).
+The same module records, for the trace (:mod:`login_trace`), what the gate saw and
+decided and what each frame held: hosts, counts and kinds, never a value, a name or an
+id. A host is the one thing a page chooses that reaches a person, so it is scrubbed and
+cut like every recorded string.
+
+The caller's own gate, URL reader and landing note arrive as a :class:`Gate` (this
+module cannot import ``login_flow``, which calls it).
 """
 
 from __future__ import annotations
 
 import urllib.parse
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from nodriver import cdp
 
-from stealth_chrome_devtools_mcp.embedded import login_form
+from stealth_chrome_devtools_mcp.embedded import (
+    login_form,
+    login_trace,
+    vault_site,
+    vault_store,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -31,33 +41,70 @@ if TYPE_CHECKING:
 
     UrlIn = Callable[[Tab, cdp.page.FrameTree, str | None], Awaitable[str]]
 
+_HOST_CAP = 60
+_HTTPS_PORT = 443
 
-def allow_command(
-    label: str, entry: dict[str, object], hosts: list[str], top_url: str, host: str
-) -> str:
-    """The ONE command that lets ``entry`` be typed on ``host`` as well as where it
+
+def origin_allowed(url: str, hosts: list[str]) -> bool:
+    """Whether a password may be typed on ``url``: ``https`` on the default port
+    and a host that is EXACTLY one of ``hosts`` (no suffix, no prefix, no userinfo
+    trick, no other port: ``accounts.example.com:8443`` is another service). With
+    the test variable, ``http://127.0.0.1`` on any port too."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:  # a port that is not a number or is out of range
+        return False
+    if not host or parts.username is not None or parts.password is not None:
+        return False
+    if parts.scheme == "https":
+        return host in hosts and port in (None, _HTTPS_PORT)
+    return (
+        parts.scheme == "http"
+        and host == vault_store.LOOPBACK_HOST
+        and vault_store.loopback_allowed()
+        and host in hosts
+    )
+
+
+class Gate(NamedTuple):
+    """The login's host gate: the hosts a password may be typed on, the label (for the
+    command a person is told to run), the reader of a frame's URL from the browser, the
+    gate on a URL and the note of where the main frame landed."""
+
+    hosts: list[str]
+    label: str
+    url_in: UrlIn
+    allowed: Callable[[str, list[str]], bool]
+    land: Callable[[list[str], str], None]
+
+
+def _host(url: str) -> str:
+    return urllib.parse.urlsplit(url).hostname or ""
+
+
+def allow_command(label: str, hosts: list[str], top_url: str, host: str) -> str:
+    """The ONE command that lets the login be typed on ``host`` as well as where it
     may be now. ``--host`` REPLACES the allowed hosts, so the current ones are named
-    too; a login with no sign-in page of its own is given the page it is on."""
-    if entry.get("login_url") is None:
-        top = urllib.parse.urlsplit(top_url).hostname or ""
-        allowed, flags = [top, host], f'--login-url "{top_url}" '
+    too; a login with no sign-in page of its own (a site-only one) is given the page
+    it is on."""
+    if isinstance(hosts, vault_site.SiteHosts):
+        allowed, flags = [_host(top_url), host], f'--login-url "{top_url}" '
     else:
         allowed, flags = [*hosts, host], ""
     names = " ".join(f"--host {name}" for name in dict.fromkeys(allowed))
     return f"stealthy login edit {label or 'LABEL'} {flags}{names}"
 
 
-async def framed_elsewhere(  # noqa: PLR0913  PERMANENT(the caller's gate, label and readers arrive as arguments: this module cannot import its caller)
-    tab: Tab,
-    entry: dict[str, object],
-    hosts: list[str],
-    state: dict[str, bool],
-    label: str,
-    url_in: UrlIn,
-    allowed: Callable[[str, list[str]], bool],
-    land: Callable[[list[str], str], None],
+def _shown(host: str) -> str:
+    return login_trace.scrub(host, _HOST_CAP) or "no host"
+
+
+async def framed_elsewhere(
+    tab: Tab, gate: Gate, state: dict[str, bool]
 ) -> tuple[str, str] | None:
-    """The ``(outcome, detail)`` for a form that sits in a frame on a host ``hosts``
+    """The ``(outcome, detail)`` for a form that sits in a frame on a host the gate
     does not allow, or ``None`` (the form is in the page itself, or in an allowed
     frame, or the page around it is not allowed, or adding the host would not help:
     ``_type_into`` then says what is wrong)."""
@@ -66,20 +113,80 @@ async def framed_elsewhere(  # noqa: PLR0913  PERMANENT(the caller's gate, label
     if found is None:
         return None
     tree = await tab.send(cdp.page.get_frame_tree())
-    top_url = await url_in(tab, tree, None)
-    land(hosts, top_url)
-    if found[1] == str(tree.frame.id_) or not allowed(top_url, hosts):
+    top_url = await gate.url_in(tab, tree, None)
+    gate.land(gate.hosts, top_url)
+    if found[1] == str(tree.frame.id_) or not gate.allowed(top_url, gate.hosts):
         return None
-    frame_url = await url_in(tab, tree, found[1])
-    host = urllib.parse.urlsplit(frame_url).hostname or ""
-    if allowed(frame_url, hosts) or not allowed(frame_url, [host]):
+    frame_url = await gate.url_in(tab, tree, found[1])
+    host = _host(frame_url)
+    if gate.allowed(frame_url, gate.hosts) or not gate.allowed(frame_url, [host]):
         return None
-    command = allow_command(label, entry, hosts, top_url, host)
+    command = allow_command(gate.label, gate.hosts, top_url, host)
+    login_trace.note(gate=f"not typed: the form is in a frame on {_shown(host)}")
     return (
         "needs_user",
-        f"the sign-in form is in a frame on {host}, which this login does not "
+        f"the sign-in form is in a frame on {_shown(host)}, which this login does not "
         f"allow, so nothing was typed; a person can allow it with `{command}`",
     )
+
+
+async def type_gate(tab: Tab, gate: Gate, kind: str, frame_id: str | None) -> str:
+    """The three checks before a ``kind`` field is typed into, each read from the
+    browser (never from page script): the field's own frame is on a login host, the TOP
+    frame is too (a login host's page framed inside another site is not typed into),
+    and the form around the field submits to a login host.
+
+    ``""`` when all pass; otherwise a clause for the refusal that says which check
+    failed, on which host, and the command that would allow it when one would."""
+    tree = await tab.send(cdp.page.get_frame_tree())
+    top_url = await gate.url_in(tab, tree, None)
+    gate.land(gate.hosts, top_url)
+    frame_url = await gate.url_in(tab, tree, frame_id)
+    checks = [("the form's frame", frame_url), ("the page around it", top_url)]
+    for what, url in checks:
+        if not gate.allowed(url, gate.hosts):
+            return _refused(gate, what, url, top_url)
+    action = await login_form.form_action(tab, kind, frame_id)
+    if action is not None and not gate.allowed(action, gate.hosts):
+        return _refused(gate, "the form's action", action, top_url)
+    login_trace.note(
+        gate="typing allowed",
+        hosts={"page": _shown(_host(top_url)), "form": _shown(_host(frame_url))},
+    )
+    return ""
+
+
+def _refused(gate: Gate, what: str, url: str, top_url: str) -> str:
+    host = _host(url)
+    login_trace.note(gate=f"not typed: {what} is on {_shown(host)}")
+    clause = f": {what} is on {_shown(host)}"
+    if host and gate.allowed(url, [host]):
+        command = allow_command(gate.label, gate.hosts, top_url, host)
+        clause += f"; if that is this site's own host, a person can run `{command}`"
+    return clause
+
+
+def _facts(
+    frame: login_form.FrameSurvey,
+    hosts: list[str],
+    allowed: Callable[[str, list[str]], bool],
+) -> dict[str, object]:
+    answer = frame.answer or {}
+    facts: dict[str, object] = {
+        "frame": "page" if frame.top else "frame",
+        "host": _shown(_host(frame.url)),
+        "allowed": bool(allowed(frame.url, hosts)),
+    }
+    if not frame.world:
+        return {**facts, "readable": False}
+    if "error" in answer:
+        return {**facts, "failed": str(answer["error"])}
+    return {
+        **facts,
+        "inputs": answer.get("total", 0),
+        "usable": answer.get("usable") or {},
+        "hidden": answer.get("hidden") or {},
+    }
 
 
 def _counts(found: object) -> str:
@@ -89,27 +196,36 @@ def _counts(found: object) -> str:
     )
 
 
-def _describe(
-    frame: login_form.FrameSurvey,
-    hosts: list[str],
-    allowed: Callable[[str, list[str]], bool],
-) -> str:
-    host = urllib.parse.urlsplit(frame.url).hostname or "no host"
-    where = f"{'the page' if frame.top else 'a frame'} on {host}"
-    if not frame.top and not allowed(frame.url, hosts):
+def _describe(facts: dict[str, object]) -> str:
+    where = (
+        f"{'the page' if facts['frame'] == 'page' else 'a frame'} on {facts['host']}"
+    )
+    if facts["frame"] != "page" and not facts["allowed"]:
         where += " (a host this login does not allow)"
-    answer = frame.answer or {}
-    if not frame.world:
+    if facts.get("readable") is False:
         return f"{where}: it could not be read"
-    if "error" in answer:
-        return f"{where}: reading it failed ({answer['error']})"
-    usable, hidden = answer.get("usable") or {}, answer.get("hidden") or {}
-    text = f"{where}: {answer.get('total', 0)} input(s)"
-    if usable:
+    if "failed" in facts:
+        return f"{where}: reading it failed ({facts['failed']})"
+    text = f"{where}: {facts['inputs']} input(s)"
+    if usable := facts["usable"]:
         text += f"; usable: {_counts(usable)}"
-    if hidden:
+    if hidden := facts["hidden"]:
         text += f"; not usable: {_counts(hidden)}"
     return text
+
+
+async def observe(
+    tab: Tab, hosts: list[str], allowed: Callable[[str, list[str]], bool]
+) -> list[dict[str, object]]:
+    """What the page and its frames held (:func:`_facts` of each), noted in the trace.
+    Empty when the tab cannot say: a diagnostic never replaces what it explains."""
+    try:
+        frames = await login_form.survey(tab)
+    except Exception:  # noqa: BLE001  PERMANENT(a diagnostic never replaces the answer it explains)
+        return []
+    facts = [_facts(frame, hosts, allowed) for frame in frames]
+    login_trace.note(frames=facts)
+    return facts
 
 
 async def no_field(
@@ -119,9 +235,19 @@ async def no_field(
     page and its frames held (a host and counts only, never a value, a name or an id).
     The sentence alone when the tab cannot say."""
     sentence = "no username or password field was found on the page"
-    try:
-        frames = await login_form.survey(tab)
-    except Exception:  # noqa: BLE001  PERMANENT(a diagnostic never replaces the answer it explains)
+    facts = await observe(tab, hosts, allowed)
+    if not facts:
         return sentence
-    seen = "; ".join(_describe(frame, hosts, allowed) for frame in frames)
-    return f"{sentence} (looked at: {seen})"
+    return f"{sentence} (looked at: {'; '.join(_describe(one) for one in facts)})"
+
+
+async def after_submit(tab: Tab) -> None:
+    """Note the error or alert text the page shows after the submit: the page's own
+    words, scrubbed of the username and password and cut to
+    :data:`login_trace.ERROR_CAP` (a page that echoes what was typed is redacted)."""
+    try:
+        text = await login_form.error_text(tab)
+    except Exception:  # noqa: BLE001  PERMANENT(a diagnostic never replaces the answer it explains)
+        return
+    if text:
+        login_trace.note(error=login_trace.scrub(text, login_trace.ERROR_CAP))

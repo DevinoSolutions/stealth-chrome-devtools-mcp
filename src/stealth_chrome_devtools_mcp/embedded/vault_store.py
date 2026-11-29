@@ -471,22 +471,26 @@ def add_entry(label: str, entry: Entry) -> int:
     return count
 
 
-def audit(
+def audit(  # noqa: PLR0913  PERMANENT(the audit line's fields are its signature; callers pass them by keyword)
     label: str,
     instance_id: str,
     caller: str,
     outcome: str,
     host: str | None = None,
+    trace: list[dict[str, object]] | None = None,
 ) -> None:
-    """Append one line to the audit log: time, label, instance, caller, outcome, and
-    the ``host`` a sign-in form was found on when a walk of the site found it (T-22231).
+    """Append one line to the audit log: time, label, instance, caller, outcome, the
+    ``host`` a sign-in form was found on when a walk of the site found it, and the
+    login's ``trace`` (T-22231: ``login_trace``, the steps the sealed tab took).
 
-    Never a secret and never a username. Best effort: a log that cannot be
-    written is reported (without detail) and does not break the login."""
+    Never a secret; a username only inside the trace of a login whose owner chose
+    ``show_username``. Best effort: a log that cannot be written is reported (without
+    detail) and does not break the login."""
     record = {
         "time": datetime.now(tz=timezone.utc).isoformat(timespec="seconds"),
         **dict(zip(_AUDIT_KEYS, (label, instance_id, caller, outcome), strict=True)),
         **({"host": host} if host else {}),
+        **({"trace": trace} if trace else {}),
     }
     line = secret_registry.redact(json.dumps(record, separators=(",", ":"))) + "\n"
     try:

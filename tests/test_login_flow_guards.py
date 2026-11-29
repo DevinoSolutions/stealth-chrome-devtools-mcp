@@ -684,5 +684,9 @@ async def test_a_page_that_could_not_be_loaded_says_which_net_error():
     entry = {"hosts": ["login.test"], "login_url": "https://login.test/"}
     outcome, detail = await login_flow._sealed_login(Tab(), entry)
     assert outcome == "needs_user"
-    assert detail == "the login page could not be loaded (net::ERR_NAME_NOT_RESOLVED)"
+    assert detail.startswith(
+        "the login page could not be loaded (net::ERR_NAME_NOT_RESOLVED); "
+    )
+    assert " --login-url https://...`" in detail  # the label is whatever ran last
+    assert "`stealthy login edit " in detail
     assert login_flow._STEP.get() == "loading the login page"
