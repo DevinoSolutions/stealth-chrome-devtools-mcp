@@ -62,6 +62,10 @@ POLL_S = 0.4
 #: ``login_flow`` keeps each of them plus a two-step typing inside its login budget.
 SITE_BUDGET_S = 45.0
 FALLBACK_BUDGET_S = 25.0
+#: :func:`signed_in`: how long the home page is given, and for how long of that it
+#: must show no form and no sign-in offer.
+CONFIRM_WAIT_S = 8.0
+SETTLE_S = 2.0
 
 
 class Found(NamedTuple):
@@ -71,6 +75,9 @@ class Found(NamedTuple):
     state: dict[str, bool]
     url: str
     form_url: str
+    #: The page the walk STARTED from, set when the form was reached by walking
+    #: (:func:`discover`); ``None`` for an entry's own ``login_url`` shown directly.
+    home: str | None = None
 
 
 class Ops(NamedTuple):
@@ -208,8 +215,48 @@ async def discover(
     limit = asyncio.timeout(budget_s)
     try:
         async with limit:
-            return await _walk(ops, home, trusted)
+            found = await _walk(ops, home, trusted)
+            return found._replace(home=home) if isinstance(found, Found) else found
     except TimeoutError:
         if not limit.expired():
             raise
         return f"the search took longer than {budget_s:g} s"
+
+
+async def signed_in(ops: Ops, home: str) -> str | None:
+    """After a sign-in that was reached by walking: is the site now signed in?
+
+    The form's own page is no judge: a sign-in URL carries one-time parameters, and
+    shows its form (or an error, or stays put) again even for a person who is signed
+    in. The page the walk STARTED from can be asked the same question the walk asked
+    it: it opens ``home`` and reads it as :func:`_page` did. ``None`` means signed in:
+    the page holds some controls, offers no form (:func:`_kind`) and no "sign in"
+    (:func:`login_form.offers_sign_in`), and it held so for :data:`SETTLE_S`, so a
+    header still being drawn is not read as a signed-in one. Otherwise why not (a
+    sentence, never page content): a form or an offer was seen, the page left the
+    site's hosts, or it never settled."""
+    ops.at("checking the site's home page for a signed-in session")
+    if error := await ops.navigate(home):
+        return f"the home page could not be loaded to check ({error})"
+    deadline = time.monotonic() + CONFIRM_WAIT_S
+    clean_since: float | None = None
+    while True:
+        url, _loader = await ops.main()
+        ops.land(url)
+        if not ops.allowed(url):
+            return "the home page moved to a host outside the site"
+        state = await login_form.probe(ops.tab)
+        records = await login_form.link_records(ops.tab)
+        if (await ops.main())[0] != url:  # changed under the read: read it again
+            clean_since = None
+        elif _kind(state, 0) == "form" or login_form.offers_sign_in(records):
+            return "the site's home page still offers to sign in"
+        elif not records:
+            clean_since = None  # nothing drawn yet, or a page with no controls
+        else:
+            clean_since = clean_since or time.monotonic()
+            if time.monotonic() - clean_since >= SETTLE_S:
+                return None
+        if time.monotonic() >= deadline:
+            return "the site's home page never settled to show a signed-in page"
+        await asyncio.sleep(POLL_S)

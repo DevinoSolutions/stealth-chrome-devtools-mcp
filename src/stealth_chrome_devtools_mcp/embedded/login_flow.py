@@ -684,7 +684,7 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
     found = await _find_form(tab, entry, hosts)
     if not isinstance(found, login_discover.Found):
         return found
-    state, _url, form_url = found
+    state, _url, form_url, home = found
     if state["otp"] and not (state["username"] or state["password"]):
         return _TOTP
     if state["username"]:
@@ -694,7 +694,7 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
             stopped = await _after_username(tab, hosts)
             if stopped is not None:
                 return stopped
-    return await _password_step(tab, entry, hosts, form_url)
+    return await _password_step(tab, entry, hosts, form_url, home)
 
 
 _TOTP = ("needs_totp", "a one-time code is being asked for")
@@ -730,10 +730,17 @@ class _Baseline(NamedTuple):
     marks: frozenset[login_evidence.Mark]
     login_url: str
     error: bool
+    #: Where the walk to the form started, or ``None`` for an entry's own login URL:
+    #: it decides which page a later visit asks whether the sign-in took.
+    home: str | None = None
 
 
 async def _password_step(
-    tab: Tab, entry: dict[str, object], hosts: list[str], form_url: str
+    tab: Tab,
+    entry: dict[str, object],
+    hosts: list[str],
+    form_url: str,
+    home: str | None = None,
 ) -> tuple[str, str]:
     took = await _type_into(tab, "password", entry["password"], hosts)
     _at("reading the form after the password was typed")
@@ -743,7 +750,7 @@ async def _password_step(
     url, before = await _main(tab)
     urls = login_evidence.urls_for(hosts, url)
     marks = await login_evidence.session_marks(tab, urls)
-    baseline = _Baseline(urls, marks, form_url, bool(typed.get("error")))
+    baseline = _Baseline(urls, marks, form_url, bool(typed.get("error")), home)
     _at("pressing Enter after the password")
     await text_entry.press_enter(tab)
     _at("waiting for the page's answer")
@@ -919,7 +926,24 @@ async def _verdict(
             "the page changed after the password but gave no sign of a session (no "
             "cookie was set and it did not leave the login's hosts); look at it",
         )
+    if baseline.home is not None:  # found by walking: its form URL is no judge
+        return await _confirm_home(tab, hosts, baseline.home)
     return await _confirm(tab, hosts, baseline.login_url)
+
+
+async def _confirm_home(tab: Tab, hosts: list[str], home: str) -> tuple[str, str]:
+    """:func:`_confirm` for a form that was FOUND by walking from ``home``: a sign-in
+    link carries one-time parameters, so revisiting it shows a form (or an error) even
+    when the sign-in took. The page the walk started from is asked instead
+    (:func:`login_discover.signed_in`); anything but a clear answer is
+    ``needs_user``."""
+    why = await login_discover.signed_in(_ops(tab, hosts), home)
+    if why is not None:
+        return "needs_user", f"a cookie was set, but {why}; look at it"
+    return (
+        "logged_in",
+        "signed in (a session cookie, and the home page offers no sign-in)",
+    )
 
 
 async def _confirm(tab: Tab, hosts: list[str], login_url: str) -> tuple[str, str]:
