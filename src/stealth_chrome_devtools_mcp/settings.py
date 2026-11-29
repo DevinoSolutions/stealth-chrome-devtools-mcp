@@ -228,6 +228,9 @@ class Settings(BaseSettings):
     codex_workspace: str | None = Field(None, validation_alias="CODEX_WORKSPACE")
     claude_project_dir: str | None = Field(None, validation_alias="CLAUDE_PROJECT_DIR")
     pwd: str | None = Field(None, validation_alias="PWD")
+    # The terminal's own say on colour (no-color.org; `TERM=dumb`): read by cli_style.
+    no_color: str | None = Field(None, validation_alias="NO_COLOR")
+    term: str | None = Field(None, validation_alias="TERM")
 
     # -- Observability (default ON; namespaced opt-out) ----------------------
     # Error reporting ships to the project's own hardcoded Sentry DSN (see

@@ -90,15 +90,9 @@ def test_unlock_reaches_every_backend_of_every_release(term, monkeypatch):
     assert unlock(term) == 0, term.err
     assert posts(sent) == [1, 2, 3, 39114, 62132]  # the dead one is asked, skipped
     assert all(b.unlocked for p, b in backends.items() if p != 1)
-    for line in (
-        "  2.1.69 port 39114: unlocked (1 logins)",
-        "  2.1.70 port 2: unlocked (1 logins)",
-        f"  {OWN} port 62132: unlocked (1 logins)",
-        f"  {OWN} port 3: unlocked (1 logins)",
-    ):
-        assert line in term.out.splitlines()
+    # every backend answered the same, so ONE line says it; no line per backend
+    assert term.out == "unlocked 4 backends (1 login) until it exits\n"
     assert "2.1.47" not in term.out  # a dead backend is not a backend
-    assert "unlocked 4 of 4 backends until it exits" in term.out
 
 
 def test_unlock_prints_no_secret_and_sends_the_same_key_to_all(term, monkeypatch):

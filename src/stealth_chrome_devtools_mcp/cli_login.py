@@ -51,6 +51,7 @@ from stealth_chrome_devtools_mcp import (
     cli_login_device,
     cli_login_fleet,
     cli_login_site,
+    cli_style,
     secret_prompt,
 )
 
@@ -73,18 +74,20 @@ _SHORT_PASSPHRASE = 12
 
 
 class _RefusedError(Exception):
-    """A failure the person is told about in one line; ``code`` is the exit code."""
+    """A failure the person is told about in one line (``code`` is the exit code),
+    and, when there is something to do about it, one more (``hint``)."""
 
-    def __init__(self, message: str, code: int = 1) -> None:
+    def __init__(self, message: str, code: int = 1, hint: str | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.hint = hint
 
 
 class _NoBackendError(_RefusedError):
     """No backend answered (exit 3): the one refusal some verbs treat as news."""
 
-    def __init__(self, message: str) -> None:
-        super().__init__(message, code=3)
+    def __init__(self, message: str, hint: str | None = None) -> None:
+        super().__init__(message, code=3, hint=hint)
 
 
 # --------------------------------------------------------------------- parser
@@ -218,7 +221,13 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
 
     verb("lock", "drop the key from the running backend")
     cli_login_device.add_verbs(verb)
-    verb("status", "is there a vault, and is it unlocked")
+    status = verb("status", "is there a vault, and is it unlocked")
+    status.add_argument(
+        "--verbose",
+        "-v",
+        action="store_true",
+        help="also list what vault mode restricts",
+    )
     verb(
         "destroy",
         "delete the vault and every stored login (a terminal only); turns vault "
@@ -251,9 +260,9 @@ def _hidden(prompt: str) -> str:
 
 def _missing(flags: Iterable[str]) -> _RefusedError:
     return _RefusedError(
-        f"missing {', '.join(flags)}; nothing can be asked without a terminal, "
-        "so pass each on the command line",
+        f"missing {', '.join(flags)}",
         code=2,
+        hint="there is no terminal to ask at: pass each on the command line",
     )
 
 
@@ -367,8 +376,8 @@ def _write(header: Document, key: bytes, entries: dict[str, dict[str, object]]) 
         )
     except vault_crypto.VaultChanged:
         raise _RefusedError(
-            "the vault file changed while you were editing it (a login was frozen, "
-            "or another edit landed); nothing was written; run the command again"
+            "the vault file changed while you were editing it; nothing was written",
+            hint="a login was frozen or another edit landed: run the command again",
         ) from None
 
 
@@ -390,8 +399,8 @@ def _request(method: str, path: str, body: object = None) -> tuple[int, dict]:
     status, port = singleton._probe_backend_status()
     if status != "responsive" or port is None:
         raise _NoBackendError(
-            f"no backend is serving this shell (state: {status}); any `stealthy` "
-            "tool call starts one"
+            f"no backend is serving this shell (state: {status})",
+            hint="any `stealthy` tool call starts one",
         )
     url = urllib.parse.urlsplit(singleton._backend_http_url(port))._replace(path=path)
     try:
@@ -568,11 +577,9 @@ def _backend_problems() -> list[str]:
 def _refuse_while_resident(problems: list[str], outcome: str) -> None:
     if problems:
         raise _RefusedError(
-            f"{outcome}: "
-            + "; ".join(problems)
-            + ". Code those tools ran could read the vault's key, so restart "
-            "each backend (`stealth-chrome-devtools restart`), then run the "
-            "command again."
+            f"{outcome}: " + "; ".join(problems),
+            hint="restart each backend (`stealth-chrome-devtools restart`), then run "
+            "this again: code those tools ran could read the vault's key",
         )
 
 
@@ -595,11 +602,14 @@ def _cmd_init(_args: argparse.Namespace) -> int:
     passphrase = _new_secret("new passphrase")
     if len(passphrase) < _SHORT_PASSPHRASE:
         print(
-            f"warning: this passphrase has fewer than {_SHORT_PASSPHRASE} "
-            "characters. Anyone who gets a copy of the vault file can try "
-            "guesses offline; `stealthy login destroy` and `init` start over.",
+            cli_style.warn(
+                f"warning: this passphrase has fewer than {_SHORT_PASSPHRASE} "
+                "characters; a copy of the vault file can be guessed at offline",
+                sys.stderr,
+            ),
             file=sys.stderr,
         )
+        print("  to start over: `stealthy login destroy`, then `init`", file=sys.stderr)
     header = vault_crypto.new_header()  # after the prompts: it may store a key
     try:
         _write(header, vault_crypto.derive_key(passphrase, header), {})
@@ -624,10 +634,14 @@ def _cmd_init(_args: argparse.Namespace) -> int:
                 ) from None
         cli_login_device.forget_unused(header)
         raise
-    print(f"created {path}")
+    print(f"{cli_style.ok('created')} {path}")
     print(cli_login_device.describe(header))
-    print("next: `stealthy login add` stores a login (it asks for each detail),")
-    print("      then `stealthy login unlock` lets agents use it")
+    print(
+        cli_style.dim(
+            "next: `stealthy login add` stores a login, then `stealthy login "
+            "unlock` lets agents use it"
+        )
+    )
     return 0
 
 
@@ -660,12 +674,14 @@ def _cmd_destroy(_args: argparse.Namespace) -> int:
         raise _RefusedError("there is no vault to delete")
     if path.is_dir() and not path.is_symlink():
         raise _RefusedError(
-            f"{path} is a directory, not a vault file; remove it yourself if it is "
-            "in the way (vault mode stays on while anything is at that path)"
+            f"{path} is a directory, not a vault file",
+            hint="remove it yourself; vault mode stays on while anything is there",
         )
     print(
-        f"This deletes {path} and every login in it (the audit log stays), and "
-        "turns vault mode off in every backend: the tools it restricts work again."
+        cli_style.warn(
+            f"this deletes {path} and every login in it (the audit log stays), and "
+            "turns vault mode off in every backend"
+        )
     )
     if input("type DESTROY to go on: ").strip() != "DESTROY":
         raise _RefusedError("nothing was deleted")
@@ -681,10 +697,13 @@ def _cmd_destroy(_args: argparse.Namespace) -> int:
     forget()
     for warning in warnings:
         print(
-            f"warning: {warning}; it may still hold the key until it restarts",
+            cli_style.warn(
+                f"warning: {warning}; it may still hold the key until it restarts",
+                sys.stderr,
+            ),
             file=sys.stderr,
         )
-    print("deleted the vault")
+    print(cli_style.ok("deleted the vault"))
     return 0
 
 
@@ -698,14 +717,18 @@ def _row(label: str, entry: dict[str, object], usernames: bool) -> str:
         detail = f"hosts {','.join(names)}" if names else "any page of the site"
         if usernames:
             detail += f"  user {entry.get('username')}"
-    state = f"FROZEN {entry['frozen']}" if entry.get("frozen") else "ok"
-    return f"{label}  {kind}  {entry.get('site')}  {detail}  {state}"
+    state = (
+        cli_style.warn(f"FROZEN {entry['frozen']}")
+        if entry.get("frozen")
+        else cli_style.ok("ok")
+    )
+    return f"{cli_style.bold(label)}  {kind}  {entry.get('site')}  {detail}  {state}"
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
     _header, _key, entries = _open()
     if not entries:
-        print("the vault has no logins")
+        print(cli_style.dim("the vault has no logins"))
     for label in sorted(entries):
         print(_row(label, entries[label], args.usernames))
     return 0
@@ -757,9 +780,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         entry["frozen"] = None
     _write(header, key, entries)
     cli_login_fleet.refresh(key)
-    print(f"updated {args.label}")
+    print(f"{cli_style.ok('updated')} {cli_style.bold(args.label)}")
     if args.site and not provider and entry.get("login_url") is None:
-        print(f"{args.label}: {vault_site.gate_text(args.site)}")
+        print(cli_style.dim(f"{args.label}: {vault_site.gate_text(args.site)}"))
     return 0
 
 
@@ -771,7 +794,7 @@ def _cmd_remove(args: argparse.Namespace) -> int:
     del entries[args.label]
     _write(header, key, entries)
     cli_login_fleet.refresh(key)
-    print(f"removed {args.label}")
+    print(f"{cli_style.ok('removed')} {cli_style.bold(args.label)}")
     return 0
 
 
@@ -791,21 +814,28 @@ def _cmd_unlock(args: argparse.Namespace) -> int:
     reports = cli_login_fleet.hand_key(key, args.duration)
     if not reports:
         raise _NoBackendError(
-            "no backend is registered on this machine; any `stealthy` tool call "
-            "starts one"
+            "no backend is registered on this machine",
+            hint="any `stealthy` tool call starts one",
         )
-    for report in reports:
-        print(report.line())
-    own = cli_login_fleet.own_release()
     got = [r for r in reports if r.state == cli_login_fleet.UNLOCKED]
     if any(r.own for r in got):
         until = f" for {args.duration:g}s" if args.duration else " until it exits"
-        print(f"unlocked {len(got)} of {len(reports)} backends{until}")
+        count = f"{len(got)}" + (
+            f" of {len(reports)}" if len(got) < len(reports) else ""
+        )
+        noun = "backends" if len(reports) > 1 else "backend"
+        what = {r.detail for r in got}
+        held = cli_style.dim(f" ({what.pop()})") if len(what) == 1 else ""
+        print(f"{cli_style.ok('unlocked')} {count} {noun}{held}{until}")
+        if len({(r.state, r.detail) for r in reports}) > 1:  # only when they differ
+            print("\n".join(r.line() for r in reports))
         return 0
     if got:
+        print("\n".join(r.line() for r in reports))
         raise _RefusedError(
-            f"unlocked {len(got)} backend(s), but none is release {own}, this "
-            "shell's own; the session you use may be one of the others"
+            f"unlocked {len(got)} backend(s), but none is release "
+            f"{cli_login_fleet.own_release()}, this shell's own",
+            hint="the session you use may be one of the others",
         )
     why = "; ".join(r.detail for r in reports if r.detail)
     raise _RefusedError(f"no backend was unlocked: {why}")
@@ -814,36 +844,51 @@ def _cmd_unlock(args: argparse.Namespace) -> int:
 def _cmd_lock(_args: argparse.Namespace) -> int:
     warnings = _lock_everywhere()
     for warning in warnings:
-        print(f"warning: {warning}", file=sys.stderr)
+        print(cli_style.warn(f"warning: {warning}", sys.stderr), file=sys.stderr)
     if warnings:
         raise _RefusedError("not every backend could be locked")
-    print("locked")
+    print(cli_style.ok("locked"))
     return 0
 
 
-def _cmd_status(_args: argparse.Namespace) -> int:
+def _cmd_status(args: argparse.Namespace) -> int:
+    """A compact block: the vault, its mode, its second factor, one line per backend
+    (and, with ``--verbose``, what vault mode restricts)."""
     from stealth_chrome_devtools_mcp.embedded import vault_mode
 
     path = _store().VAULT_PATH
     here = vault_mode.vault_exists()
     print(f"vault: {path} ({'exists' if here else 'not created'})")
-    print(f"vault mode: {'ON' if here else 'OFF'}")
-    if here:
+    if not here:
+        print(f"vault mode: {cli_style.dim('OFF')}")
+    elif args.verbose:
+        print(f"vault mode: {cli_style.warn('ON')}")
         for line in vault_mode.describe():
             print(f"  - {line}")
-        print(cli_login_device.describe_file())
-    problems = _backend_problems()
-    if problems:
-        for problem in problems:
-            print(f"backends: ! {problem}")
     else:
-        print("backends: no registered backend has run caller Python")
+        print(
+            f"vault mode: {cli_style.warn('ON')} "
+            + cli_style.dim("(some tools restricted; --verbose lists them)")
+        )
+    if here:
+        print(cli_login_device.describe_file())
+    for problem in _backend_problems():
+        print(cli_style.warn(f"backends: ! {problem}"))
     reports = cli_login_fleet.status_reports(here)
     if not reports:
-        print("backends: none is registered; any `stealthy` tool call starts one")
+        print(
+            "backends: none registered "
+            + cli_style.dim("(any `stealthy` tool call starts one)")
+        )
     for report in reports:
         print(report.line())
     return 0
+
+
+def _outcome(word: str) -> str:
+    """An audit row's outcome: green when it signed in, yellow otherwise."""
+    good = word in ("logged_in", "already_logged_in")
+    return (cli_style.ok if good else cli_style.warn)(word)
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
@@ -851,14 +896,14 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
-        print("no login has been attempted yet")
+        print(cli_style.dim("no login has been attempted yet"))
         return 0
     for line in lines[-args.n :] if args.n > 0 else []:
         try:
             row = json.loads(line)
             print(
                 f"{row['time']}  {row['label']}  {row['instance']}  "
-                f"{row['caller']}  {row['outcome']}"
+                f"{row['caller']}  {_outcome(str(row['outcome']))}"
                 + (f"  form on {row['host']}" if row.get("host") else "")
             )
         except (ValueError, KeyError, TypeError):
@@ -891,10 +936,15 @@ def cmd_login(args: argparse.Namespace) -> int:
     try:
         return _COMMANDS[args.login_command](args)
     except _RefusedError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"{cli_style.error('error:')} {exc}", file=sys.stderr)
+        if exc.hint:
+            print(f"  {exc.hint}", file=sys.stderr)
         return exc.code
     except (KeyboardInterrupt, EOFError):
-        print("cancelled; nothing was changed", file=sys.stderr)
+        print(
+            cli_style.warn("cancelled; nothing was changed", sys.stderr),
+            file=sys.stderr,
+        )
         return cli_call.EXIT_INTERRUPTED
 
 

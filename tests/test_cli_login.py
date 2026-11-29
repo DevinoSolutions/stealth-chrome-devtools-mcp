@@ -521,7 +521,7 @@ def test_unlock_hands_the_key_to_the_backend_and_prints_no_secret(term, backend)
     assert term.run("unlock", hidden=[PASSPHRASE]) == 0
     assert vault_store.status()["unlocked"] is True
     assert vault_store.status()["expires_in"] is None
-    assert "1 logins" in term.out
+    assert "unlocked 1 backend (1 login) until it exits" in term.out
     assert PASSPHRASE not in term.out + term.err
     assert PASSWORD not in term.out + term.err
     # the caller-Python gate asks first, then the key goes out: one POST
@@ -577,7 +577,7 @@ def test_status_and_lock_without_a_backend_are_news_not_errors(term):
     make_vault({"work": password_entry()})
     assert term.run("status") == 0
     assert "exists" in term.out
-    assert "none is registered" in term.out
+    assert "none registered" in term.out
     assert term.run("lock") == 0
 
 
@@ -727,9 +727,9 @@ def test_via_is_the_one_way_to_a_provider_login_and_asks_nothing_else(term):
 @pytest.mark.parametrize(
     ("argv", "named"),
     [
-        (["add"], "SITE (amazon.ca or https://...), --user;"),
-        (["add", "w", "--site", "s"], "--user;"),
-        (["add", "w", "--site", "s", "--login-url", URL], "--user;"),
+        (["add"], "SITE (amazon.ca or https://...), --user"),
+        (["add", "w", "--site", "s"], "--user"),
+        (["add", "w", "--site", "s", "--login-url", URL], "--user"),
         (["edit"], "LABEL"),
         (["remove"], "LABEL"),
     ],
@@ -737,7 +737,8 @@ def test_via_is_the_one_way_to_a_provider_login_and_asks_nothing_else(term):
 def test_without_a_terminal_a_missing_answer_is_named_not_asked_for(term, argv, named):
     init(term)
     assert term.run(*argv, stdin=FakeStdin(tty=False)) == 2
-    assert f"missing {named}" in term.err
+    assert f"error: missing {named}\n" in term.err
+    assert "no terminal to ask at: pass each on the command line" in term.err
     assert term.prompts == []  # refused before the passphrase
 
 

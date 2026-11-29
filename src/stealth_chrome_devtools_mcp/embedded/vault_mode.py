@@ -549,7 +549,7 @@ def notice() -> str:
             width=76,
             break_on_hyphens=False,
         )
-        + "\n  each one in full:  stealthy login status   (once the vault exists)"
+        + "\n  each one in full:  stealthy login status --verbose"
         "\n  undo:              stealthy login destroy"
     )
 

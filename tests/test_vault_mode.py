@@ -455,16 +455,22 @@ def test_status_shows_that_the_tools_are_disabled_only_while_a_vault_exists(
     monkeypatch, capsys
 ):
     monkeypatch.setattr(cli_login, "_request", _no_backend)
-    _run("status")
+    _run("status", verbose=False)
     out = capsys.readouterr().out
     assert "vault mode: OFF" in out
     assert "are disabled" not in out
     make_vault({"work": password_entry()})
-    _run("status")
+    _run("status", verbose=False)
     out = capsys.readouterr().out
-    assert "vault mode: ON" in out
+    # default: one line, no bullet list, and the way to the list
+    assert "vault mode: ON (some tools restricted; --verbose lists them)" in out
+    assert not any(line in out for line in vault_mode.describe())
+    assert "  - " not in out
+    _run("status", verbose=True)
+    out = capsys.readouterr().out
+    assert "vault mode: ON\n" in out
     for line in vault_mode.describe():
-        assert line in out
+        assert f"  - {line}\n" in out
 
 
 def _no_backend(*_a, **_k):
@@ -706,7 +712,7 @@ def test_status_reports_a_backend_that_ran_caller_python_and_a_disagreement(
     monkeypatch.setattr(
         gone, "answer", lambda *a: _Reply(200, {"exists": False, "unlocked": False})
     )
-    assert _run("status") == 0
+    assert _run("status", verbose=False) == 0
     out = capsys.readouterr().out
     assert "backends: ! the backend on port 7 has run X" in out
     assert "disagree" in out  # this shell sees a vault the backend does not
@@ -714,8 +720,11 @@ def test_status_reports_a_backend_that_ran_caller_python_and_a_disagreement(
 
 def test_status_says_so_when_every_backend_is_clean(monkeypatch, capsys):
     monkeypatch.setattr(cli_login, "_backend_problems", list)
-    assert _run("status") == 0
-    assert "no registered backend has run caller Python" in capsys.readouterr().out
+    assert _run("status", verbose=False) == 0
+    out = capsys.readouterr().out
+    assert (
+        "backends: !" not in out
+    )  # clean is the silent case: only a problem is a line
 
 
 def test_an_older_release_is_named_in_the_sentence_that_refuses(monkeypatch):
