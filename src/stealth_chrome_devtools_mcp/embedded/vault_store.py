@@ -30,8 +30,9 @@ until :func:`lock`.
 **The file is the truth.** Entries are read from ``vault.json`` on every call,
 decrypted with the held key (no KDF, so cheap), so an edit by the CLI is seen by
 the next login without a second unlock. A key that no longer opens the file (the
-passphrase was changed) locks the vault. The backend writes the file in exactly
-one case, :func:`freeze`.
+passphrase was changed) locks the vault. The backend writes the file through ONE
+function, :func:`_rewrite`, for exactly two changes: :func:`freeze` and
+:func:`add_entry` (a NEW password login, never an overwrite).
 
 The paths are module attributes read at call time, so a test points them at a
 temporary directory.
@@ -48,6 +49,7 @@ import threading
 import time
 import urllib.parse
 from datetime import datetime, timezone
+from typing import TYPE_CHECKING
 
 from stealth_chrome_devtools_mcp.embedded import (
     backend_registry,
@@ -60,12 +62,21 @@ from stealth_chrome_devtools_mcp.embedded import (
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 from stealth_chrome_devtools_mcp.settings import get_settings
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 VAULT_PATH = backend_registry.STATE_DIR / "vault.json"
 AUDIT_PATH = backend_registry.STATE_DIR / "vault-audit.jsonl"
 
 #: ``http://127.0.0.1`` passes the login URL and origin checks only while
 #: ``STEALTH_MCP_VAULT_ALLOW_HTTP_LOOPBACK`` is true (the test suite; unsafe).
 LOOPBACK_HOST = "127.0.0.1"
+
+#: The most logins :func:`add_entry` lets the vault hold (a person with the passphrase
+#: has no such limit): a flood through the passphrase-less route is bounded.
+MAX_ENTRIES = 256
+#: The audit line's ``caller`` for a login added through the unlocked backend.
+ADD_CALLER = "stealthy vault add (unlocked backend)"
 
 _LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _HOST_RE = vault_site.HOST_RE
@@ -77,6 +88,14 @@ _lock = threading.RLock()
 _audit_lock = threading.Lock()
 _key: bytes | None = None
 _deadline: float | None = None  # time.monotonic(); None = until the process exits
+
+
+class LabelTakenError(Exception):
+    """:func:`add_entry` was given a label the vault already has."""
+
+
+class VaultFullError(Exception):
+    """:func:`add_entry` would pass :data:`MAX_ENTRIES`."""
 
 
 class VaultLocked(Exception):  # noqa: N818  PERMANENT(the name the login tools and the plan share)
@@ -365,22 +384,21 @@ def _register_passwords(entries: dict[str, Entry]) -> None:
 # ---------------------------------------------------------------- writing
 
 
-_FREEZE_ATTEMPTS = 5
+_REWRITE_ATTEMPTS = 5
 
 
-def freeze(label: str) -> None:
-    """Mark ``label`` frozen (a login was rejected) and rewrite the vault file
-    under the held key. The one write the backend makes.
+def _rewrite(change: Callable[[dict[str, Entry]], None], gave_up: str) -> None:
+    """THE one write the backend makes to the vault file: read it, open it under the
+    held key, let *change* alter the entries, and replace it.
 
-    **It never overwrites someone else's write.** The file is read, changed and
-    replaced only if it still is the version that was read
-    (:func:`vault_crypto.write_file`'s ``expect``, under the lock the CLI's writes
-    take too); when a ``stealthy login edit`` landed in between, the freeze is
-    applied again to what that edit wrote. Every top-level key of the plaintext is
-    kept, not only ``entries``. Raises :class:`VaultLocked`, ``KeyError`` for an
-    unknown label, or :class:`vault_crypto.VaultError` when the file will not
-    hold still."""
-    for _attempt in range(_FREEZE_ATTEMPTS):
+    **It never overwrites someone else's write.** The file is replaced only if it
+    still is the version that was read (:func:`vault_crypto.write_file`'s ``expect``,
+    under the lock the CLI's writes take too); when a ``stealthy login edit`` landed
+    in between, *change* is applied again to what that edit wrote. Every top-level key
+    of the plaintext is kept, not only ``entries``. An exception *change* raises
+    leaves the file alone. Raises :class:`VaultLocked`, or
+    :class:`vault_crypto.VaultError` (*gave_up*) when the file will not hold still."""
+    for _attempt in range(_REWRITE_ATTEMPTS):
         with _lock:
             _expire()
             key = _key
@@ -396,8 +414,7 @@ def freeze(label: str) -> None:
                 ) from exc
             entries = _entries_of(plaintext)
             _register_passwords(entries)
-            stamp = datetime.now(tz=timezone.utc).isoformat(timespec="seconds")
-            entries[label]["frozen"] = stamp
+            change(entries)
             header = vault_crypto.header_of(document)
             try:
                 vault_crypto.write_file(
@@ -407,8 +424,51 @@ def freeze(label: str) -> None:
                 )
             except vault_crypto.VaultChanged:
                 continue
+            _register_passwords(entries)  # a new password is masked from here on
             return
-    raise vault_crypto.VaultError("the vault file kept changing; nothing was frozen")
+    raise vault_crypto.VaultError(gave_up)
+
+
+def freeze(label: str) -> None:
+    """Mark ``label`` frozen (a login was rejected) and rewrite the vault file under
+    the held key (:func:`_rewrite`). ``KeyError`` for an unknown label."""
+
+    def mark(entries: dict[str, Entry]) -> None:
+        stamp = datetime.now(tz=timezone.utc).isoformat(timespec="seconds")
+        entries[label]["frozen"] = stamp
+
+    _rewrite(mark, "the vault file kept changing; nothing was frozen")
+
+
+def add_entry(label: str, entry: Entry) -> int:
+    """Add a NEW password login under the held key, through :func:`_rewrite`; returns
+    how many logins the vault holds. **Add only**: a label that is there raises
+    :class:`LabelTakenError` and the file is not touched, so no login can be replaced,
+    edited or unfrozen this way. Raises :class:`VaultLocked`,
+    :class:`vault_mode.CallerError` (this backend ran caller Python),
+    :class:`VaultFullError`, ``ValueError`` (the entry is not valid, by
+    :func:`validate`) or :class:`vault_crypto.VaultError`. The add is audited, with
+    the label and who it came through, never a secret."""
+    taint = vault_mode.ran()
+    if taint is not None:
+        raise vault_mode.CallerError(vault_mode.TAINTED.format(tool=taint))
+    validate({label: entry})
+    if entry.get("kind") != "password":
+        raise ValueError("only a password login is added this way")
+    count = 0
+
+    def append(entries: dict[str, Entry]) -> None:
+        nonlocal count
+        if label in entries:
+            raise LabelTakenError(label)
+        if len(entries) >= MAX_ENTRIES:
+            raise VaultFullError(MAX_ENTRIES)
+        entries[label] = copy.deepcopy(entry)
+        count = len(entries)
+
+    _rewrite(append, "the vault file kept changing; nothing was added")
+    audit(label, "-", ADD_CALLER, "added")
+    return count
 
 
 def audit(

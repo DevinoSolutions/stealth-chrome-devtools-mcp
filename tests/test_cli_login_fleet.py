@@ -208,6 +208,7 @@ def test_the_rekey_after_add_reaches_every_unlocked_backend(term, monkeypatch):
         "amazon.ca",
         "--user",
         "me@example.test",
+        "--ask-passphrase",  # the re-key follows a write made with the passphrase
         hidden=[PASSPHRASE, PASSWORD, PASSWORD],
     )
     assert code == 0, term.err
@@ -224,8 +225,9 @@ def test_the_rekey_names_a_backend_that_did_not_take_the_new_vault(term, monkeyp
     fine = FakeBackend("2.1.69", unlocked=True)
     sent = fake_fleet(monkeypatch, {1: refusing, 2: fine})
     code = term.run(
-        "add", "amazon.ca", "--user", "u@example.test", hidden=[PASSPHRASE, "p", "p"]
-    )
+        "add", "amazon.ca", "--user", "u@example.test", "--ask-passphrase",
+        hidden=[PASSPHRASE, "p", "p"],
+    )  # fmt: skip
     assert code == 0
     assert posts(sent) == [1, 2]  # the other one was still handed the key
     assert len(fine.keys) == 1

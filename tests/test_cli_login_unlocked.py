@@ -1,0 +1,446 @@
+"""``stealthy vault add`` without the passphrase while a backend holds the vault
+unlocked (T-22231).
+
+The backend is the real one: the real vault routes behind the real bearer-token
+middleware, in this process (so ``vault_store`` is the backend's own memory). The CLI's
+census and its request to one backend are pointed at it, and each test says which
+requests the CLI made.
+"""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+from fastmcp import FastMCP
+from starlette.middleware import Middleware
+from starlette.testclient import TestClient
+
+from stealth_chrome_devtools_mcp import cli_login, cli_login_fleet
+from stealth_chrome_devtools_mcp.embedded import (
+    backend_token,
+    vault_crypto,
+    vault_mode,
+    vault_routes,
+    vault_store,
+)
+from test_cli_login import FakeStdin, Terminal, decrypted
+from vault_helpers import PASSPHRASE, make_vault, password_entry, reset
+
+TOKEN = "t" * 43
+AUTH = {"Authorization": f"Bearer {TOKEN}"}
+PASSWORD = "Sh0p-Pa55w0rd-marker"
+USER = "shopper@example.com"
+NOTE = "vault is unlocked, no passphrase needed"
+
+
+@pytest.fixture(autouse=True)
+def vault(tmp_path, monkeypatch):
+    monkeypatch.setattr(vault_crypto, "SCRYPT_N", 2**10)
+    monkeypatch.setattr(vault_store, "VAULT_PATH", tmp_path / "vault.json")
+    monkeypatch.setattr(vault_store, "AUDIT_PATH", tmp_path / "audit.jsonl")
+    reset()
+
+    def no_backend(*_a, **_k):
+        raise cli_login._NoBackendError("no backend")
+
+    monkeypatch.setattr(cli_login, "_request", no_backend)
+    yield
+    reset()
+
+
+@pytest.fixture
+def term(monkeypatch, capsys):
+    return Terminal(monkeypatch, capsys)
+
+
+class Fleet:
+    """The backends the CLI's census finds, all answered by one real app."""
+
+    def __init__(self, monkeypatch, versions) -> None:
+        server = FastMCP("cli-unlocked-test")
+        vault_routes.install(server)
+        app = server.http_app(
+            path="/mcp/",
+            middleware=[Middleware(backend_token.BearerTokenMiddleware, token=TOKEN)],
+        )
+        self.client = TestClient(app)
+        self.sent: list[tuple[int, str, str]] = []
+        self.entries = [
+            {"port": port, "version": version, "pid": port}
+            for port, version in versions.items()
+        ]
+        self.status: dict[int, dict] = {}  # port -> a scripted status answer
+        self.add_reply: tuple[int, dict] | None = None  # scripted answer to an add
+        self.before_add = None  # called just before an add is sent
+        monkeypatch.setattr(
+            cli_login, "_census", lambda: ([dict(e) for e in self.entries], [])
+        )
+        monkeypatch.setattr(cli_login, "_ask_one", self.ask_one)
+
+    def ask_one(self, entry, path, method="GET", body=None):
+        self.sent.append((entry["port"], method, path))
+        if path == vault_routes.STATUS_PATH and entry["port"] in self.status:
+            return cli_login._Answer(
+                entry["port"], entry, _Reply(200, self.status[entry["port"]])
+            )
+        if path == vault_routes.ADD_PATH:
+            if self.before_add:
+                self.before_add()
+            if self.add_reply:
+                return cli_login._Answer(entry["port"], entry, _Reply(*self.add_reply))
+        reply = self.client.request(method, path, json=body, headers=AUTH)
+        return cli_login._Answer(entry["port"], entry, reply)
+
+    def adds(self) -> list[int]:
+        """The ports an add was sent to."""
+        return [
+            p
+            for p, m, path in self.sent
+            if m == "POST" and path == vault_routes.ADD_PATH
+        ]
+
+
+class _Reply:
+    def __init__(self, status_code, payload) -> None:
+        self.status_code, self._payload = status_code, payload
+
+    def json(self):
+        return self._payload
+
+
+def own() -> str:
+    return cli_login_fleet.own_release()
+
+
+@pytest.fixture
+def fleet(monkeypatch):
+    return Fleet(monkeypatch, {1: own()})
+
+
+def unlocked_vault(entries=None, ttl=None):
+    key = make_vault({"work": password_entry()} if entries is None else entries)
+    vault_store.unlock(key, ttl)
+    return key
+
+
+def add(term, *argv, hidden=(PASSWORD, PASSWORD), **kwargs):
+    return term.run(
+        "add", "shop.example", "--user", USER, *argv, hidden=list(hidden), **kwargs
+    )
+
+
+def requests_before_the_passphrase(monkeypatch, fleet) -> list[int]:
+    """How many requests the CLI had made when it came to open the vault with the
+    passphrase (the re-key after the write comes later and reaches every build)."""
+    seen: list[int] = []
+    real = cli_login._open
+
+    def spy():
+        seen.append(len(fleet.sent))
+        return real()
+
+    monkeypatch.setattr(cli_login, "_open", spy)
+    return seen
+
+
+def asked_passphrase(term) -> bool:
+    return any("passphrase" in p for p in term.prompts)
+
+
+# ------------------------------------------------------------ the path taken
+
+
+def test_an_unlocked_backend_of_this_build_takes_the_add_without_the_passphrase(
+    term, fleet
+):
+    unlocked_vault()
+    assert add(term) == 0, term.err
+    assert not asked_passphrase(term)
+    assert term.out == f"{NOTE}\nadded shop (shop.example)\n"
+    assert fleet.adds() == [1]
+    stored = decrypted()  # opened with the PASSPHRASE: the file is an ordinary vault
+    assert stored["shop"]["password"] == PASSWORD
+    assert stored["shop"]["username"] == USER
+    assert stored["work"] == password_entry()
+
+
+def test_the_note_comes_before_the_questions_so_the_person_knows_none_is_a_passphrase(
+    term, fleet
+):
+    unlocked_vault()
+    assert (
+        term.run("add", "shop.example", hidden=[PASSWORD, PASSWORD], typed=[USER]) == 0
+    )
+    assert term.order == ["visible", "hidden", "hidden"]  # username, password, confirm
+    assert term.out.startswith(NOTE + "\n")
+
+
+def test_the_cli_never_prints_the_password_or_the_username(term, fleet):
+    unlocked_vault()
+    assert add(term) == 0
+    assert PASSWORD not in term.out + term.err
+    assert USER not in term.out + term.err
+
+
+def test_the_add_is_audited_as_through_the_unlocked_backend(term, fleet):
+    unlocked_vault()
+    assert add(term) == 0
+    audit = vault_store.AUDIT_PATH.read_text(encoding="utf-8")
+    assert '"label":"shop"' in audit and "unlocked backend" in audit
+    assert PASSWORD not in audit and USER not in audit
+
+
+def test_a_sign_in_page_is_stored_as_the_passphrase_path_stores_it(term, fleet):
+    unlocked_vault()
+    url = "https://accounts.shop.example/signin"
+    assert (
+        add(
+            term,
+            "--login-url",
+            url,
+            "--host",
+            "accounts.shop.example",
+            "--host",
+            "sso.shop.example",
+        )
+        == 0
+    )
+    stored = decrypted()["shop"]
+    assert stored["login_url"] == url
+    assert stored["hosts"] == ["accounts.shop.example", "sso.shop.example"]
+    assert fleet.adds() == [1]
+
+
+def test_ask_passphrase_forces_the_old_path(term, fleet):
+    unlocked_vault()
+    code = add(term, "--ask-passphrase", hidden=[PASSPHRASE, PASSWORD, PASSWORD])
+    assert code == 0, term.err
+    assert term.prompts[0] == "vault passphrase: "
+    assert fleet.adds() == []
+    assert NOTE not in term.out
+    assert decrypted()["shop"]["password"] == PASSWORD
+
+
+def test_a_login_through_another_login_always_asks_the_passphrase(term, fleet):
+    unlocked_vault()
+    code = term.run("add", "market.example", "--via", "work", hidden=[PASSPHRASE])
+    assert code == 0, term.err
+    assert term.prompts == ["vault passphrase: "]
+    assert fleet.adds() == []
+    assert decrypted()["market"]["via"] == "work"
+
+
+def test_a_refusal_that_needs_no_secret_comes_before_any_request(term, fleet):
+    unlocked_vault()
+    code = term.run("add", "shop.example", "--host", "x.example", hidden=[])
+    assert code == 2
+    assert fleet.sent == []
+
+
+# ------------------------------------------------------------ when it is not used
+
+
+def test_a_locked_backend_means_the_passphrase_prompt(term, fleet):
+    make_vault({"work": password_entry()})  # on disk; no backend holds the key
+    assert add(term, hidden=[PASSPHRASE, PASSWORD, PASSWORD]) == 0, term.err
+    assert term.prompts[0] == "vault passphrase: "
+    assert fleet.adds() == []
+    assert NOTE not in term.out
+    assert decrypted()["shop"]["password"] == PASSWORD
+
+
+def test_an_expired_unlock_means_the_passphrase_prompt(term, fleet):
+    unlocked_vault(ttl=60)
+    vault_store._deadline = time.monotonic() - 1
+    assert add(term, hidden=[PASSPHRASE, PASSWORD, PASSWORD]) == 0, term.err
+    assert term.prompts[0] == "vault passphrase: "
+    assert fleet.adds() == []
+
+
+def test_a_backend_of_another_build_is_not_asked_at_all(term, monkeypatch):
+    other = Fleet(monkeypatch, {1: "0.0.1", 2: "99.0.0"})
+    before = requests_before_the_passphrase(monkeypatch, other)
+    unlocked_vault()  # this process IS unlocked, but the CLI must not use that backend
+    assert add(term, hidden=[PASSPHRASE, PASSWORD, PASSWORD]) == 0, term.err
+    assert term.prompts[0] == "vault passphrase: "
+    assert other.adds() == []
+    assert before == [0]  # not so much as a status request first
+
+
+def test_only_a_backend_that_is_unlocked_is_used_among_several(term, monkeypatch):
+    several = Fleet(monkeypatch, {1: own(), 2: own(), 3: "0.0.1"})
+    several.status[1] = {"exists": True, "unlocked": False, "expires_in": None}
+    unlocked_vault()
+    assert add(term) == 0, term.err
+    assert several.adds() == [2]
+    assert not any(port == 3 for port, _m, _p in several.sent)
+
+
+def test_a_backend_that_disagrees_about_the_vault_existing_is_not_used(term, fleet):
+    unlocked_vault()
+    fleet.status[1] = {"exists": False, "unlocked": True, "expires_in": None}
+    assert add(term, hidden=[PASSPHRASE, PASSWORD, PASSWORD]) == 0, term.err
+    assert fleet.adds() == []
+
+
+def test_without_a_terminal_the_route_is_not_used(term, fleet, monkeypatch):
+    """The passphrase-less path is for a person at a terminal, as unlock is."""
+    unlocked_vault()
+    before = requests_before_the_passphrase(monkeypatch, fleet)
+    code = term.run(
+        "add", "shop.example", "--user", USER, "--password-stdin",
+        hidden=[PASSPHRASE], stdin=FakeStdin(PASSWORD + "\n", tty=False),
+    )  # fmt: skip
+    assert code == 0, term.err
+    assert term.prompts == ["vault passphrase: "]
+    assert fleet.adds() == []
+    assert before == [0]  # no census question, no status, no add
+    assert decrypted()["shop"]["password"] == PASSWORD
+
+
+def test_no_backend_at_all_is_the_old_path(term, monkeypatch):
+    Fleet(monkeypatch, {})
+    make_vault({"work": password_entry()})
+    assert add(term, hidden=[PASSPHRASE, PASSWORD, PASSWORD]) == 0, term.err
+    assert NOTE not in term.out
+
+
+# ------------------------------------------------------------ what the backend answers
+
+
+def test_a_label_that_is_taken_is_refused_and_the_file_is_not_touched(term, fleet):
+    unlocked_vault({"shop": password_entry(site="shop.example")})
+    before = vault_store.VAULT_PATH.read_bytes()
+    code = add(term, "--label", "shop")
+    assert code == 1
+    assert "error: 'shop' already exists" in term.err
+    assert "edit" in term.err
+    assert vault_store.VAULT_PATH.read_bytes() == before
+    assert fleet.adds() == [1]
+
+
+def test_a_label_made_from_the_site_that_is_taken_is_asked_for_again_once(term, fleet):
+    unlocked_vault({"shop": password_entry(site="shop.example")})
+    code = term.run(
+        "add", "shop.example", "--user", USER,
+        hidden=[PASSWORD, PASSWORD], typed=["shop-two"],
+    )  # fmt: skip
+    assert code == 0, term.err
+    assert "a login named 'shop' already exists" in term.out
+    assert term.out.endswith("added shop-two (shop.example)\n")
+    assert fleet.adds() == [1, 1]
+    assert len(term.prompts) == 2  # the password was typed once, not again
+    assert decrypted()["shop-two"]["password"] == PASSWORD
+    assert decrypted()["shop"]["password"] == password_entry()["password"]
+
+
+def test_a_second_collision_is_the_plain_refusal(term, fleet):
+    unlocked_vault({"shop": password_entry(), "taken": password_entry()})
+    code = term.run(
+        "add", "shop.example", "--user", USER,
+        hidden=[PASSWORD, PASSWORD], typed=["taken"],
+    )  # fmt: skip
+    assert code == 1
+    assert "'taken' already exists" in term.err
+    assert set(decrypted()) == {"shop", "taken"}
+
+
+def test_a_label_derived_from_the_site_that_is_taken_without_a_terminal_is_refused(
+    term, fleet
+):
+    unlocked_vault({"shop": password_entry()})
+    code = term.run(
+        "add", "shop.example", "--user", USER, "--password-stdin",
+        hidden=[PASSPHRASE], stdin=FakeStdin(PASSWORD + "\n", tty=False),
+    )  # fmt: skip
+    assert code == 1  # the old path, which refuses it: a route is never used here
+    assert "already exists" in term.err
+
+
+def test_an_unlock_that_ends_between_the_status_and_the_add_falls_back_to_the_prompt(
+    term, fleet
+):
+    unlocked_vault()
+    fleet.before_add = vault_store.lock  # the time ran out just now
+    code = add(term, hidden=[PASSWORD, PASSWORD, PASSPHRASE])
+    assert code == 0, term.err
+    assert "unlock ended" in term.out
+    assert term.prompts[-1] == "vault passphrase: "  # asked after what was typed
+    assert decrypted()["shop"]["password"] == PASSWORD
+    assert fleet.adds() == [1]
+
+
+@pytest.mark.parametrize(
+    ("reply", "why"),
+    [
+        (
+            (
+                409,
+                {
+                    "error": "this backend has run create_dynamic_hook",
+                    "reason": "tainted",
+                },
+            ),
+            "tainted",
+        ),
+        ((404, {}), "HTTP 404"),
+        ((500, {}), "HTTP 500"),
+        ((409, {"error": "x", "reason": "changed"}), "changed"),
+    ],
+)
+def test_any_other_answer_is_the_passphrase_prompt_not_a_failure(
+    term, fleet, reply, why
+):
+    unlocked_vault()
+    fleet.add_reply = reply
+    code = add(term, hidden=[PASSWORD, PASSWORD, PASSPHRASE])
+    assert code == 0, term.err
+    assert "asking for the passphrase" in term.out
+    assert decrypted()["shop"]["password"] == PASSWORD
+    assert PASSWORD not in term.out + term.err
+
+
+def test_a_full_vault_says_how_to_add_anyway(term, fleet, monkeypatch):
+    monkeypatch.setattr(vault_store, "MAX_ENTRIES", 1)
+    unlocked_vault()
+    code = add(term)
+    assert code == 1
+    assert "--ask-passphrase" in term.err
+    assert set(decrypted()) == {"work"}
+
+
+def test_a_backend_that_ran_caller_python_is_not_the_way_in(term, fleet, monkeypatch):
+    unlocked_vault()
+    monkeypatch.setattr(vault_mode, "ran", lambda: "create_dynamic_hook")
+    code = add(term, hidden=[PASSWORD, PASSWORD, PASSPHRASE])
+    assert code == 0, term.err  # the route refused; the passphrase path went on
+    assert "asking for the passphrase" in term.out
+
+
+def test_a_cancelled_prompt_changes_nothing(term, fleet, monkeypatch):
+    unlocked_vault()
+    before = vault_store.VAULT_PATH.read_bytes()
+
+    def cancel(_prompt):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("stealth_chrome_devtools_mcp.secret_prompt.read_secret", cancel)
+    monkeypatch.setattr("sys.stdin", FakeStdin())
+    from stealth_chrome_devtools_mcp import cli
+
+    assert cli.main(["login", "add", "shop.example", "--user", USER]) == 130
+    assert vault_store.VAULT_PATH.read_bytes() == before
+    assert fleet.adds() == []
+
+
+def test_the_dim_note_is_dim_on_a_terminal(term, fleet, monkeypatch):
+    import sys
+
+    from stealth_chrome_devtools_mcp import cli_style
+
+    unlocked_vault()
+    monkeypatch.setattr(cli_style, "_terminal_ready", lambda _stream: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    assert add(term) == 0
+    assert f"\x1b[2m{NOTE}\x1b[0m\n" in term.out

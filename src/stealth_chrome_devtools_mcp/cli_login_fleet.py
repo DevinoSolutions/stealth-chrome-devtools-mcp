@@ -31,6 +31,8 @@ if TYPE_CHECKING:
     from stealth_chrome_devtools_mcp.cli_login import _Answer
 
 UNLOCKED, REFUSED, UNREACHABLE = "unlocked", "refused", "unreachable"
+#: What :func:`add_through` came to: the first three end the add, ``DECLINED`` does not.
+ADDED, EXISTS, FULL, DECLINED = "added", "exists", "full", "declined"
 
 
 class Report(NamedTuple):
@@ -127,6 +129,67 @@ def hand_key(key: bytes, ttl_seconds: float | None) -> list[Report]:
         _key_body(key, ttl_seconds),
         _unlock_result,
     )
+
+
+def unlocked_backend() -> dict[str, object] | None:
+    """The census entry of a backend that is THIS CLI's release, says a vault exists
+    and holds it unlocked (an expired unlock reads as locked), else ``None``. A backend
+    of another release is not asked at all: this build's route is the only one whose
+    behaviour this build knows."""
+    from stealth_chrome_devtools_mcp.cli_login import _ask_one, _census
+    from stealth_chrome_devtools_mcp.embedded import vault_routes
+
+    own = own_release()
+    for entry in _census()[0]:
+        if entry.get("version") != own:
+            continue
+        asked = _ask_one(entry, vault_routes.STATUS_PATH)
+        if asked is None or isinstance(asked, str):
+            continue
+        state = _payload(asked)
+        if (
+            asked.reply.status_code == HTTPStatus.OK
+            and state.get("unlocked") is True
+            and state.get("exists") is True
+        ):
+            return entry
+    return None
+
+
+def add_through(
+    backend: dict[str, object], label: str, entry: dict[str, object]
+) -> tuple[str, str]:
+    """Send a NEW login to *backend*, which holds the key: ``(ADDED, "")``,
+    ``(EXISTS | FULL, why)`` when the vault refused it for good, or ``(DECLINED, why)``
+    for anything else (locked meanwhile, tainted, an older route, no answer): the
+    caller then asks for the passphrase and nothing was written."""
+    from stealth_chrome_devtools_mcp.cli_login import _ask_one
+    from stealth_chrome_devtools_mcp.embedded import vault_routes
+
+    # `frozen` is the backend's to set: a request that names it is refused there
+    sent = {key: value for key, value in entry.items() if key != "frozen"}
+    asked = _ask_one(
+        backend, vault_routes.ADD_PATH, "POST", {"label": label, "entry": sent}
+    )
+    if asked is None:
+        return DECLINED, "it is gone"
+    if isinstance(asked, str):
+        return DECLINED, "it did not answer"
+    return _add_outcome(asked.reply.status_code, _payload(asked))
+
+
+def _add_outcome(code: int, payload: dict[str, object]) -> tuple[str, str]:
+    reason, error = payload.get("reason"), payload.get("error")
+    if code == HTTPStatus.OK and payload.get("added") is True:
+        return ADDED, ""
+    if code == HTTPStatus.CONFLICT:
+        if reason in (EXISTS, FULL):
+            return str(reason), str(error)
+        if reason == "locked":
+            return DECLINED, "the unlock ended"
+        if isinstance(error, str):
+            return DECLINED, error
+    return DECLINED, f"HTTP {code}"
 
 
 def refresh(key: bytes) -> None:

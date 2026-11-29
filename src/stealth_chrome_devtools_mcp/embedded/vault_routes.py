@@ -1,4 +1,5 @@
-"""The login vault's four HTTP routes (T-19366): unlock, lock, status, caller-python.
+"""The login vault's five HTTP routes (T-19366): unlock, lock, status, caller-python,
+and (T-22231) add.
 
 Custom routes of the backend's own app, NOT MCP tools: a model cannot call a
 route. They sit behind the backend's bearer-token middleware like every other
@@ -13,6 +14,21 @@ holds the passphrase.
   file (and changes nothing), ``400`` for a malformed request.
 * ``POST /_stealth/vault/lock``: drops the key. ``{"locked": true}``.
 * ``GET /_stealth/vault/status``: ``{"exists", "unlocked", "expires_in"}``.
+* ``POST /_stealth/vault/add`` body ``{"label", "entry"}``: a NEW password login,
+  added by the backend that holds the unlocked vault, so a person at a terminal need
+  not type the passphrase again (``stealthy vault add``). **Add only.** The entry is
+  the plain password login the CLI builds (``kind``, ``site``, ``username``,
+  ``password``, ``show_username`` and, for a sign-in page, ``login_url`` and ``hosts``):
+  any other field (``frozen``, ``via``, ``allow_consent``...), a provider, a label the
+  vault already has, an invalid entry or a key in the body is refused, so nothing
+  existing can be overwritten, edited, unfrozen or removed this way, and a login that
+  moves where an existing password is typed is never created. It needs the key the
+  backend already holds (a locked, expired or tainted backend refuses, and a vault
+  that no longer opens with that key is locked, not written). The write is
+  ``vault_store.add_entry``, the backend's one write path. Answers
+  ``{"added": true, "entries": n}`` or ``409`` ``{"error", "reason"}`` with a reason of
+  ``locked``, ``tainted``, ``exists``, ``full`` or ``changed``, ``400`` for a request it
+  will not take. The reply holds no entry content and no error text echoes the body.
 * ``GET /_stealth/vault/caller-python``: ``{"ran": <tool name>|null}``, the first
   tool that ran caller Python in this backend since it started. The CLI asks every
   backend the registry knows before it creates a vault, and again before an
@@ -31,6 +47,7 @@ from typing import TYPE_CHECKING
 from starlette.responses import JSONResponse
 
 from stealth_chrome_devtools_mcp.embedded import (
+    secret_registry,
     vault_crypto,
     vault_mode,
     vault_store,
@@ -45,6 +62,12 @@ UNLOCK_PATH = "/_stealth/vault/unlock"
 LOCK_PATH = "/_stealth/vault/lock"
 STATUS_PATH = "/_stealth/vault/status"
 CALLER_PYTHON_PATH = "/_stealth/vault/caller-python"
+ADD_PATH = "/_stealth/vault/add"
+
+#: The fields of a plain password login the CLI builds: nothing else is accepted.
+_ADD_FIELDS = frozenset(
+    ("kind", "site", "login_url", "hosts", "username", "password", "show_username")
+)
 
 _KEY_BYTES = 32
 _MAX_BODY_BYTES = 4096
@@ -94,6 +117,66 @@ async def _unlock(request: Request) -> Response:
     return JSONResponse({"unlocked": True, "entries": entries})
 
 
+def _parse_add(body: object) -> tuple[str, dict[str, object]] | str:
+    """``(label, entry)`` of a new password login, or the sentence saying why not.
+    Never echoes what was sent."""
+    if not isinstance(body, dict) or set(body) != {"label", "entry"}:
+        return "the body must be an object with exactly a 'label' and an 'entry'"
+    label, entry = body["label"], body["entry"]
+    if not isinstance(label, str) or not isinstance(entry, dict):
+        return "'label' must be a string and 'entry' an object"
+    if not set(entry) <= _ADD_FIELDS or entry.get("kind") != "password":
+        return "only a plain password login is added this way"
+    new = {**entry, "frozen": None}
+    try:
+        vault_store.validate({label: new})
+    except ValueError:
+        return "the entry is not valid"
+    return label, new
+
+
+def _add_refusal(refusal: Exception) -> tuple[str, str]:
+    """``(reason, sentence)`` for why the vault took no login; echoes nothing sent."""
+    if isinstance(refusal, vault_mode.CallerError):
+        return "tainted", str(refusal)
+    if isinstance(refusal, vault_store.VaultLocked):
+        return "locked", "the vault is locked in this backend"
+    if isinstance(refusal, vault_store.LabelTakenError):
+        return "exists", "a login with that label exists"
+    if isinstance(refusal, vault_store.VaultFullError):
+        count = vault_store.MAX_ENTRIES
+        return "full", f"the vault holds {count} logins, the most this takes"
+    return "changed", "the vault file kept changing"
+
+
+async def _add(request: Request) -> Response:
+    raw = await request.body()
+    if len(raw) > _MAX_BODY_BYTES:
+        return _bad_request("the request is too large")
+    try:
+        parsed = _parse_add(await request.json())
+    except ValueError:
+        return _bad_request("the body must be JSON")
+    if isinstance(parsed, str):
+        return _bad_request(parsed)
+    label, entry = parsed
+    secret_registry.register(str(entry["password"]))  # masked from here on, whatever
+    try:
+        count = vault_store.add_entry(label, entry)
+    except ValueError:  # not reached for what _parse_add let through; never a 500
+        return _bad_request("the entry is not valid")
+    except (
+        vault_mode.CallerError,
+        vault_store.VaultLocked,
+        vault_store.LabelTakenError,
+        vault_store.VaultFullError,
+        vault_crypto.VaultError,
+    ) as refusal:
+        reason, why = _add_refusal(refusal)
+        return JSONResponse({"error": why, "reason": reason}, status_code=409)
+    return JSONResponse({"added": True, "entries": count})
+
+
 async def _lock(_request: Request) -> Response:
     vault_store.lock()
     return JSONResponse({"locked": True})
@@ -117,4 +200,5 @@ def install(server: FastMCP) -> None:
     server.custom_route(CALLER_PYTHON_PATH, methods=["GET"], include_in_schema=False)(
         _caller_python
     )
+    server.custom_route(ADD_PATH, methods=["POST"], include_in_schema=False)(_add)
     _routed.add(server)
