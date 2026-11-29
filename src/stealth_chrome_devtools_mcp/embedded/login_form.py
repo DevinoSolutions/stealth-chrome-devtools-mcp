@@ -364,9 +364,10 @@ _SIGN_IN = re.compile(
 )
 _ACCOUNT = re.compile(r"\b(account|compte|cuenta|konto|conta)\b", re.IGNORECASE)
 #: Never a way in: leaving, or signing in elsewhere (a button for another provider).
+_SIGN_OUT = r"sign[\s-]?out|log[\s-]?out|d[ée]connexion|cerrar sesi[oó]n|abmelden"
+_SIGNING_OUT = re.compile(_SIGN_OUT, re.IGNORECASE)
 _NOT_A_WAY_IN = re.compile(
-    r"sign[\s-]?out|log[\s-]?out|d[ée]connexion|cerrar sesi[oó]n|abmelden|"
-    r"(sign|log)[\s-]?in (with|using)|continue (with|using)|"
+    _SIGN_OUT + r"|(sign|log)[\s-]?in (with|using)|continue (with|using)|"
     r"(avec|con|mit) (google|apple|facebook|microsoft|github)",
     re.IGNORECASE,
 )
@@ -413,6 +414,24 @@ def _score(record: dict[str, object]) -> int:
     if score and _JOIN.search(everything):
         score += _SCORES["join"]
     return score
+
+
+def offers_sign_in(records: list[dict[str, object]]) -> bool:
+    """Whether any control of the page says "sign in" (:func:`link_records`): the
+    question after a sign-in, where only a page that offers none may count as signed
+    in. Wider than :func:`rank_links` on purpose, which leaves out "sign in with
+    Google" (not a way to the form) and counts "Account" (a way, for a signed-in
+    page too): here a "sign in" in ANY wording, with any target, is an offer; only
+    a sign-out control is not. An icon with no words counts by where it leads."""
+    for record in records:
+        words = " ".join(
+            str(record.get(field) or "") for field in ("text", "label", "title")
+        )
+        if _SIGN_IN.search(words) and not _SIGNING_OUT.search(words):
+            return True
+        if not words.strip() and _HREF_SIGN_IN.search(str(record.get("href") or "")):
+            return True
+    return False
 
 
 def rank_links(

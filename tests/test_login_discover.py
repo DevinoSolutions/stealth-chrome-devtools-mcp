@@ -160,7 +160,8 @@ class Web:
 
     async def records(self, _tab):
         self.reads.append(self.url)
-        return self.page().get("links", [])
+        links = self.page().get("links", [])
+        return links() if callable(links) else links  # a page that changes as read
 
     async def element(self, _tab, record):
         return record
@@ -221,7 +222,7 @@ def gave_up(found):
 async def test_a_home_page_that_already_shows_the_form_is_used(web):
     site = web({HOME: {"state": BOTH}})
     found = await find(site_entry())
-    assert found == (BOTH, HOME, HOME)
+    assert found == (BOTH, HOME, HOME, HOME)  # the walk started where it ended
     assert site.visits == [HOME]
 
 
@@ -235,7 +236,7 @@ async def test_the_sign_in_link_is_followed_to_the_form(web):
         }
     )
     found = await find(site_entry())
-    assert found == (USERNAME_STEP, SIGN_IN, SIGN_IN)
+    assert found == (USERNAME_STEP, SIGN_IN, SIGN_IN, HOME)
     assert site.visits == [HOME, SIGN_IN]
 
 
@@ -566,7 +567,7 @@ LOGIN = "https://accounts.example.com/signin"
 async def test_the_login_url_is_tried_first_and_the_home_page_not_at_all(web):
     site = web({LOGIN: {"state": BOTH}, "https://example.com/": {"state": BOTH}})
     entry = url_entry(LOGIN, ["accounts.example.com", "example.com"], "example.com")
-    assert await find(entry) == (BOTH, LOGIN, LOGIN)
+    assert await find(entry) == (BOTH, LOGIN, LOGIN, None)  # no walk: no home
     assert site.visits == [LOGIN]
 
 
@@ -869,3 +870,184 @@ def test_a_percent_host_is_dropped_even_when_it_is_the_pages_own_host():
     assert not login_discover._link_ok(
         "https://www.amazon.ca%2fevil.example/login", here, trusted, lambda _u: True
     )
+
+
+# ------------------------------------------------- did the sign-in take? (live, amazon.ca)
+#
+# Found live: a site-only login signed in, and `login` still answered needs_user,
+# because the confirmation revisited the sign-in URL the walk had found. That URL
+# carries one-time parameters and shows its form again for a person who is signed in.
+# A form that was FOUND BY WALKING is confirmed on the page the walk started from.
+
+SESSION = frozenset({("session-id", "www.amazon.ca", "/", "0123456789abcdef")})
+HOSTS = ["amazon.ca", "www.amazon.ca"]
+ACCOUNT = "https://www.amazon.ca/gp/css/homepage.html"
+SIGNED_OUT_HOME = {"links": [anchor("Hello, sign in", SIGN_IN)]}
+SIGNED_IN_HOME = {
+    "links": [
+        anchor("Hello, Amin Account & Lists", ACCOUNT),
+        anchor("Your Orders", "https://www.amazon.ca/gp/css/order-history", 1),
+        anchor("Switch Accounts", "https://www.amazon.ca/ap/signin?switch=1", 2),
+        anchor("Sign Out", "https://www.amazon.ca/gp/flex/sign-out.html", 3),
+    ]
+}
+FORM_PAGE = {"state": USERNAME_STEP}  # the sign-in URL: its form, signed in or not
+
+
+@pytest.fixture
+def after_sign_in(web, monkeypatch):
+    """The scripted web at the moment the password's Enter has been answered: a
+    session cookie is new, the tab is on the account page, and the verdict is asked.
+    ``verdict(home, pages, redirects)``: ``home`` is the baseline's (``None`` for an
+    entry's own login URL); ``pages`` must hold ``HOME``."""
+    from stealth_chrome_devtools_mcp.embedded import login_evidence
+
+    async def marks(_tab, _urls):
+        return SESSION
+
+    monkeypatch.setattr(login_evidence, "session_marks", marks)
+    monkeypatch.setattr(login_discover, "SETTLE_S", 0.0)
+    monkeypatch.setattr(login_discover, "CONFIRM_WAIT_S", 0.1)
+    monkeypatch.setattr(login_flow, "_CONFIRM_WAIT_S", 0.1)
+
+    async def verdict(home, pages, redirects=None):
+        site = web({SIGN_IN: FORM_PAGE, **pages}, redirects)
+        site.pages[ACCOUNT] = {}
+        site.url = ACCOUNT
+        baseline = login_flow._Baseline([SIGN_IN], frozenset(), SIGN_IN, False, home)
+        return site, await login_flow._verdict(None, HOSTS, ACCOUNT, baseline)
+
+    return verdict
+
+
+async def test_a_walked_form_is_confirmed_on_the_home_page_not_the_form_url(
+    after_sign_in,
+):
+    site, answer = await after_sign_in(HOME, {HOME: SIGNED_IN_HOME})
+    assert answer[0] == "logged_in", answer
+    assert site.visits == [HOME]  # the sign-in URL, which shows its form, is not asked
+
+
+async def test_the_form_url_says_needs_user_for_the_same_signed_in_site(after_sign_in):
+    """The contrast, and the live false negative: an entry with a login URL is still
+    confirmed by revisiting it, and that page shows its form again."""
+    site, answer = await after_sign_in(None, {HOME: SIGNED_IN_HOME})
+    assert answer[0] == "needs_user"
+    assert site.visits == [SIGN_IN]
+
+
+async def test_a_home_page_that_still_offers_to_sign_in_is_needs_user(after_sign_in):
+    site, answer = await after_sign_in(HOME, {HOME: SIGNED_OUT_HOME})
+    assert answer[0] == "needs_user"
+    assert "still offers to sign in" in answer[1]
+    assert site.visits == [HOME]
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [anchor("Sign in with Google", "https://www.amazon.ca/g", 0)],
+        [link("", None, 0, label="Sign in")],
+        [anchor("", "https://www.amazon.ca/users/sign_in", 0)],
+        [anchor("Se connecter", "https://www.amazon.ca/c", 0)],
+    ],
+    ids=["sign-in-with-google", "aria-label", "icon-href", "french"],
+)
+async def test_any_wording_of_sign_in_on_the_home_page_is_an_offer(
+    after_sign_in, records
+):
+    _site, answer = await after_sign_in(HOME, {HOME: {"links": records}})
+    assert answer[0] == "needs_user", answer
+
+
+async def test_a_home_page_that_shows_the_form_is_needs_user(after_sign_in):
+    page = {"links": SIGNED_IN_HOME["links"], "state": BOTH}
+    _site, answer = await after_sign_in(HOME, {HOME: page})
+    assert answer[0] == "needs_user"
+
+
+async def test_a_newsletter_box_on_the_home_page_is_not_a_form(after_sign_in):
+    page = {"links": SIGNED_IN_HOME["links"], "state": NEWSLETTER}
+    _site, answer = await after_sign_in(HOME, {HOME: page})
+    assert answer[0] == "logged_in"
+
+
+async def test_a_page_with_nothing_on_it_is_never_taken_for_signed_in(after_sign_in):
+    """No form, no offer, and no controls at all: a blank page or a wall, not a
+    session. Never a guessed ``logged_in``."""
+    _site, answer = await after_sign_in(HOME, {HOME: {"links": []}})
+    assert answer[0] == "needs_user"
+    assert "never settled" in answer[1]
+
+
+async def test_a_home_page_that_leaves_the_site_is_needs_user(after_sign_in):
+    other = "https://elsewhere.example/"
+    _site, answer = await after_sign_in(
+        HOME, {HOME: SIGNED_IN_HOME, other: SIGNED_IN_HOME}, {HOME: other}
+    )
+    assert answer[0] == "needs_user"
+    assert "outside the site" in answer[1]
+
+
+async def test_a_home_page_that_cannot_be_loaded_is_needs_user(after_sign_in):
+    _site, answer = await after_sign_in(HOME, {})  # no such page: net::ERR_
+    assert answer[0] == "needs_user"
+    assert "could not be loaded" in answer[1]
+
+
+async def test_a_header_drawn_late_is_not_read_as_a_signed_in_page(
+    after_sign_in, monkeypatch
+):
+    """The first reads show controls but no sign-in link yet; the link arrives before
+    the page has held "clean" for the settle time: needs_user, not logged_in."""
+    monkeypatch.setattr(login_discover, "SETTLE_S", 0.3)
+    monkeypatch.setattr(login_discover, "CONFIRM_WAIT_S", 2.0)
+    monkeypatch.setattr(login_discover, "POLL_S", 0.01)
+    started = time.monotonic()
+
+    def links():
+        late = time.monotonic() - started > 0.1
+        base = [anchor("Cart", "https://www.amazon.ca/cart", 0)]
+        return base + ([anchor("Hello, sign in", SIGN_IN, 1)] if late else [])
+
+    _site, answer = await after_sign_in(HOME, {HOME: {"links": links}})
+    assert answer[0] == "needs_user", answer
+
+
+async def test_the_walk_that_found_the_form_names_where_it_started(web):
+    """``discover`` sets ``home``; a login URL's own form has none."""
+    web({HOME: SIGNED_OUT_HOME, SIGN_IN: FORM_PAGE})
+    found = await find(site_entry())
+    assert found.home == HOME
+    assert found.form_url == SIGN_IN
+
+
+# --------------------------------------------------------- offers_sign_in, on its own
+
+
+@pytest.mark.parametrize(
+    ("record", "offers"),
+    [
+        (link("Sign in"), True),
+        (link("Hello, sign in"), True),
+        (link("Sign in with Google"), True),
+        (link("Se connecter"), True),
+        (link("", None, label="Sign in"), True),
+        (link("", None, title="Log in"), True),
+        (link("", "https://example.com/login"), True),
+        (link("Sign Out"), False),
+        (link("Log out"), False),
+        (link("Déconnexion"), False),
+        (link("Account & Lists"), False),
+        (link("Your Orders"), False),
+        (link("Switch Accounts", "https://www.amazon.ca/ap/signin?switch=1"), False),
+        (link("Sign up"), False),
+        (link("", "https://example.com/home"), False),
+    ],
+)
+def test_offers_sign_in(record, offers):
+    assert login_form.offers_sign_in([record]) is offers
+
+
+def test_nothing_to_press_offers_nothing():
+    assert login_form.offers_sign_in([]) is False
