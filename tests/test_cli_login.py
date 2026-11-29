@@ -350,7 +350,7 @@ def test_a_provider_must_name_a_password_entry(term):
     init(term)
     code = term.run("add", "shop", "--site", "s", "--via", "ghost", hidden=[PASSPHRASE])
     assert code == 1
-    assert "via must name a password entry" in term.err
+    assert "no login named ghost; the vault has no password logins" in term.err
 
 
 def test_list_shows_providers_and_frozen_entries(term):
@@ -658,33 +658,31 @@ def test_add_asks_for_everything_it_was_not_given(term):
     code = term.run(
         "add",
         hidden=[PASSPHRASE, PASSWORD, PASSWORD],
-        typed=["", "work", "example.com", URL, "a@b.co"],  # an empty answer re-asks
+        typed=["", "example.com", "a@b.co"],  # an empty answer re-asks
     )
     assert code == 0, term.err
-    entry = decrypted()["work"]
-    assert (entry["site"], entry["login_url"], entry["username"]) == (
+    entry = decrypted()["example"]  # the label is made from the site
+    assert (entry["site"], entry.get("login_url"), entry["username"]) == (
         "example.com",
-        URL,
+        None,  # discovery is the default: no question about a sign-in page
         "a@b.co",
     )
     assert entry["password"] == PASSWORD
     assert term.prompts == [
         "vault passphrase: ",
-        "password for work: ",
-        "password for work (again): ",
+        "password for example: ",
+        "password for example (again): ",
     ]
     # No visible question asks for a secret. The passphrase comes after the
     # questions that need no secret and BEFORE the username, so a wrong one costs
     # nothing typed; the password (a hidden prompt) comes last.
-    assert [q.split(" ")[0] for q in term.asked] == [
-        "label",
-        "label",
-        "site",
-        "sign-in",
-        "username:",
+    assert term.asked == [
+        "site or sign-in page (amazon.ca or https://...): ",
+        "site or sign-in page (amazon.ca or https://...): ",
+        "username: ",
     ]
     assert not any("pass" in question for question in term.asked)
-    assert term.order == ["visible"] * 4 + ["hidden", "visible", "hidden", "hidden"]
+    assert term.order == ["visible"] * 2 + ["hidden", "visible", "hidden", "hidden"]
 
 
 def test_a_typed_label_or_page_that_cannot_be_stored_is_asked_for_again(term):
@@ -692,19 +690,19 @@ def test_a_typed_label_or_page_that_cannot_be_stored_is_asked_for_again(term):
     code = term.run(
         "add",
         hidden=[PASSPHRASE, PASSWORD, PASSWORD],
-        typed=["Work", "work", "example.com", "http://example.com/", URL, "u"],
+        typed=["Work", "http://example.com/", URL, "u"],
     )
     assert code == 0, term.err
-    assert decrypted()["work"]["login_url"] == URL
+    assert next(iter(decrypted().values()))["login_url"] == URL  # the page, as a word
     assert "a label is" in term.out and "https://" in term.out
-    assert term.order.index("hidden") == 5  # asked again before the passphrase
+    assert term.order.index("hidden") == 3  # asked again before the passphrase
 
 
 def test_a_terminal_that_ends_at_once_is_a_missing_answer(term):
     """Windows reports NUL as a terminal; its first read is the end of input."""
     init(term)
     assert term.run("add", typed=[EOFError]) == 2
-    assert "missing LABEL" in term.err
+    assert "missing SITE" in term.err
 
 
 def test_what_the_flags_alone_decide_is_refused_before_any_question(term):
@@ -715,21 +713,22 @@ def test_what_the_flags_alone_decide_is_refused_before_any_question(term):
     assert term.order == []
 
 
-def test_add_with_an_empty_sign_in_page_asks_which_login_to_go_through(term):
+def test_via_is_the_one_way_to_a_provider_login_and_asks_nothing_else(term):
     init(term)
     add_work(term)
     code = term.run(
-        "add", "shop", "--site", "shop.example", hidden=[PASSPHRASE], typed=["", "work"]
+        "add", "shop", "--site", "shop.example", "--via", "work", hidden=[PASSPHRASE]
     )
     assert code == 0, term.err
     assert decrypted()["shop"]["via"] == "work"
+    assert term.asked == [] and term.prompts == ["vault passphrase: "]
 
 
 @pytest.mark.parametrize(
     ("argv", "named"),
     [
-        (["add"], "LABEL, --site, --login-url or --via;"),
-        (["add", "w", "--site", "s"], "--login-url or --via;"),
+        (["add"], "SITE (amazon.ca or https://...), --user;"),
+        (["add", "w", "--site", "s"], "--user;"),
         (["add", "w", "--site", "s", "--login-url", URL], "--user;"),
         (["edit"], "LABEL"),
         (["remove"], "LABEL"),

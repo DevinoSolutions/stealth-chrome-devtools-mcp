@@ -130,10 +130,12 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
 
     add = verb("add", "add a login; the password is asked for at a hidden prompt")
     add.epilog = (
-        "Whatever is left out is asked for when this runs at a terminal. "
+        "Whatever is left out is asked for when this runs at a terminal; a bare "
+        "`add` asks one question, the site or the sign-in page. "
         "`add amazon.ca` needs only the username and password: the label is the "
         "site's name (amazon), the sign-in form is found on the site, and the "
-        "password is typed only on amazon.ca and its subdomains."
+        "password is typed only on amazon.ca and its subdomains. `--via` is the "
+        "one way to a login that signs in through another."
     )
     add.add_argument(
         "label",

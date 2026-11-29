@@ -155,18 +155,15 @@ def test_the_old_full_form_is_unchanged(term):
     }
 
 
-def test_a_label_with_no_site_still_asks_for_the_site_and_the_page(term):
+def test_a_label_with_no_site_asks_for_the_site_and_never_for_a_page(term):
     init(term)
     code = term.run(
         "add", "work", "--user", "u",
-        hidden=[PASSPHRASE, PASSWORD, PASSWORD], typed=["example.com", URL],
+        hidden=[PASSPHRASE, PASSWORD, PASSWORD], typed=["example.com"],
     )  # fmt: skip
     assert code == 0
-    assert term.asked == [
-        "site this login is for (example.com): ",
-        "sign-in page, https://... (empty: sign in through another login): ",
-    ]
-    assert decrypted()["work"]["login_url"] == URL
+    assert term.asked == ["site this login is for (example.com): "]
+    assert "login_url" not in decrypted()["work"]  # discovery, unless --login-url
 
 
 # ------------------------------------------------------------------ the label
@@ -176,7 +173,7 @@ def test_a_derived_label_that_is_taken_is_refused_and_names_label(term):
     init(term)
     assert add(term, "amazon.ca", "--user", USER) == 0
     before = vault_store.VAULT_PATH.read_bytes()
-    assert add(term, "www.amazon.ca", "--user", USER) == 1
+    assert add(term, "www.amazon.ca", "--user", USER, stdin=FakeStdin(tty=False)) == 1
     assert "--label" in term.err
     assert "'amazon' already exists" in term.err
     assert "amazon.ca" in term.err  # whose it is
@@ -347,8 +344,9 @@ def test_a_taken_label_stops_before_the_username_is_asked(term):
     init(term)
     assert add(term, "amazon.ca", typed=[USER]) == 0
     code = term.run(
-        "add", "amazon.ca", hidden=[PASSPHRASE, PASSWORD, PASSWORD], typed=[USER]
-    )
+        "add", "amazon.ca", "--user", USER, hidden=[PASSPHRASE, PASSWORD, PASSWORD],
+        stdin=FakeStdin(tty=False),
+    )  # fmt: skip
     assert code == 1
     assert "--label" in term.err
     assert term.asked == []
@@ -372,3 +370,110 @@ def test_edit_opens_the_vault_before_it_asks_for_the_new_password(term):
         "password for amazon: ",
         "password for amazon (again): ",
     ]
+
+
+# --------------------------------------------- a bare `add`, and --via (the owner's session)
+
+ASK = "site or sign-in page (amazon.ca or https://...): "
+
+
+def test_a_bare_add_asks_one_question_then_the_passphrase_then_the_username(term):
+    """Found live: a bare `add` asked label, site and a sign-in page, and an empty
+    page led to "label of the login to sign in through". One question now."""
+    init(term)
+    assert add(term, typed=["newegg.com", USER]) == 0
+    assert term.asked == [ASK, "username: "]
+    assert term.order == ["visible", "hidden", "visible", "hidden", "hidden"]
+    assert term.prompts[0] == "vault passphrase: "
+    entry = decrypted()["newegg"]  # the label is made from the site, not asked for
+    assert (entry["site"], entry["username"]) == ("newegg.com", USER)
+    assert "login_url" not in entry and "via" not in entry
+
+
+def test_a_bare_add_takes_a_sign_in_page_as_the_answer(term):
+    init(term)
+    url = "https://www.amazon.ca/ap/signin"
+    assert add(term, typed=[url, USER]) == 0
+    assert term.asked == [ASK, "username: "]
+    assert decrypted()["amazon"]["login_url"] == url
+
+
+def test_a_bare_add_answered_with_a_label_asks_for_the_site_only(term):
+    init(term)
+    assert add(term, typed=["newegg", "newegg.com", USER]) == 0
+    assert term.asked == [ASK, "site this login is for (example.com): ", "username: "]
+    assert not any("sign-in page," in question for question in term.asked)
+    assert decrypted()["newegg"]["site"] == "newegg.com"
+
+
+def test_a_bare_add_asks_again_for_an_answer_that_cannot_be_stored(term):
+    init(term)
+    assert add(term, typed=["co.uk", "newegg.com", USER]) == 0
+    assert term.asked == [ASK, ASK, "username: "]
+    assert "public suffix" in term.out
+    assert term.order.index("hidden") == 2  # still before the passphrase
+
+
+def test_a_bare_add_without_a_terminal_names_what_it_needs(term):
+    init(term)
+    assert term.run("add", stdin=FakeStdin(tty=False)) == 2
+    assert "missing SITE (amazon.ca or https://...), --user;" in term.err
+    assert term.order == []
+
+
+def test_a_taken_label_is_asked_for_again_at_a_terminal_after_the_passphrase(term):
+    init(term)
+    assert add(term, "amazon.ca", "--user", USER) == 0
+    assert add(term, "www.amazon.ca", typed=["amazon-uk", USER]) == 0
+    assert term.asked == [
+        "label for this one (a-z, 0-9 and '-'): ",
+        "username: ",
+    ]
+    assert term.order[0] == "hidden"  # the passphrase came first
+    assert "a login named 'amazon' already exists (for amazon.ca)" in term.out
+    assert set(decrypted()) == {"amazon", "amazon-uk"}
+
+
+def test_via_that_names_no_login_says_which_logins_exist(term):
+    init(term)
+    assert add(term, "amazon.ca", "--user", USER) == 0
+    assert add(term, "newegg.com", "--user", USER) == 0
+    code = term.run("add", "shop.example", "--via", "nope", hidden=[PASSPHRASE])
+    assert code == 1
+    assert "error: no login named nope; logins: amazon, newegg" in term.err
+    assert term.order == ["hidden"]  # after the passphrase, before anything else
+    assert set(decrypted()) == {"amazon", "newegg"}  # nothing written
+
+
+def test_via_that_names_a_provider_login_is_not_a_password_login(term):
+    init(term)
+    assert add(term, "amazon.ca", "--user", USER) == 0
+    assert term.run("add", "a.example", "--via", "amazon", hidden=[PASSPHRASE]) == 0
+    code = term.run("add", "b.example", "--via", "a", hidden=[PASSPHRASE])
+    assert code == 1
+    assert "a is not a password login; logins: amazon" in term.err
+
+
+@pytest.mark.parametrize(
+    ("via", "says"),
+    [("Bad Label", "cannot be the login to sign in through"), ("shop", "itself")],
+)
+def test_via_that_cannot_be_a_login_is_refused_before_the_passphrase(term, via, says):
+    init(term)
+    code = term.run(
+        "add", "shop", "--site", "s.example", "--via", via, hidden=[PASSPHRASE]
+    )
+    assert code == 2
+    assert says in term.err
+    assert term.order == []
+
+
+def test_a_login_url_is_never_asked_for_only_given(term):
+    init(term)
+    assert add(term, "newegg.com", "--user", USER) == 0
+    assert not any("sign-in page," in q for q in term.asked)
+    assert (
+        add(term, "newegg.com", "--label", "n2", "--login-url", URL, "--user", USER)
+        == 0
+    )
+    assert decrypted()["n2"]["login_url"] == URL
