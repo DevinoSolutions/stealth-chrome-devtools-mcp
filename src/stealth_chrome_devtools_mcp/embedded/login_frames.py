@@ -33,6 +33,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     vault_site,
     vault_store,
 )
+from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -95,6 +96,15 @@ def allow_command(label: str, hosts: list[str], top_url: str, host: str) -> str:
         allowed, flags = [*hosts, host], ""
     names = " ".join(f"--host {name}" for name in dict.fromkeys(allowed))
     return f"stealthy login edit {label or 'LABEL'} {flags}{names}"
+
+
+def _skipped(what: str, error: Exception) -> None:
+    """A diagnostic that could not be read: the class of the failure, never its text."""
+    debug_logger.log_warning(
+        "login_frames",
+        what,
+        f"could not read the page for the trace ({type(error).__name__})",
+    )
 
 
 def _shown(host: str) -> str:
@@ -221,7 +231,8 @@ async def observe(
     Empty when the tab cannot say: a diagnostic never replaces what it explains."""
     try:
         frames = await login_form.survey(tab)
-    except Exception:  # noqa: BLE001  PERMANENT(a diagnostic never replaces the answer it explains)
+    except Exception as error:  # noqa: BLE001  PERMANENT(a diagnostic never replaces the answer it explains)
+        _skipped("observe", error)
         return []
     facts = [_facts(frame, hosts, allowed) for frame in frames]
     login_trace.note(frames=facts)
@@ -247,7 +258,8 @@ async def after_submit(tab: Tab) -> None:
     :data:`login_trace.ERROR_CAP` (a page that echoes what was typed is redacted)."""
     try:
         text = await login_form.error_text(tab)
-    except Exception:  # noqa: BLE001  PERMANENT(a diagnostic never replaces the answer it explains)
+    except Exception as error:  # noqa: BLE001  PERMANENT(a diagnostic never replaces the answer it explains)
+        _skipped("after_submit", error)
         return
     if text:
         login_trace.note(error=login_trace.scrub(text, login_trace.ERROR_CAP))
