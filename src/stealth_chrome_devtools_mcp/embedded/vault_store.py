@@ -188,12 +188,21 @@ def _validate_provider_entry(
 
 
 def problem(field: str, value: str) -> str | None:
-    """Why *value* cannot be an entry's ``label`` or ``login_url``, else ``None``:
+    """Why *value* cannot be an entry's ``label`` or ``login_url`` (or a bare ``add``'s
+    first word, ``target``), else ``None``:
     the CLI asks again at once, not after the secrets were typed."""
     if field == "label" and not _LABEL_RE.fullmatch(value):
         return "a label is 1-63 characters of a-z, 0-9 and '-', not starting with '-'"
     if field == "login_url" and _login_url_host(value) is None:
         return "the sign-in page must be an https:// URL without credentials"
+    if field == "target":  # a bare `add`'s one question: read as its first word is
+        try:
+            word = vault_site.parse_target(value)
+        except vault_site.SiteError as exc:
+            return str(exc)
+        if word.login_url:
+            return problem("login_url", word.login_url)
+        return problem("label", word.label) if word.label else None
     return None
 
 

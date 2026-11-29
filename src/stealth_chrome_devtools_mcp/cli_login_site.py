@@ -5,11 +5,15 @@ an ``https://`` URL is the sign-in page (its host, without ``www.``, is the site
 word with a dot is a site, anything else is a label, as it always was. When only a
 site or a URL was given the label is made from it (``amazon.ca`` is ``amazon``;
 ``--label`` names it otherwise), and a label that is taken is refused, never
-suffixed. What is then asked for is the vault passphrase FIRST (a wrong one stops
-the command before anything else is typed), then the username, then the password. A
-login given a site and no sign-in URL stores no ``login_url``: the backend finds the
-form itself, and the password may be typed on that site and its ``www.`` only
-(plus a host a redirect from there reaches inside the site).
+suffixed (at a terminal the person is asked for another). A bare ``add`` asks ONE
+question first, the site or the sign-in page, read as the first word would be. What is
+then asked for is the vault passphrase FIRST (a wrong one stops the command before
+anything else is typed), then the username, then the password. A login given a site
+and no sign-in URL stores no ``login_url``: the backend finds the form itself, and the
+password may be typed on that site and its ``www.`` only (plus a host a redirect from
+there reaches inside the site). There is no question about a sign-in page or about
+another login: ``--login-url`` gives the page and ``--via`` is the ONE way to a login
+that signs in through another.
 
 Its own module because ``cli_login`` is at its line cap, on ``cli_login_device``'s
 precedent: ``cli_login`` keeps the parser, the prompts and the vault's file, and this
@@ -18,6 +22,7 @@ file the whole of ``add``. Module scope imports only the standard library.
 
 from __future__ import annotations
 
+import sys
 import urllib.parse
 from typing import TYPE_CHECKING
 
@@ -54,8 +59,8 @@ def _target(args: argparse.Namespace) -> Target:
 
 def _resolve(args: argparse.Namespace) -> None:
     """Turn the first word and ``--label`` into ``args.label``, ``args.site`` and
-    ``args.login_url``. Sets ``args.site_only`` (a site and no sign-in page, so no
-    question about one) and ``args.derived`` (the label was made, not given)."""
+    ``args.login_url``. Sets ``args.site_only`` (no sign-in page and no ``--via``: the
+    backend finds the form) and ``args.derived`` (the label was made, not given)."""
     from stealth_chrome_devtools_mcp.cli_login import _RefusedError, _store
     from stealth_chrome_devtools_mcp.embedded import vault_site
 
@@ -64,16 +69,14 @@ def _resolve(args: argparse.Namespace) -> None:
     args.label = args.named_label or target.label
     args.site = args.site or target.site
     args.login_url = args.login_url or target.login_url
-    args.site_only = bool(target.site and not target.login_url) and not (
-        args.login_url or args.via
-    )
+    args.site_only = not (args.login_url or args.via)
     if args.site_only and args.host:
         raise _RefusedError(
             "--host applies to a login that has a sign-in page (--login-url)", code=2
         )
-    if args.label is None and target.site:
+    if args.label is None and args.site:
         try:
-            args.label = vault_site.default_label(target.site)
+            args.label = vault_site.default_label(args.site)
         except vault_site.SiteError as exc:
             raise _RefusedError(f"{exc}; name it with --label NAME", code=2) from None
         args.derived = True
@@ -111,38 +114,67 @@ def _check_add(args: argparse.Namespace) -> None:
         raise _RefusedError("--password-stdin reads stdin, so give --user", code=2)
 
 
-def _ask_add(args: argparse.Namespace) -> None:
-    """Ask for what an ``add`` was not given: its label, its site, how it signs
-    in (an empty sign-in page means through another login) and its username.
-    The passphrase comes next (``cmd_add`` opens the vault), then the username,
-    then the password; every refusal that needs no secret comes before the
-    passphrase. A site with no sign-in page asks for the username only."""
-    from stealth_chrome_devtools_mcp.cli_login import _ask, _fill
+def _ask_first_word(args: argparse.Namespace) -> None:
+    """A bare ``add``: the ONE question, the site or the sign-in page, which becomes
+    the first word (so it is read, judged and turned into a label exactly as one typed
+    on the command line is). Without a terminal nothing can be asked: it is named."""
+    from stealth_chrome_devtools_mcp.cli_login import _ask, _missing
 
-    kind_known = bool(args.login_url or args.via or args.site_only)
-    if kind_known:
-        _check_add(args)  # what the flags alone decide, before any question
-    later = [] if kind_known else ["--login-url or --via"]
-    if (args.login_url or args.site_only) and not args.user:
-        later.append("--user")
+    if args.label or args.named_label or args.site or args.login_url or args.via:
+        return
+    if not sys.stdin.isatty():
+        need = ["SITE (amazon.ca or https://...)"] + ([] if args.user else ["--user"])
+        raise _missing(need)
+    args.label = _ask(
+        "target", "SITE", "site or sign-in page (amazon.ca or https://...)"
+    )
+
+
+def _ask_add(args: argparse.Namespace) -> None:
+    """Ask for what an ``add`` was not given: its label (only when none can be made
+    from the site) and its site, then, once the vault is open, its username. The
+    passphrase comes next (``cmd_add`` opens the vault), then the username, then the
+    password; every refusal that needs no secret comes before the passphrase."""
+    from stealth_chrome_devtools_mcp.cli_login import _fill, _RefusedError, _store
+
+    _check_add(args)  # what the flags alone decide, before any question
     _fill(
         args,
         {
             "label": ("LABEL", "label (a-z, 0-9 and '-'; what agents call it by)"),
             "site": ("--site", "site this login is for (example.com)"),
         },
-        also=later,
+        also=[] if args.via or args.user else ["--user"],
     )
-    if not kind_known:
-        args.login_url = _ask(
-            "login_url",
-            "--login-url or --via",
-            "sign-in page, https://... (empty: sign in through another login)",
-            optional=True,
-        )
-        if not args.login_url:
-            _fill(args, {"via": ("--via", "label of the login to sign in through")})
-    _check_add(args)
+    if args.via:  # what the file cannot change: a label, and not this login's own
+        why = _store().problem("label", args.via)
+        if why or args.via == args.label:
+            raise _RefusedError(
+                f"--via {args.via!r} cannot be the login to sign in through "
+                f"({why or 'a login cannot sign in through itself'})",
+                code=2,
+            )
+
+
+def _check_via(args: argparse.Namespace, entries: dict[str, dict[str, object]]) -> None:
+    """``--via`` names a password login that exists: known only once the vault is
+    open, and said with the labels that would do."""
+    from stealth_chrome_devtools_mcp.cli_login import _RefusedError
+
+    if not args.via:
+        return
+    target = entries.get(args.via)
+    if isinstance(target, dict) and target.get("kind") == "password":
+        return
+    passwords = sorted(k for k, e in entries.items() if e.get("kind") == "password")
+    have = (
+        f"logins: {', '.join(passwords)}"
+        if passwords
+        else "the vault has no password logins"
+    )
+    if args.via in entries:
+        raise _RefusedError(f"{args.via} is not a password login; {have}")
+    raise _RefusedError(f"no login named {args.via}; {have}")
 
 
 def _ask_user(args: argparse.Namespace) -> None:
@@ -162,6 +194,24 @@ def _taken(args: argparse.Namespace, entries: dict[str, dict[str, object]]) -> s
         f"{entries[args.label].get('site')}); to add this one as well, name it with "
         "--label NAME"
     )
+
+
+def _free_label(
+    args: argparse.Namespace, entries: dict[str, dict[str, object]]
+) -> None:
+    """A label made from the site that is taken is asked for again at a terminal (once:
+    a second collision is the plain refusal); a given one, or no terminal, refuses."""
+    from stealth_chrome_devtools_mcp.cli_login import _ask, _RefusedError
+
+    if args.label in entries and args.derived and sys.stdin.isatty():
+        print(
+            f"a login named {args.label!r} already exists "
+            f"(for {entries[args.label].get('site')})"
+        )
+        args.label = _ask("label", "--label", "label for this one (a-z, 0-9 and '-')")
+        args.derived = False
+    if args.label in entries:
+        raise _RefusedError(_taken(args, entries))
 
 
 def _entry(args: argparse.Namespace) -> dict[str, object]:
@@ -193,17 +243,14 @@ def _entry(args: argparse.Namespace) -> dict[str, object]:
 def cmd_add(args: argparse.Namespace) -> int:
     """``stealthy login add``; see the module docstring."""
     from stealth_chrome_devtools_mcp import cli_login_fleet
-    from stealth_chrome_devtools_mcp.cli_login import (
-        _open,
-        _RefusedError,
-        _write,
-    )
+    from stealth_chrome_devtools_mcp.cli_login import _open, _write
 
+    _ask_first_word(args)
     _resolve(args)
     _ask_add(args)
     header, key, entries = _open()
-    if args.label in entries:
-        raise _RefusedError(_taken(args, entries))
+    _free_label(args, entries)
+    _check_via(args, entries)
     _ask_user(args)
     entries[args.label] = _entry(args)
     _write(header, key, entries)
