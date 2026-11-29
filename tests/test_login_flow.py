@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import http.server
 import json
+import re
 import secrets
 import threading
 import urllib.parse
@@ -120,8 +121,18 @@ def _handler(site):
                 "/spa-slow",
                 "/spa-wrong",
                 "/locked-cookie-login",
+                "/cold-login",
             ) and site.signed_in(self):
                 return self._send(302, "", [("Location", "/home")])
+            if path == "/cold-login":
+                # a clean profile's first visit: an error page that sets the cookie
+                if "warm=1" not in self.headers.get("Cookie", ""):
+                    return self._send(
+                        200,
+                        "<html><head><title>Error</title></head><body>SSO-04</body></html>",
+                        [("Set-Cookie", "warm=1; Path=/")],
+                    )
+                return self._send(200, LOGIN_FORM.format(action="/login", note=""))
             if path == "/login":
                 return self._send(200, LOGIN_FORM.format(action="/login", note=""))
             if path == "/echo-login":
@@ -504,11 +515,12 @@ async def test_a_login_form_framed_by_another_page_is_not_typed_into(
 async def test_an_unknown_form_needs_the_user(site, tmp_path):
     unlocked_vault({"work": _entry(site, "/unknown")})
     async with _browser(tmp_path) as iid:
-        login_flow.FIELD_WAIT_S = 2.0
+        login_flow.FIELD_WAIT_S = login_flow.RELOAD_WAIT_S = 2.0
         try:
             result = await _run(iid)
         finally:
             login_flow.FIELD_WAIT_S = 15.0
+            login_flow.RELOAD_WAIT_S = 8.0
         assert result["outcome"] == "needs_user", result
     assert site.posts == []
 
@@ -1047,13 +1059,20 @@ async def test_a_rejection_explains_itself_and_a_page_that_echoes_is_redacted(
 async def test_a_page_with_no_form_says_what_it_held_and_what_to_run(site, tmp_path):
     unlocked_vault({"work": _entry(site, "/unknown")})
     async with _browser(tmp_path) as iid:
-        login_flow.FIELD_WAIT_S = 2.0
+        login_flow.FIELD_WAIT_S = login_flow.RELOAD_WAIT_S = 2.0
         try:
             result = await _run(iid)
         finally:
             login_flow.FIELD_WAIT_S = 15.0
+            login_flow.RELOAD_WAIT_S = 8.0
     assert result["outcome"] == "needs_user", result
-    assert "(looked at: the page on 127.0.0.1: 0 input(s))" in result["detail"]
+    detail = result["detail"]
+    assert "(looked at: the page at http://127.0.0.1:" in detail
+    # per document: the path, how long after it loaded and after how many readings
+    assert re.search(
+        r"/unknown \(read \d+\.\d s after it loaded, reading \d+\): 0 input", detail
+    )
+    assert "?" not in detail.split("(looked at:")[1]
     assert "stealthy login audit --last" in result["detail"]
     assert _saw(result["trace"], "frames")[-1][0]["inputs"] == 0
 
@@ -1082,3 +1101,15 @@ async def test_an_unknown_label_says_how_to_list_the_stored_ones(site, tmp_path)
         with pytest.raises(ToolError) as caught:
             await _run(iid, label="nope")
     assert "`stealthy login list`" in str(caught.value)
+
+
+async def test_a_first_visit_that_only_sets_a_cookie_is_loaded_again(site, tmp_path):
+    """A clean profile's first load of some sign-in pages (Newegg's SSO, measured)
+    is an error page that sets the cookie the page needs; the second load shows the
+    form. Without the second load the login ended 'no form found' on a new user."""
+    unlocked_vault({"work": _entry(site, "/cold-login")})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+    assert result["outcome"] == "logged_in", result
+    did = [step["did"] for step in result["trace"]]
+    assert did.count("loading the login page again") == 1, did

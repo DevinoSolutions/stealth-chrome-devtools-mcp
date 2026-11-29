@@ -522,3 +522,20 @@ def test_a_hand_edited_audit_line_cannot_move_the_cursor(audit):
     ]
     out = audit([_row("work", "needs_user", hostile)], "--last")
     assert ESC not in out
+
+
+def test_since_load_counts_readings_of_one_document_and_restarts_on_a_new_one():
+    assert login_trace.since_load() is None  # outside a login
+    token = login_trace.start()
+    try:
+        login_trace.page("https://a.example/x", "doc-1")
+        login_trace.fields({})
+        login_trace.fields({})
+        login_trace.page("https://a.example/x", "doc-1")  # the same document
+        ms, readings = login_trace.since_load()
+        assert readings == 2
+        assert 0 <= ms < 5000
+        login_trace.page("https://a.example/y", "doc-2")  # a new one
+        assert login_trace.since_load()[1] == 0
+    finally:
+        login_trace.end(token)
