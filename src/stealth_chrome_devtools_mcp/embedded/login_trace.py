@@ -70,6 +70,7 @@ Step = dict[str, object]
 class _Trace:
     def __init__(self) -> None:
         self.started = time.monotonic()
+        self.label = ""
         self.steps: list[Step] = []
         self.dropped = 0
         self.page = ""
@@ -87,9 +88,35 @@ _CURRENT: contextvars.ContextVar[_Trace | None] = contextvars.ContextVar(
 )
 
 
-def start() -> contextvars.Token[_Trace | None]:
+#: The traces of the logins running now, oldest first (``stealthy login try`` reads
+#: the newest of a label, through :func:`live`, to narrate a login as it happens).
+_RUNNING: list[_Trace] = []
+
+
+def start(label: str = "") -> contextvars.Token[_Trace | None]:
     """Begin the trace of one login; pass what this returns to :func:`end`."""
-    return _CURRENT.set(_Trace())
+    trace = _Trace()
+    trace.label = label
+    _RUNNING.append(trace)
+    return _CURRENT.set(trace)
+
+
+def live(label: str) -> list[Step] | None:
+    """The steps so far, scrubbed, of the newest login of ``label`` that is still
+    running; ``None`` when none is. The same steps its result will carry."""
+    for trace in reversed(_RUNNING):
+        if trace.label == label:
+            return _steps_of(trace)
+    return None
+
+
+def _steps_of(trace: _Trace) -> list[Step]:
+    steps = [_scrub_step(trace, step) for step in trace.steps]
+    if trace.dropped:
+        steps.append(
+            {"n": len(steps) + 1, "did": "dropped", "saw": {"steps": trace.dropped}}
+        )
+    return steps
 
 
 def know(*, username: object, password: object, show_username: bool) -> None:
@@ -109,18 +136,15 @@ def _text_of(value: object) -> str:
 def snapshot() -> list[Step]:
     """The steps so far, scrubbed (the trace goes on running)."""
     trace = _CURRENT.get()
-    if trace is None:
-        return []
-    steps = [_scrub_step(trace, step) for step in trace.steps]
-    if trace.dropped:
-        more = {"n": len(steps) + 1, "did": "dropped", "saw": {"steps": trace.dropped}}
-        steps.append(more)
-    return steps
+    return [] if trace is None else _steps_of(trace)
 
 
 def end(token: contextvars.Token[_Trace | None]) -> list[Step]:
     """The finished trace (scrubbed once more), and no trace running."""
     steps = snapshot()
+    trace = _CURRENT.get()
+    if trace in _RUNNING:
+        _RUNNING.remove(trace)
     _CURRENT.reset(token)
     return steps
 
@@ -304,10 +328,35 @@ def compact(steps: list[Step], cap: int = 900) -> str:
 
 def _plain(value: object) -> str:
     if isinstance(value, dict):
-        return ", ".join(f"{key} {_plain(item)}" for key, item in value.items())
+        return (
+            ", ".join(f"{key} {_plain(item)}" for key, item in value.items()) or "none"
+        )
     if isinstance(value, list):
         return "; ".join(_plain(item) for item in value) or "none"
     return str(value)
+
+
+def head_of(step: object) -> str:
+    """One step's first line: its number, time, what it did and where."""
+    if not isinstance(step, dict):
+        return ""
+    where = f"  {step['page']}" if step.get("page") else ""
+    head = f"{step.get('n', '?'):>3}  {step.get('ms', 0):>6} ms  {step.get('did')}"
+    return _CONTROL.sub(" ", head + where)
+
+
+def facts_of(step: object) -> list[str]:
+    """One step's lines for what it saw, one per fact."""
+    saw = step.get("saw") if isinstance(step, dict) else None
+    if not isinstance(saw, dict):
+        return []
+    out: list[str] = []
+    for key, item in saw.items():
+        if isinstance(item, list) and item and all(isinstance(x, dict) for x in item):
+            out += [f"          {key}[{n}]: {_plain(x)}" for n, x in enumerate(item, 1)]
+        else:
+            out.append(f"          {key}: {_plain(item)}")
+    return [_CONTROL.sub(" ", line) for line in out]
 
 
 def lines(steps: object) -> list[str]:
@@ -316,12 +365,6 @@ def lines(steps: object) -> list[str]:
     file edited by hand cannot move the terminal's cursor."""
     out: list[str] = []
     for step in steps if isinstance(steps, list) else []:
-        if not isinstance(step, dict):
-            continue
-        where = f"  {step['page']}" if step.get("page") else ""
-        head = f"{step.get('n', '?'):>3}  {step.get('ms', 0):>6} ms  {step.get('did')}"
-        out.append(head + where)
-        saw = step.get("saw")
-        if isinstance(saw, dict):
-            out.extend(f"          {key}: {_plain(item)}" for key, item in saw.items())
-    return [_CONTROL.sub(" ", line) for line in out]
+        if isinstance(step, dict):
+            out += [head_of(step), *facts_of(step)]
+    return out
