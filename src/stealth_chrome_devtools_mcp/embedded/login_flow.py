@@ -800,7 +800,7 @@ async def _no_form(
         if not _moved_on(url, hosts, login_url) or any(
             (await login_form.probe(tab)).values()
         ):
-            return "needs_user", "no username or password field was found on the page"
+            return "needs_user", await login_frames.no_field(tab, hosts, origin_allowed)
         if attempt < _STABLE_POLLS - 1:
             await asyncio.sleep(POLL_S)
             url, _loader = await _main(tab)

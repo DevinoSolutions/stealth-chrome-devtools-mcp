@@ -495,3 +495,71 @@ async def test_a_frame_of_another_process_is_gated_by_its_targets_url(monkeypatc
         await login_flow._type_into(Tab(), "password", "secret-not-typed", HOSTS)
     assert "not on a host" in str(caught.value)
     assert "secret-not-typed" not in str(caught.value)
+
+
+# ------------------------------------------- "no form was found" says what was there
+
+
+def _survey(url, *, top=False, world=True, answer=None):
+    return login_form.FrameSurvey(url, top, world, answer)
+
+
+async def _no_field(monkeypatch, frames):
+    from stealth_chrome_devtools_mcp.embedded import login_frames
+
+    async def survey(_tab):
+        return frames
+
+    monkeypatch.setattr(login_form, "survey", survey)
+    return await login_frames.no_field(object(), HOSTS, login_flow.origin_allowed)
+
+
+async def test_no_form_found_says_what_each_frame_held(monkeypatch):
+    detail = await _no_field(
+        monkeypatch,
+        [
+            _survey(TOP, top=True, answer={"total": 0, "usable": {}, "hidden": {}}),
+            _survey(
+                FRAME,
+                answer={
+                    "total": 3,
+                    "usable": {"email": 1},
+                    "hidden": {"offscreen": 2},
+                },
+            ),
+            _survey("https://partner.example.com/b", world=False),
+            _survey("about:blank", answer={"error": "TypeError"}),
+        ],
+    )
+    assert detail == (
+        "no username or password field was found on the page (looked at: "
+        "the page on partner.example.com: 0 input(s); "
+        "a frame on secure.example.com (a host this login does not allow): "
+        "3 input(s); usable: 1 email; not usable: 2 offscreen; "
+        "a frame on partner.example.com: it could not be read; "
+        "a frame on no host (a host this login does not allow): reading it failed "
+        "(TypeError))"
+    )
+
+
+async def test_no_form_found_with_a_tab_that_cannot_say_is_the_plain_sentence(
+    monkeypatch,
+):
+    from stealth_chrome_devtools_mcp.embedded import login_frames
+
+    async def boom(_tab):
+        raise RuntimeError("no")
+
+    monkeypatch.setattr(login_form, "survey", boom)
+    assert (
+        await login_frames.no_field(object(), HOSTS, login_flow.origin_allowed)
+        == "no username or password field was found on the page"
+    )
+
+
+async def test_the_survey_never_carries_a_value_a_name_or_an_id():
+    """The page-side script is the whole of what leaves the page: counts by kind and
+    reason. Pinned on its text."""
+    script = login_form._SURVEY_JS
+    for forbidden in ("el.value", "el.id", "el.name", "innerText", "outerHTML", "href"):
+        assert forbidden not in script.split("const out", 1)[1], forbidden

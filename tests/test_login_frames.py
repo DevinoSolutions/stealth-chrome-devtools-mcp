@@ -84,6 +84,28 @@ setTimeout(() => {{
 </script></body></html>"""
 
 
+#: The seller portal's sign-in document: an email-first form, and beside it the inputs
+#: a fraud vendor plants for a bot to fill (named as it names them). Enter on the email
+#: reports what every one of them holds to ``/collect``.
+NEWEGG = """<html><body>
+<div style="position:absolute;left:-9999px;top:-9999px">
+<input id=_bcn_username type=text name=username autocomplete=off>
+<input id=_bcn_password type=password name=password autocomplete=off>
+<input id=_bcn_email type=email name=email autocomplete=off></div>
+<form id=f><input id=e type=email name=signEmail autocomplete="username webauthn">
+<button id=signInSubmit>SIGN IN</button></form>
+<script>f.onsubmit = (ev) => { ev.preventDefault();
+fetch('/collect', {method: 'POST', body: JSON.stringify({user: e.value,
+bcn_user: _bcn_username.value, bcn_pw: _bcn_password.value,
+bcn_email: _bcn_email.value})}); };</script></body></html>"""
+
+
+TRAPS_ONLY = """<html><body><div style="position:absolute;left:-9999px">
+<input id=_bcn_username type=text name=username autocomplete=off>
+<input id=_bcn_password type=password name=password autocomplete=off></div>
+</body></html>"""
+
+
 class Site:
     def __init__(self):
         self.collected: list[dict[str, str]] = []
@@ -121,6 +143,10 @@ def site():
                         sandbox=query.get("sandbox", [""])[0],
                     )
                 )
+            elif parts.path == "/traps-only":
+                self._send(TRAPS_ONLY)
+            elif parts.path == "/newegg":
+                self._send(NEWEGG)
             elif parts.path == "/signin":
                 self._send(
                     SIGN_IN.format(
@@ -267,4 +293,52 @@ async def test_a_page_with_no_frame_at_all_is_still_no_form_found(
     outcome, detail = await _login(site, tmp_path, pair, [top, frame])
     assert outcome == "needs_user"
     assert "no username or password field was found" in detail
+    assert site.collected == []
+
+
+@PAIRS
+async def test_the_seller_portal_shape_types_the_email_and_never_a_trap(
+    site, tmp_path, monkeypatch, pair
+):
+    """The real email-first form plus the vendor's off-screen traps, in a frame that
+    arrives late: the email goes into the real field and nothing into any trap (they
+    report back what they hold); the password step never appears here, so the login
+    ends there and says so."""
+    top, frame, _sandbox = pair
+    original = site.server.RequestHandlerClass.do_GET
+
+    def newegg_frame(self):
+        self.path = self.path.replace("/signin", "/newegg", 1)
+        return original(self)
+
+    monkeypatch.setattr(site.server.RequestHandlerClass, "do_GET", newegg_frame)
+    outcome, detail = await _login(site, tmp_path, pair, [top, frame])
+    assert outcome == "needs_user", detail
+    assert "did not ask for a password" in detail
+    assert site.collected == [
+        {"user": USER, "bcn_user": "", "bcn_pw": "", "bcn_email": ""}
+    ]
+
+
+@PAIRS
+async def test_a_frame_holding_only_traps_is_not_a_form_and_says_what_it_held(
+    site, tmp_path, monkeypatch, pair
+):
+    """Nothing usable anywhere: the answer is the old one, with what each frame held
+    (hosts and counts only), and nothing is typed into a trap."""
+    top, frame, _sandbox = pair
+    monkeypatch.setattr(login_flow, "FIELD_WAIT_S", 4.0)
+    original = site.server.RequestHandlerClass.do_GET
+
+    def traps_only(self):
+        self.path = self.path.replace("/signin", "/traps-only", 1)
+        return original(self)
+
+    monkeypatch.setattr(site.server.RequestHandlerClass, "do_GET", traps_only)
+    outcome, detail = await _login(site, tmp_path, pair, [top, frame])
+    assert outcome == "needs_user"
+    assert "no username or password field was found on the page (looked at: " in detail
+    assert f"a frame on {frame}: 2 input(s); not usable: 2 offscreen" in detail
+    assert f"the page on {top}: 0 input(s)" in detail
+    assert RIGHT not in detail
     assert site.collected == []

@@ -26,6 +26,13 @@ from vault_helpers import LOOPBACK_ENV
 
 pytestmark = integration_pytestmark()
 
+#: The real, email-first form, and the inputs of the traps (ids as the vendor names them).
+TRAP_REAL = """<form><input id=real type=email name=signEmail
+  autocomplete="username webauthn"><button id=signInSubmit>SIGN IN</button></form>"""
+TRAPS = """<input id=_bcn_username type=text name=username autocomplete=off>
+<input id=_bcn_password type=password name=password autocomplete=off>
+<input id=_bcn_email type=email name=email autocomplete=off>"""
+
 PAGES = {
     "/one-step": """<form>
       <input id=u type=text autocomplete=username>
@@ -101,6 +108,60 @@ PAGES = {
       Object.defineProperty(HTMLElement.prototype, 'innerText',
           {get() { return 'Sign out'; }});
     </script><a href="/signin">Sign in</a>""",
+    # Bot-trap inputs a fraud vendor plants (T-22231, the seller-portal sign-in): the
+    # REAL form is email-first, and the traps sit beside it where a person never sees
+    # them. None may be read as a field, whatever hides it.
+    "/trap-offscreen": TRAP_REAL
+    + """<div style="position:absolute;left:-9999px;top:-9999px">"""
+    + TRAPS
+    + "</div>",
+    "/trap-opacity": TRAP_REAL
+    + """<div style="opacity:0;position:absolute;left:10px;top:200px">"""
+    + TRAPS
+    + "</div>",
+    "/trap-clip": TRAP_REAL
+    + """<div style="position:absolute;clip:rect(0,0,0,0);width:1px;height:1px;
+      overflow:hidden">"""
+    + TRAPS
+    + "</div>",
+    "/trap-one-pixel": TRAP_REAL
+    + """<div style="position:absolute;left:10px;top:200px">"""
+    + TRAPS.replace(
+        "<input ", "<input style='width:1px;height:1px;padding:0;border:0' "
+    )
+    + "</div>",
+    "/trap-zero-wrapper": TRAP_REAL
+    + """<div style="position:absolute;left:10px;top:200px;width:0;height:0;
+      overflow:hidden">"""
+    + TRAPS
+    + "</div>",
+    "/trap-aria-hidden": TRAP_REAL
+    + """<div aria-hidden="true" style="position:absolute;left:10px;top:200px">"""
+    + TRAPS
+    + "</div>",
+    "/trap-tabindex": TRAP_REAL
+    + """<div style="position:absolute;left:10px;top:200px">"""
+    + TRAPS.replace("<input ", "<input tabindex=-1 ")
+    + "</div>",
+    "/trap-covered": TRAP_REAL
+    + """<div style="position:absolute;left:10px;top:200px">"""
+    + TRAPS
+    + """</div>
+      <div style="position:fixed;left:0;top:150px;width:100%;height:300px;
+      background:white"></div>""",
+    # a trap that comes BEFORE the real password in the document
+    "/trap-before-real-password": """<div style="position:absolute;left:-9999px">
+      <input id=_bcn_username type=text name=username autocomplete=off>
+      <input id=_bcn_password type=password name=password autocomplete=off></div>
+      <form><input id=real_user type=email autocomplete="username webauthn">
+      <input id=real_pw type=password autocomplete=current-password>
+      <button type=submit>SIGN IN</button></form>""",
+    # both usable: the one the page calls the current password, with a visible submit
+    "/two-passwords-real-has-the-form-button": """<form>
+      <input id=other_pw type=password name=password autocomplete=off></form>
+      <form><input id=real_user type=email autocomplete=username>
+      <input id=real_pw type=password autocomplete=current-password>
+      <button type=submit>SIGN IN</button></form>""",
     "/hostile": """<script>
       HTMLInputElement.prototype.getClientRects = () => [];
       window.getComputedStyle = () => ({display: 'none', visibility: 'hidden'});
@@ -436,3 +497,59 @@ async def test_an_svg_anchor_is_read_as_the_anchor_it_is_and_never_pressed(
     ]
     ranked = login_form.rank_links(records, lambda href: href.startswith(site))
     assert [r["label"] for r in ranked] == ["Log in"]
+
+
+TRAP_PAGES = [
+    "/trap-offscreen",
+    "/trap-opacity",
+    "/trap-clip",
+    "/trap-one-pixel",
+    "/trap-zero-wrapper",
+    "/trap-aria-hidden",
+    "/trap-tabindex",
+    "/trap-covered",
+]
+
+
+@pytest.mark.parametrize("path", TRAP_PAGES)
+async def test_a_bot_trap_is_never_a_field_whatever_hides_it(site, tmp_path, path):
+    """The real form is email-first. The probe sees the email step only: no password
+    field, so no one-step form, and the username is the real email box."""
+    async with _tab_on(site, path, tmp_path) as tab:
+        answer = await login_form.probe(tab)
+        assert answer["username"] is True
+        assert answer["password"] is False
+        assert answer["password_multi"] is False
+        assert await login_form.find_field(tab, "password") is None
+        user, _frame = await login_form.find_field(tab, "username")
+        assert await _read(user, "(e) => e.id") == "real"
+
+
+@pytest.mark.parametrize("path", TRAP_PAGES)
+async def test_the_survey_says_why_the_traps_were_not_used(site, tmp_path, path):
+    async with _tab_on(site, path, tmp_path) as tab:
+        (top,) = await login_form.survey(tab)
+    assert top.top is True
+    assert top.world is True
+    assert top.answer["total"] == 4  # the real email box and the three traps
+    assert top.answer["usable"] == {"email": 1}
+    assert sum(top.answer["hidden"].values()) == 3
+
+
+async def test_a_trap_before_the_real_password_is_not_the_password(site, tmp_path):
+    async with _tab_on(site, "/trap-before-real-password", tmp_path) as tab:
+        answer = await login_form.probe(tab)
+        assert answer["password"] is True
+        assert answer["password_multi"] is False
+        password, _ = await login_form.find_field(tab, "password")
+        user, _ = await login_form.find_field(tab, "username")
+        assert await _read(password, "(e) => e.id") == "real_pw"
+        assert await _read(user, "(e) => e.id") == "real_user"
+
+
+async def test_the_current_password_with_a_visible_submit_comes_first(site, tmp_path):
+    async with _tab_on(
+        site, "/two-passwords-real-has-the-form-button", tmp_path
+    ) as tab:
+        password, _ = await login_form.find_field(tab, "password")
+        assert await _read(password, "(e) => e.id") == "real_pw"
