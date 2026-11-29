@@ -197,6 +197,7 @@ def web(monkeypatch):
 
     monkeypatch.setattr(login_flow, "POLL_S", 0.0)
     monkeypatch.setattr(login_flow, "FIELD_WAIT_S", 0.05)
+    monkeypatch.setattr(login_flow, "RELOAD_WAIT_S", 0.05)
     monkeypatch.setattr(login_discover, "POLL_S", 0.0)
     monkeypatch.setattr(login_discover, "WAIT_S", 0.05)
     return make
@@ -594,7 +595,8 @@ async def test_a_login_url_with_no_form_falls_back_to_the_login_urls_own_host(we
     entry = url_entry(LOGIN, ["accounts.example.com"], "example.com")
     found = await find(entry)
     assert found.form_url == "https://accounts.example.com/new"
-    assert site.visits[:2] == [LOGIN, "https://accounts.example.com/"]
+    # the login URL is visited a second time before the walk (a first visit may only set a cookie)
+    assert site.visits[:3] == [LOGIN, LOGIN, "https://accounts.example.com/"]
 
 
 async def test_the_fallback_is_not_dead_when_the_hosts_are_www_only(web):
@@ -612,7 +614,7 @@ async def test_the_fallback_is_not_dead_when_the_hosts_are_www_only(web):
     )
     entry = url_entry(login, ["www.example.com"], "example.com")
     assert (await find(entry)).form_url == "https://www.example.com/new"
-    assert site.visits[:2] == [login, "https://www.example.com/"]
+    assert site.visits[:3] == [login, login, "https://www.example.com/"]
 
 
 async def test_the_fallback_opens_the_login_urls_own_host_and_no_other(web):
@@ -788,7 +790,8 @@ async def test_a_site_only_login_walks_for_its_site_budget_and_a_url_for_the_fal
 
 def test_finding_the_form_and_typing_it_fit_the_login_budget():
     typing = 70.0  # a two-step login with every wait spent (the comment on the budget)
-    first_try = login_flow.FIELD_WAIT_S + 2.0  # the login URL's wait and its re-reads
+    # the login URL's wait, its second visit and their re-reads
+    first_try = login_flow.FIELD_WAIT_S + login_flow.RELOAD_WAIT_S + 2.0
     assert login_discover.SITE_BUDGET_S + typing <= login_flow.LOGIN_BUDGET_S
     assert (
         first_try + login_discover.FALLBACK_BUDGET_S + typing

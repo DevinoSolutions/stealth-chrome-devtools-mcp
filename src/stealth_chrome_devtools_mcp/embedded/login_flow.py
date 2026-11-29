@@ -85,11 +85,11 @@ FORBIDDEN_FLAGS = browser_trust.FORBIDDEN_FLAGS
 
 FIELD_WAIT_S = 15.0
 OUTCOME_WAIT_S = 15.0
-#: The longest a whole login (open the tab, type, read the outcome) may take; a
-#: two-step login with every wait spent is about 70 s. What is left for FINDING the
-#: form is therefore about 50 s, and both ways of finding it fit: a site-only entry's
-#: walk is bounded by ``login_discover.SITE_BUDGET_S`` (45 s); a login URL's wait
-#: (:data:`FIELD_WAIT_S`) plus the fallback's ``FALLBACK_BUDGET_S`` (25 s) is 40 s.
+RELOAD_WAIT_S = 8.0
+#: The longest a whole login may take; a two-step login with every wait spent is about
+#: 70 s, which leaves about 50 s to FIND the form. A site-only entry's walk is bounded
+#: by ``login_discover.SITE_BUDGET_S`` (45 s); a login URL's wait, its second visit
+#: (:data:`FIELD_WAIT_S`, :data:`RELOAD_WAIT_S`) and ``FALLBACK_BUDGET_S`` (25 s): 48 s.
 LOGIN_BUDGET_S = 120.0
 #: The longest the caller waits for the cleanup (clear, close, verify). The cleanup
 #: itself is not cancelled: it ends the seal when it finishes.
@@ -105,8 +105,7 @@ KEY_DELAY_S = 0.03
 #: A live Linux Chrome reads an EMPTY argv for a moment while its launcher execs.
 _ARGV_ATTEMPTS = 5
 _ARGV_RETRY_S = 0.2
-#: Outside-the-login-hosts must be seen on this many polls in a row (a redirect
-#: chain passes through hosts on its way).
+#: Outside-the-login-hosts must be seen on this many polls in a row (redirect chains).
 _STABLE_POLLS = 2
 #: A rejection (and the freeze it causes) needs POSITIVE evidence, seen on this
 #: many polls in a row AND for at least this long: the login form is back in a NEW
@@ -115,8 +114,7 @@ _STABLE_POLLS = 2
 #: still in flight and signs in seconds later.
 _REJECT_POLLS = 3
 _REJECT_SETTLE_S = 2.0
-#: How long the login page is given, after a session cookie appeared, to show that
-#: it no longer offers its form (a signed-in site sends the person on).
+#: How long the login page has, once a session cookie appeared, to stop offering a form.
 _CONFIRM_WAIT_S = 4.0
 
 _GENERIC_ORIGIN_REFUSAL = (
@@ -320,14 +318,11 @@ async def _open_sealed_tab(browser: Browser, instance_id: str) -> Tab:
         tab = await tab_open.open_tab(browser, "about:blank", background=True)
         tab_open.mark_internal(browser, tab)
         login_seal.seal_tab(instance_id, str(tab.target.target_id))
-        # The tab is opened BEHIND the window's current one, so in a headed browser it
-        # is hidden and unfocused: its page reads ``visibilityState: hidden`` and
-        # ``hasFocus() == false``, and Chrome drops the key events typed into it (both
-        # fields stayed empty, measured, Chrome 158). The product's one cure for a
-        # background tab (F-1011) is focus emulation, which makes the PAGE read visible
-        # and focused with no window switch and no OS focus taken; it is applied here
-        # because this tab is never adopted (``tab_binding``) and so never armed. Before
-        # the first navigation, so the login page loads as a visible one.
+        # Opened BEHIND the window's current tab, a headed page reads hidden and
+        # unfocused and Chrome drops the keys typed into it (Chrome 158, measured).
+        # Focus emulation (F-1011) makes the PAGE read visible and focused with no
+        # window switch; this tab is never adopted (``tab_binding``) so it is armed
+        # here, before the first navigation.
         await window_sizing.enable_focus_emulation(tab)
     except BaseException:
         task = asyncio.ensure_future(_discard_strays(browser, instance_id, known, hold))
@@ -590,7 +585,7 @@ async def _main(tab: Tab) -> tuple[str, str]:
     new document, which is how "the page reloaded" is told from "the page stayed"."""
     tree = await tab.send(cdp.page.get_frame_tree())
     url = _frame_url(tree, None)
-    login_trace.page(url)
+    login_trace.page(url, tree.frame.loader_id)
     return url, str(tree.frame.loader_id)
 
 
@@ -686,6 +681,12 @@ async def _find_form(
             )
         _at("waiting for the login form")
         state, url = await _wait_for(tab, FIELD_WAIT_S, _has_form)
+        if not (_has_form(state, url) or _moved_on(url, hosts, str(login_url))):
+            # A clean profile's FIRST visit to some sites (Newegg's SSO, measured) only
+            # sets the cookie their page needs and shows an error page: load it again.
+            _at("loading the login page again")
+            if not await _navigate(tab, str(login_url)):
+                state, url = await _wait_for(tab, RELOAD_WAIT_S, _has_form)
         if _has_form(state, url):
             return login_discover.Found(state, url, str(login_url))
         stopped = await _no_form(tab, hosts, str(login_url), url)

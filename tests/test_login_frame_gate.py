@@ -530,13 +530,53 @@ async def test_no_form_found_says_what_each_frame_held(monkeypatch):
     )
     assert detail == (
         "no username or password field was found on the page (looked at: "
-        "the page on partner.example.com: 0 input(s); "
-        "a frame on secure.example.com (a host this login does not allow): "
+        "the page at https://partner.example.com/sign-in: 0 input(s); "
+        "a frame at https://secure.example.com/identity/signin "
+        "(a host this login does not allow): "
         "3 input(s); usable: 1 username; not usable: 2 offscreen; "
-        "a frame on partner.example.com: it could not be read; "
-        "a frame on no host (a host this login does not allow): reading it failed "
+        "a frame at https://partner.example.com/b: it could not be read; "
+        "a frame at about:blank (a host this login does not allow): reading it failed "
         "(TypeError))"
     )
+
+
+async def test_no_form_found_names_each_documents_title_timing_and_readings(
+    monkeypatch,
+):
+    """Inside a login the detail says, per document, its path, its title, how long
+    after it loaded it was read and after how many readings (T-22231): enough to tell
+    an error page from a form that has not drawn yet. A title is page text: scrubbed."""
+    from stealth_chrome_devtools_mcp.embedded import login_trace
+
+    token = login_trace.start()
+    try:
+        login_trace.know(
+            username="alice-the-user", password="hunter2-pw", show_username=False
+        )
+        login_trace.page(TOP, "doc-1")
+        for _ in range(3):
+            login_trace.fields({})
+        detail = await _no_field(
+            monkeypatch,
+            [
+                _survey(
+                    TOP,
+                    top=True,
+                    answer={
+                        "total": 0,
+                        "title": "Error - alice-the-user hunter2-pw",
+                        "usable": {},
+                        "hidden": {},
+                    },
+                )
+            ],
+        )
+    finally:
+        login_trace.end(token)
+    assert "the page at https://partner.example.com/sign-in (titled 'Error - " in detail
+    assert "s after it loaded, reading 3): 0 input(s)" in detail
+    assert "alice-the-user" not in detail
+    assert "hunter2-pw" not in detail
 
 
 async def test_no_form_found_with_a_tab_that_cannot_say_is_the_plain_sentence(

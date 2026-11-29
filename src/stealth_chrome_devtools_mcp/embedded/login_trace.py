@@ -73,6 +73,11 @@ class _Trace:
         self.steps: list[Step] = []
         self.dropped = 0
         self.page = ""
+        #: The document last seen (its loader id), when it was first seen, and how
+        #: many readings of the page were taken since.
+        self.document = ""
+        self.loaded = self.started
+        self.readings = 0
         self.username = self.password = ""
         self.show_username = False
 
@@ -231,10 +236,16 @@ def at(did: str) -> None:
     trace.steps.append(step)
 
 
-def page(url: object) -> None:
-    """Say where the tab is now; the steps that follow carry it."""
+def page(url: object, document: object = "") -> None:
+    """Say where the tab is now; the steps that follow carry it. *document* is the
+    browser's id of the page's current document: a new one starts the clock that
+    :func:`since_load` reads."""
     trace = _CURRENT.get()
     if trace is not None:
+        if document and str(document) != trace.document:
+            trace.document = str(document)
+            trace.loaded = time.monotonic()
+            trace.readings = 0
         trace.page = clean_url(url)
         if trace.steps and trace.page:
             trace.steps[-1]["page"] = trace.page
@@ -255,8 +266,20 @@ def note(**saw: object) -> None:
 
 def fields(state: dict[str, bool]) -> None:
     """Note what kinds of field a reading of the page found (``login_form.probe``)."""
+    trace = _CURRENT.get()
+    if trace is not None:
+        trace.readings += 1
     kinds = [kind for kind in ("username", "password", "otp") if state.get(kind)]
     note(form=kinds, page_error=bool(state.get("error")))
+
+
+def since_load() -> tuple[int, int] | None:
+    """``(ms, readings)``: how long ago the current document was first seen and how
+    many readings of the page were taken since (``None`` outside a login)."""
+    trace = _CURRENT.get()
+    if trace is None:
+        return None
+    return int((time.monotonic() - trace.loaded) * 1000), trace.readings
 
 
 def typed_username(value: object) -> None:

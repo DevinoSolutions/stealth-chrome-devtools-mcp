@@ -238,7 +238,7 @@ _SURVEY_JS = (
     "(() => { try {"
     + _LIB_JS
     + """
-    const out = {total: 0, usable: {}, hidden: {}};
+    const out = {total: 0, title: String(document.title || ''), usable: {}, hidden: {}};
     for (const el of allInputs) {
         if (el.type === 'hidden') continue;
         out.total += 1;

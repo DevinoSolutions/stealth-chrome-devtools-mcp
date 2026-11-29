@@ -288,6 +288,7 @@ async def test_a_page_with_no_frame_at_all_is_still_no_form_found(
 ):
     """The wait ends: with nothing ever drawn the answer stays the old one."""
     monkeypatch.setattr(login_flow, "FIELD_WAIT_S", 2.0)
+    monkeypatch.setattr(login_flow, "RELOAD_WAIT_S", 2.0)
     site.frame_delay = 600_000
     top, frame, _sandbox = pair
     outcome, detail = await _login(site, tmp_path, pair, [top, frame])
@@ -328,6 +329,7 @@ async def test_a_frame_holding_only_traps_is_not_a_form_and_says_what_it_held(
     (hosts and counts only), and nothing is typed into a trap."""
     top, frame, _sandbox = pair
     monkeypatch.setattr(login_flow, "FIELD_WAIT_S", 4.0)
+    monkeypatch.setattr(login_flow, "RELOAD_WAIT_S", 4.0)
     original = site.server.RequestHandlerClass.do_GET
 
     def traps_only(self):
@@ -338,8 +340,10 @@ async def test_a_frame_holding_only_traps_is_not_a_form_and_says_what_it_held(
     outcome, detail = await _login(site, tmp_path, pair, [top, frame])
     assert outcome == "needs_user"
     assert "no username or password field was found on the page (looked at: " in detail
-    assert f"a frame on {frame}: 2 input(s); not usable: 2 offscreen" in detail
-    assert f"the page on {top}: 0 input(s)" in detail
+    assert f"a frame at http://{frame}:" in detail
+    assert ": 2 input(s); not usable: 2 offscreen" in detail
+    assert f"the page at http://{top}:" in detail
+    assert "?" not in detail  # and no query string
     assert RIGHT not in detail
     assert site.collected == []
 

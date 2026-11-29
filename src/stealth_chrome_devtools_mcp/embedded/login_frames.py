@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     UrlIn = Callable[[Tab, cdp.page.FrameTree, str | None], Awaitable[str]]
 
 _HOST_CAP = 60
+_TITLE_CAP = 80
 _HTTPS_PORT = 443
 
 
@@ -185,14 +186,18 @@ def _facts(
     facts: dict[str, object] = {
         "frame": "page" if frame.top else "frame",
         "host": _shown(_host(frame.url)),
+        "url": login_trace.clean_url(frame.url),
         "allowed": bool(allowed(frame.url, hosts)),
     }
+    if timing := login_trace.since_load():
+        facts["after_load_ms"], facts["readings"] = timing
     if not frame.world:
         return {**facts, "readable": False}
     if "error" in answer:
         return {**facts, "failed": str(answer["error"])}
     return {
         **facts,
+        "title": login_trace.scrub(answer.get("title", ""), _TITLE_CAP),
         "inputs": answer.get("total", 0),
         "usable": answer.get("usable") or {},
         "hidden": answer.get("hidden") or {},
@@ -207,11 +212,22 @@ def _counts(found: object) -> str:
 
 
 def _describe(facts: dict[str, object]) -> str:
+    """One document as a person reads it: where, its title, how long after it loaded
+    and after how many readings it was looked at, then what its inputs were."""
+    kind = "the page" if facts["frame"] == "page" else "a frame"
     where = (
-        f"{'the page' if facts['frame'] == 'page' else 'a frame'} on {facts['host']}"
+        f"{kind} at {facts['url']}"
+        if facts.get("url")
+        else f"{kind} on {facts['host']}"
     )
     if facts["frame"] != "page" and not facts["allowed"]:
         where += " (a host this login does not allow)"
+    bits = [f"titled {facts['title']!r}"] if facts.get("title") else []
+    if "after_load_ms" in facts:
+        secs = int(facts["after_load_ms"]) / 1000  # type: ignore[call-overload]
+        bits.append(f"read {secs:.1f} s after it loaded, reading {facts['readings']}")
+    if bits:
+        where += f" ({'; '.join(bits)})"
     if facts.get("readable") is False:
         return f"{where}: it could not be read"
     if "failed" in facts:
