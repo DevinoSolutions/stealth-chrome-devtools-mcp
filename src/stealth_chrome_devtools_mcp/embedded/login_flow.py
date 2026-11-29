@@ -178,7 +178,7 @@ async def run(
     ``ToolError`` for a refusal (locked, unknown, frozen, a browser or a page that
     fails a guard), whose message ends with the trace as one line."""
     outcome, facts = "error", {}
-    token = login_trace.start()
+    token = login_trace.start(label)
     try:
         result = await _run(browser_manager, instance_id, label, caller)
     except vault_store.VaultLocked:

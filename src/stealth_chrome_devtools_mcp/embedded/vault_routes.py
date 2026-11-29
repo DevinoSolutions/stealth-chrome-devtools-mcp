@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING
 from starlette.responses import JSONResponse
 
 from stealth_chrome_devtools_mcp.embedded import (
+    login_trace,
     secret_registry,
     vault_crypto,
     vault_mode,
@@ -62,6 +63,7 @@ UNLOCK_PATH = "/_stealth/vault/unlock"
 LOCK_PATH = "/_stealth/vault/lock"
 STATUS_PATH = "/_stealth/vault/status"
 CALLER_PYTHON_PATH = "/_stealth/vault/caller-python"
+TRACE_PATH = "/_stealth/vault/trace"
 ADD_PATH = "/_stealth/vault/add"
 
 #: The fields of a plain password login the CLI builds: nothing else is accepted.
@@ -186,6 +188,14 @@ async def _status(_request: Request) -> Response:
     return JSONResponse(vault_store.status())
 
 
+async def _trace(request: Request) -> Response:
+    """The steps so far of the newest login of ``?label=`` that is running (the ones
+    its result will carry: scrubbed, never a secret), for ``stealthy login try``."""
+    label = request.query_params.get("label", "")
+    steps = login_trace.live(label) if label else None
+    return JSONResponse({"running": steps is not None, "steps": steps or []})
+
+
 async def _caller_python(_request: Request) -> Response:
     return JSONResponse({"ran": vault_mode.ran()})
 
@@ -201,4 +211,5 @@ def install(server: FastMCP) -> None:
         _caller_python
     )
     server.custom_route(ADD_PATH, methods=["POST"], include_in_schema=False)(_add)
+    server.custom_route(TRACE_PATH, methods=["GET"], include_in_schema=False)(_trace)
     _routed.add(server)

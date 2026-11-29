@@ -265,7 +265,7 @@ def test_the_trace_reads_as_lines_without_control_characters():
     text = chr(10).join(login_trace.lines(steps))
     assert ESC not in text
     assert "typing  https://a.example.com/x" in text
-    assert "frames: frame page, host a" in text
+    assert "frames[1]: frame page, host a" in text
     assert login_trace.lines("not a list") == []
 
 
@@ -507,7 +507,7 @@ def test_audit_last_expands_the_trace_of_the_last_attempt(audit):
     assert lines[0] == "t2  work  i  c  needs_user"
     assert "opening its tab" in lines[1]
     assert "looking for the username field  https://a.example.com/in" in lines[2]
-    assert "frames: frame frame, host b.example.com, allowed False" in lines[3]
+    assert "frames[1]: frame frame, host b.example.com, allowed False" in lines[3]
     assert "t1" not in out
 
 

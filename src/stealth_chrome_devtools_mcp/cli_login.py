@@ -2,7 +2,7 @@
 
 ``stealthy login init | add | list | edit | remove | unlock | lock | status |
 audit | destroy``, ``bind | export`` from ``cli_login_device`` and ``why`` from
-``cli_login_why``. The vault's
+``cli_login_why`` and ``try`` from ``cli_login_try``. The vault's
 format and the meaning of an entry are ``embedded.vault_crypto``'s and
 ``embedded.vault_store``'s; this file is the
 parser, the prompts and the one HTTP conversation with a running backend (the
@@ -52,6 +52,7 @@ from stealth_chrome_devtools_mcp import (
     cli_login_device,
     cli_login_fleet,
     cli_login_site,
+    cli_login_try,
     cli_login_why,
     cli_style,
     secret_prompt,
@@ -230,6 +231,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
 
     verb("lock", "drop the key from the running backend")
     cli_login_device.add_verbs(verb)
+    cli_login_try.add_verbs(verb)
     cli_login_why.add_verbs(verb)
     status = verb("status", "is there a vault, and is it unlocked")
     status.add_argument(
@@ -956,6 +958,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "audit": _cmd_audit,
     "destroy": _cmd_destroy,
     **cli_login_device.COMMANDS,
+    **cli_login_try.COMMANDS,
     **cli_login_why.COMMANDS,
 }
 

@@ -478,6 +478,9 @@ ban-relative-imports = "all"
 "src/stealth_chrome_devtools_mcp/cli_login_site.py" = [
     "T20",
 ]  # PERMANENT(print is CLI UI) — T-22231, cli_login.py's one code for its reason.
+"src/stealth_chrome_devtools_mcp/cli_login_try.py" = [
+    "T20",
+]  # PERMANENT(print is CLI UI) — T-22231, cli_login.py's one code for its reason.
 "src/stealth_chrome_devtools_mcp/cli_login_why.py" = [
     "T20",
 ]  # PERMANENT(print is CLI UI) — T-22231, cli_login.py's one code for its reason.
