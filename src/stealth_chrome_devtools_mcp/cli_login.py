@@ -138,7 +138,9 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         "`add amazon.ca` needs only the username and password: the label is the "
         "site's name (amazon), the sign-in form is found on the site, and the "
         "password is typed only on amazon.ca and its subdomains. `--via` is the "
-        "one way to a login that signs in through another."
+        "one way to a login that signs in through another. While a backend of "
+        "this release holds the vault unlocked, a new login is added without the "
+        "passphrase (`--ask-passphrase` asks for it anyway)."
     )
     add.add_argument(
         "label",
@@ -175,6 +177,11 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         "--allow-consent",
         action="store_true",
         help="(--via) let a later phase accept a consent screen",
+    )
+    add.add_argument(
+        "--ask-passphrase",
+        action="store_true",
+        help="ask for the passphrase even when a backend holds the vault unlocked",
     )
     _secret_source(add)
 
@@ -887,7 +894,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _outcome(word: str) -> str:
     """An audit row's outcome: green when it signed in, yellow otherwise."""
-    good = word in ("logged_in", "already_logged_in")
+    good = word in ("logged_in", "already_logged_in", "added")
     return (cli_style.ok if good else cli_style.warn)(word)
 
 

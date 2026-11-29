@@ -15,6 +15,15 @@ there reaches inside the site). There is no question about a sign-in page or abo
 another login: ``--login-url`` gives the page and ``--via`` is the ONE way to a login
 that signs in through another.
 
+**No passphrase while the vault is unlocked.** At a terminal, when a backend of THIS
+release says a vault exists and holds the key, a NEW login (never ``--via``, never with
+``--ask-passphrase``) is sent to that backend, which writes it (``vault_store``'s
+``add_entry``, add only), and the passphrase is not asked: the username and the
+password are, and a dim line says so first. A backend that is locked, expired, of
+another release, or that declines for any reason leaves the passphrase prompt as it
+always was, and nothing was written. A taken label is the backend's answer, not a read
+of the file here.
+
 Its own module because ``cli_login`` is at its line cap, on ``cli_login_device``'s
 precedent: ``cli_login`` keeps the parser, the prompts and the vault's file, and this
 file the whole of ``add``. Module scope imports only the standard library.
@@ -30,6 +39,10 @@ if TYPE_CHECKING:
     import argparse
 
     from stealth_chrome_devtools_mcp.embedded.vault_site import Target
+
+
+#: The one dim line said when the passphrase is not asked.
+UNLOCKED_NOTE = "vault is unlocked, no passphrase needed"
 
 
 def _target(args: argparse.Namespace) -> Target:
@@ -186,13 +199,16 @@ def _ask_user(args: argparse.Namespace) -> None:
         _fill(args, {"user": ("--user", "username")})
 
 
-def _taken(args: argparse.Namespace, entries: dict[str, dict[str, object]]) -> str:
+def _taken(
+    args: argparse.Namespace, entries: dict[str, dict[str, object]] | None = None
+) -> str:
+    """Why the label is refused; *entries* (when the vault was read) names the site."""
     if not args.derived:
         return f"{args.label!r} already exists; `stealthy login edit` changes it"
+    where = f" (for {entries[args.label].get('site')})" if entries else ""
     return (
-        f"a login named {args.label!r} already exists (for "
-        f"{entries[args.label].get('site')}); to add this one as well, name it with "
-        "--label NAME"
+        f"a login named {args.label!r} already exists{where}; to add this one as "
+        "well, name it with --label NAME"
     )
 
 
@@ -243,23 +259,96 @@ def _entry(args: argparse.Namespace) -> dict[str, object]:
     return entry
 
 
+def _unlocked_backend(args: argparse.Namespace) -> dict[str, object] | None:
+    """The backend that may take this add without the passphrase, or ``None``: only a
+    person at a terminal, only a new login of its own (not ``--via``), never when
+    ``--ask-passphrase`` says otherwise, and only for a vault file that is here."""
+    from stealth_chrome_devtools_mcp import cli_login_fleet
+    from stealth_chrome_devtools_mcp.embedded import vault_mode
+
+    if getattr(args, "ask_passphrase", False) or args.via or not sys.stdin.isatty():
+        return None
+    if not vault_mode.vault_exists():
+        return None
+    return cli_login_fleet.unlocked_backend()
+
+
+def _add_through(
+    args: argparse.Namespace, backend: dict[str, object], entry: dict[str, object]
+) -> bool:
+    """Send the new login to *backend*. ``True``: it took it. ``False``: it declined
+    (nothing was written, a dim line says why) and the passphrase path follows. A taken
+    label is refused, or asked for again once when it was made from the site."""
+    from stealth_chrome_devtools_mcp import cli_login_fleet, cli_style
+    from stealth_chrome_devtools_mcp.cli_login import _ask, _RefusedError, _store
+
+    try:
+        _store().validate({args.label: entry})
+    except ValueError as exc:
+        raise _RefusedError(f"{exc}; nothing was changed") from None
+    while True:
+        outcome, why = cli_login_fleet.add_through(backend, args.label, entry)
+        if outcome == cli_login_fleet.ADDED:
+            return True
+        if outcome == cli_login_fleet.EXISTS:
+            if not (args.derived and sys.stdin.isatty()):
+                raise _RefusedError(_taken(args))
+            print(cli_style.warn(f"a login named {args.label!r} already exists"))
+            args.label = _ask(
+                "label", "--label", "label for this one (a-z, 0-9 and '-')"
+            )
+            args.derived = False  # a second collision is the plain refusal
+            continue
+        if outcome == cli_login_fleet.FULL:
+            raise _RefusedError(why, hint="add it with --ask-passphrase")
+        print(cli_style.dim(f"{why}; asking for the passphrase"))
+        return False
+
+
+def _add_with_passphrase(
+    args: argparse.Namespace, entry: dict[str, object] | None
+) -> None:
+    """The passphrase path, as it always was; *entry* is already built when a backend
+    declined after the username and the password were typed."""
+    from stealth_chrome_devtools_mcp import cli_login_fleet
+    from stealth_chrome_devtools_mcp.cli_login import _open, _write
+
+    header, key, entries = _open()
+    _free_label(args, entries)
+    _check_via(args, entries)
+    if entry is None:
+        _ask_user(args)
+        entry = _entry(args)
+    entries[args.label] = entry
+    _write(header, key, entries)
+    cli_login_fleet.refresh(key)
+
+
 def cmd_add(args: argparse.Namespace) -> int:
     """``stealthy login add``; see the module docstring."""
-    from stealth_chrome_devtools_mcp import cli_login_fleet, cli_style
-    from stealth_chrome_devtools_mcp.cli_login import _open, _write
+    from stealth_chrome_devtools_mcp import cli_style
 
     _ask_first_word(args)
     _resolve(args)
     _ask_add(args)
-    header, key, entries = _open()
-    _free_label(args, entries)
-    _check_via(args, entries)
-    _ask_user(args)
-    entries[args.label] = _entry(args)
-    _write(header, key, entries)
-    cli_login_fleet.refresh(key)
+    entry = None
+    backend = _unlocked_backend(args)
+    if backend is not None:
+        print(cli_style.dim(UNLOCKED_NOTE))
+        _ask_user(args)
+        entry = _entry(args)
+        if _add_through(args, backend, entry):
+            _added(args)
+            return 0
+    _add_with_passphrase(args, entry)
+    _added(args)
+    return 0
+
+
+def _added(args: argparse.Namespace) -> None:
+    from stealth_chrome_devtools_mcp import cli_style
+
     print(
         f"{cli_style.ok('added')} {cli_style.bold(args.label)} "
         + cli_style.dim(f"({args.site})")
     )
-    return 0
