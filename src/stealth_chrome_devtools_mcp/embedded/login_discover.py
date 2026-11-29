@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from nodriver.core.connection import ProtocolException
 
-from stealth_chrome_devtools_mcp.embedded import login_form
+from stealth_chrome_devtools_mcp.embedded import login_form, login_trace
 from stealth_chrome_devtools_mcp.embedded.click_target import InputSent, synthetic_click
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
@@ -132,6 +132,25 @@ def _kind(state: dict[str, bool], hop: int) -> str:
     return "form" if state.get("otp") and hop else "no"
 
 
+def _name(record: dict[str, object]) -> str:
+    return str(record.get("text") or record.get("label") or record.get("title") or "")
+
+
+def _noted(records: list[dict[str, object]], ranked: list[dict[str, object]]) -> None:
+    """The trace of a choice: how many controls the page offered and the best three
+    ways to a form with their scores (the page's own words, so scrubbed and cut);
+    the first is the one followed."""
+    best = [
+        {
+            "text": _name(r),
+            "kind": "link" if r.get("href") else "button",
+            "score": login_form.score(r),
+        }
+        for r in ranked[:3]
+    ]
+    login_trace.note(controls=len(records), candidates=best)
+
+
 async def _page(
     ops: Ops, trusted: frozenset[str], followed: set[tuple[object, ...]], hop: int
 ) -> Found | dict[str, object] | str:
@@ -146,6 +165,7 @@ async def _page(
         if not ops.allowed(url):
             return "the page moved to a host outside the site"
         state = await login_form.probe(ops.tab)
+        login_trace.fields(state)
         if weak is not None and weak.url != url:
             weak = None
         if (await ops.main())[
@@ -154,11 +174,13 @@ async def _page(
             kind = _kind(state, hop)
             if kind == "form":
                 return Found(state, url, url)
+            records = await login_form.link_records(ops.tab)
             ranked = login_form.rank_links(
-                await login_form.link_records(ops.tab),
+                records,
                 lambda href, here=url: _link_ok(href, here, trusted, ops.allowed),
             )
             fresh = [record for record in ranked if _key(record) not in followed]
+            _noted(records, fresh)
             if fresh:
                 return fresh[0]
             if kind == "weak":
@@ -200,6 +222,9 @@ async def _walk(ops: Ops, home: str, trusted: frozenset[str]) -> Found | str:
             break
         followed.add(_key(step))
         ops.at("following a sign-in link")
+        login_trace.note(
+            link=_name(step), kind="link" if step.get("href") else "button"
+        )
         stopped = await _follow(ops, step)
         if stopped:
             return stopped

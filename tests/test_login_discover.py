@@ -855,9 +855,10 @@ async def test_the_result_and_the_audit_line_say_where_the_form_was_found(one_lo
     assert result["detail"].endswith(
         "(the sign-in form was found on accounts.amazon.ca)"
     )
-    assert one_login == [
-        (("amazon", "inst-1", "agent", "logged_in"), {"host": "accounts.amazon.ca"})
-    ]
+    [(args, kwargs)] = one_login
+    assert args == ("amazon", "inst-1", "agent", "logged_in")
+    assert kwargs["host"] == "accounts.amazon.ca"
+    assert kwargs["trace"][-1]["did"] == "finished"  # the audit line carries the trace
 
 
 async def test_a_login_the_walk_did_not_help_leaves_the_result_and_audit_as_before(
@@ -869,7 +870,9 @@ async def test_a_login_the_walk_did_not_help_leaves_the_result_and_audit_as_befo
     monkeypatch.setattr(login_flow, "_sealed_login", sealed)
     result = await login_flow.run(_Manager(), "inst-1", "amazon", "agent")
     assert result["detail"] == "signed in (a session cookie)"
-    assert one_login == [(("amazon", "inst-1", "agent", "logged_in"), {"host": None})]
+    [(args, kwargs)] = one_login
+    assert args == ("amazon", "inst-1", "agent", "logged_in")
+    assert kwargs["host"] is None
 
 
 def test_a_percent_host_is_dropped_even_when_it_is_the_pages_own_host():

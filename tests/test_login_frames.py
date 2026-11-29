@@ -27,7 +27,7 @@ import urllib.parse
 import pytest
 
 from e2e_helpers import get_fn, integration_pytestmark, sandbox_kwargs, warmup_once
-from stealth_chrome_devtools_mcp.embedded import login_flow
+from stealth_chrome_devtools_mcp.embedded import login_flow, login_trace
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as runtime
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 from vault_helpers import password_entry
@@ -342,3 +342,34 @@ async def test_a_frame_holding_only_traps_is_not_a_form_and_says_what_it_held(
     assert f"the page on {top}: 0 input(s)" in detail
     assert RIGHT not in detail
     assert site.collected == []
+
+
+@PAIRS
+async def test_the_trace_names_the_frame_its_host_and_the_gates_decision(
+    site, tmp_path, pair
+):
+    """The Newegg shape: the trace of a login whose only form is in a frame on a host
+    it does not allow names that frame and host, says the gate did not allow it, and
+    holds no secret, no query (the page and the frame both carry one) and no value."""
+    top, frame, _sandbox = pair
+    token = login_trace.start()
+    login_trace.know(username=USER, password=RIGHT, show_username=False)
+    try:
+        outcome, detail = await _login(site, tmp_path, pair, [top])
+        steps = login_trace.snapshot()
+    finally:
+        login_trace.end(token)
+    assert outcome == "needs_user"
+    seen = [saw for step in steps for saw in step.get("saw", {}).get("frames", [])]
+    [framed] = [one for one in seen if one["frame"] == "frame"]
+    assert framed["host"] == frame
+    assert framed["allowed"] is False
+    assert framed["usable"] == {"username": 1}
+    [page] = {one["host"] for one in seen if one["frame"] == "page"}
+    assert page == top
+    gates = [step["saw"]["gate"] for step in steps if "gate" in step.get("saw", {})]
+    assert gates == [f"not typed: the form is in a frame on {frame}"]
+    flat = json.dumps(steps)
+    for hidden in (RIGHT, USER, "one-time", "lang=", "?", "sandbox"):
+        assert hidden not in flat, hidden
+    assert f"`stealthy login edit newegg --host {top} --host {frame}`" in detail

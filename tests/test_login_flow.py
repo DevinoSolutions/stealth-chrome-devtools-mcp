@@ -124,6 +124,8 @@ def _handler(site):
                 return self._send(302, "", [("Location", "/home")])
             if path == "/login":
                 return self._send(200, LOGIN_FORM.format(action="/login", note=""))
+            if path == "/echo-login":
+                return self._send(200, LOGIN_FORM.format(action="/echo-login", note=""))
             if path == "/wrong-action":
                 return self._send(
                     200,
@@ -204,6 +206,13 @@ def _handler(site):
                     )
                 return self._send(
                     200, LOGIN_FORM.format(action="/login", note="<p>wrong</p>")
+                )
+            if self.path == "/echo-login":
+                # a site that repeats what was typed in its error (the trace must not)
+                said = f"Invalid credentials for {fields.get('username')}: "
+                note = f'<div role="alert">{said}{fields.get("password")}</div>'
+                return self._send(
+                    200, LOGIN_FORM.format(action="/echo-login", note=note)
                 )
             if self.path == "/two/user":
                 return self._send(
@@ -741,7 +750,7 @@ async def test_a_login_the_browser_stops_answering_is_a_bounded_refusal(
                 await _run(iid)
         said = str(caught.value)
         assert "whether the form was already submitted is not known" in said
-        assert said.endswith("; its tab is closed")
+        assert said.split(" [trace: ", maxsplit=1)[0].endswith("; its tab is closed")
         assert "cleared" not in said
         assert not login_seal.sealing(iid)
         assert set(await _tab_ids(iid)) <= set(before)
@@ -785,7 +794,7 @@ async def test_a_timed_out_login_whose_tab_will_not_close_says_so(
                 await _run(iid)
         said = str(caught.value)
         assert reached.is_set(), f"the budget ended before the tab was open: {said}"
-        assert said.endswith(login_flow.UNCLOSED_NOTE)
+        assert said.split(" [trace: ", maxsplit=1)[0].endswith(login_flow.UNCLOSED_NOTE)
         assert "its tab is closed" not in said
         assert len(login_seal._unclosed.get(iid, ())) == 1
     assert audit_outcomes()[-1] == "timed_out"
@@ -956,3 +965,120 @@ async def test_a_tab_that_will_not_close_stays_sealed_and_is_reported(
             )
         with pytest.raises(ToolError):
             await get_fn("take_screenshot")(instance_id=iid, tab_id=leftover[0])
+
+
+# ------------------------------------------------------------------- the trace
+
+
+def _flat(trace):
+    return json.dumps(trace)
+
+
+def _saw(trace, key):
+    return [step["saw"][key] for step in trace if key in step.get("saw", {})]
+
+
+async def test_a_login_returns_a_trace_of_what_it_did_and_saw(site, tmp_path):
+    token = "Zk3j9fQ2xLp8aB7cD1eRt5"
+    unlocked_vault({"work": _entry(site, f"/login?next={RIGHT}&t={token}#frag")})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+    assert result["outcome"] == "logged_in", result
+    trace = result["trace"]
+    did = [step["did"] for step in trace]
+    for phrase in ("typing the username", "typing the password", "finished"):
+        assert phrase in did, did
+    assert [step["n"] for step in trace] == list(range(1, len(trace) + 1))
+    assert trace[-1]["saw"] == {"outcome": "logged_in"}
+    # where it was: scheme, host and path, never a query or a fragment
+    pages = {step["page"] for step in trace if "page" in step}
+    assert pages <= {site.url("/login"), site.url("/home")}, pages
+    # what it saw: the kinds of field and the frame, with its host and the gate
+    assert ["username", "password"] in _saw(trace, "form")
+    frames = _saw(trace, "frames")[0]
+    assert frames[0]["frame"] == "page"
+    assert frames[0]["host"] == "127.0.0.1"
+    assert frames[0]["allowed"] is True
+    assert frames[0]["usable"] == {"username": 1, "password": 1}
+    assert "typing allowed" in _saw(trace, "gate")
+    # and no secret, no query, no value
+    flat = _flat(trace)
+    for hidden in (RIGHT, USER, token, "frag", "?next", "sid="):
+        assert hidden not in flat, hidden
+    # the same trace is in the audit line
+    audit = json.loads(vault_store.AUDIT_PATH.read_text().splitlines()[-1])
+    assert audit["trace"] == trace
+    assert RIGHT not in vault_store.AUDIT_PATH.read_text()
+
+
+async def test_the_username_is_in_the_trace_only_for_a_show_username_login(
+    site, tmp_path
+):
+    unlocked_vault({"work": _entry(site, show_username=True)})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+    assert result["outcome"] == "logged_in", result
+    assert _saw(result["trace"], "username") == [USER]
+    assert _flat(result["trace"]).count(USER) == 1
+    assert RIGHT not in _flat(result["trace"])
+
+
+async def test_a_rejection_explains_itself_and_a_page_that_echoes_is_redacted(
+    site, tmp_path
+):
+    """The fuzz: the (wrong) password is in the login URL's query, the username and
+    the password are both repeated in the page's own error text, and a token-shaped
+    value is in the query. None of them is in the trace, the result or the audit."""
+    token = "Zk3j9fQ2xLp8aB7cD1eRt5"
+    page = f"/echo-login?next={WRONG}&t={token}"
+    unlocked_vault({"work": _entry(site, page, password=WRONG)})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+    assert result["outcome"] == "rejected", result
+    trace = result["trace"]
+    assert _saw(trace, "error")[-1] == "Invalid credentials for [redacted]: [redacted]"
+    flat = _flat(trace) + str(result) + vault_store.AUDIT_PATH.read_text()
+    for hidden in (WRONG, USER, token, "?next"):
+        assert hidden not in flat, hidden
+    assert _saw(trace, "form")[-1] == ["username", "password"]
+    assert trace[-1]["saw"] == {"outcome": "rejected"}
+
+
+async def test_a_page_with_no_form_says_what_it_held_and_what_to_run(site, tmp_path):
+    unlocked_vault({"work": _entry(site, "/unknown")})
+    async with _browser(tmp_path) as iid:
+        login_flow.FIELD_WAIT_S = 2.0
+        try:
+            result = await _run(iid)
+        finally:
+            login_flow.FIELD_WAIT_S = 15.0
+    assert result["outcome"] == "needs_user", result
+    assert "(looked at: the page on 127.0.0.1: 0 input(s))" in result["detail"]
+    assert "stealthy login audit --last" in result["detail"]
+    assert _saw(result["trace"], "frames")[-1][0]["inputs"] == 0
+
+
+async def test_a_refusal_names_the_check_the_host_and_the_next_command(site, tmp_path):
+    unlocked_vault({"work": _entry(site, "/wrong-action")})
+    async with _browser(tmp_path) as iid:
+        with pytest.raises(ToolError) as caught:
+            await _run(iid)
+    message = str(caught.value)
+    assert "the form's action is on evil.example" in message
+    assert "stealthy login edit work --host 127.0.0.1 --host evil.example" in message
+    assert " [trace: " in message
+    assert "not typed: the form's action is on evil.example" in message
+    assert RIGHT not in message
+    assert USER not in message
+    assert site.posts == []
+    audit = json.loads(vault_store.AUDIT_PATH.read_text().splitlines()[-1])
+    assert audit["outcome"] == "refused"
+    assert audit["trace"][-1]["saw"] == {"outcome": "refused"}
+
+
+async def test_an_unknown_label_says_how_to_list_the_stored_ones(site, tmp_path):
+    unlocked_vault({"work": _entry(site)})
+    async with _browser(tmp_path) as iid:
+        with pytest.raises(ToolError) as caught:
+            await _run(iid, label="nope")
+    assert "`stealthy login list`" in str(caught.value)

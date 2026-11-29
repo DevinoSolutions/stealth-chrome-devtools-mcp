@@ -25,6 +25,7 @@ digest is a truncated SHA-256 of the value, so a comparison needs no secret at r
 from __future__ import annotations
 
 import hashlib
+import time
 import urllib.parse
 from typing import TYPE_CHECKING
 
@@ -79,3 +80,27 @@ async def session_marks(tab: Tab, urls: list[str]) -> frozenset[Mark]:
 def gained(before: frozenset[Mark], after: frozenset[Mark]) -> bool:
     """Whether ``after`` holds a cookie ``before`` lacks (new, or a changed value)."""
     return bool(after - before)
+
+
+class Rejection:
+    """Positive evidence of a rejection, held for long enough: ``polls`` readings
+    in a row AND for at least ``settle_s`` seconds (the caller's limits)."""
+
+    def __init__(self, polls: int, settle_s: float) -> None:
+        self.need, self.settle_s = polls, settle_s
+        self.polls = 0
+        self.since = 0.0
+
+    def reset(self) -> None:
+        self.polls = 0
+
+    def confirmed(self, evidence: bool) -> bool:
+        if not evidence:
+            self.polls = 0
+            return False
+        self.polls += 1
+        if self.polls == 1:
+            self.since = time.monotonic()
+        return (
+            self.polls >= self.need and time.monotonic() - self.since >= self.settle_s
+        )
