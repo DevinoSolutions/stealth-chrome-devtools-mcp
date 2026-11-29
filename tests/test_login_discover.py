@@ -42,6 +42,16 @@ SIGN_UP_CONFIRM = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _no_frames(monkeypatch):
+    """These tests have no tab to count frames on: a page with none."""
+
+    async def count(_tab):
+        return 0
+
+    monkeypatch.setattr(login_form, "frame_count", count)
+
+
 def link(text="Sign in", href=None, index=0, **more):
     return {
         "index": index,
