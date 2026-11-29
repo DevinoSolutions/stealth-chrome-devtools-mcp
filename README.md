@@ -405,11 +405,15 @@ stealthy login init                                   # new passphrase, typed tw
 stealthy vault add amazon.ca                          # asks for the passphrase (checked at once), then the username, then the password; typing shows `*`
 stealthy vault add amazon.ca --label shop             # a name of your own (default: the site's name, here `amazon`)
 stealthy vault add amazon.ca --login-url https://www.amazon.ca/ap/signin   # a specific sign-in page (a site with two portals): tried first; the password is then typed only on its host
-stealthy vault unlock --for 8h                        # puts the key in EVERY running backend's memory (one line each: release, port, unlocked/refused/unreachable)
+stealthy vault unlock --for 8h                        # puts the key in EVERY running backend's memory: `unlocked 3 backends (1 login) for 8h`, and one line per backend (release, port, unlocked/refused/unreachable) only when they differ
 stealthy login add                                    # `login` and `vault` are the same command; with nothing given it asks ONE question (the site or the sign-in page), then the passphrase, username and password
 stealthy login add work --site example.com --login-url https://accounts.example.com/signin --user me@example.com   # the full form still works
 stealthy vault add shop.example --via amazon          # a login that signs in through another login: `--via` is the ONLY way to one (the passphrase is asked first; a login that does not exist is answered with the ones that do)
+stealthy vault status                                 # a compact block: the vault, vault mode ON/OFF, the second factor, one line per backend
+stealthy vault status --verbose                       # the same, plus the list of what vault mode restricts
 ```
+
+Output is calm: each verb prints its result in one line and, at most, one line about what to do next; a failure is a red `error:` line and one line saying what to do. It is coloured (green for a result, yellow for a warning or a refusal that needs an action, dim for detail, bold for a label) only when the stream is a terminal, never when `NO_COLOR` is set to anything (<https://no-color.org>) or `TERM=dumb`, and on Windows only after the console accepts virtual-terminal processing. A pipe or a file gets plain text. There is no `FORCE_COLOR`.
 
 `add`'s first word is read for what it is: an `https://` URL is the sign-in page (its host, without `www.`, is the site), a word with a dot is a site, anything else is a label. The label of a site is the name left of its public suffix, so `amazon.ca` and `www.amazon.ca` are `amazon`, `accounts.google.com` is `google` and `bbc.co.uk` is `bbc`; a label that is already taken is refused (never suffixed or overwritten) and the message names `--label`. A site is a bare host: no scheme, path, port or credentials, at least two labels, and not a public suffix or a shared-hosting parent such as `co.uk`, `github.io` or `herokuapp.com` (the Public Suffix List, vendored in `embedded/data/`; for such a site give `--login-url`).
 

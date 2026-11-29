@@ -201,12 +201,15 @@ def _free_label(
 ) -> None:
     """A label made from the site that is taken is asked for again at a terminal (once:
     a second collision is the plain refusal); a given one, or no terminal, refuses."""
+    from stealth_chrome_devtools_mcp import cli_style
     from stealth_chrome_devtools_mcp.cli_login import _ask, _RefusedError
 
     if args.label in entries and args.derived and sys.stdin.isatty():
         print(
-            f"a login named {args.label!r} already exists "
-            f"(for {entries[args.label].get('site')})"
+            cli_style.warn(
+                f"a login named {args.label!r} already exists "
+                f"(for {entries[args.label].get('site')})"
+            )
         )
         args.label = _ask("label", "--label", "label for this one (a-z, 0-9 and '-')")
         args.derived = False
@@ -242,7 +245,7 @@ def _entry(args: argparse.Namespace) -> dict[str, object]:
 
 def cmd_add(args: argparse.Namespace) -> int:
     """``stealthy login add``; see the module docstring."""
-    from stealth_chrome_devtools_mcp import cli_login_fleet
+    from stealth_chrome_devtools_mcp import cli_login_fleet, cli_style
     from stealth_chrome_devtools_mcp.cli_login import _open, _write
 
     _ask_first_word(args)
@@ -255,5 +258,8 @@ def cmd_add(args: argparse.Namespace) -> int:
     entries[args.label] = _entry(args)
     _write(header, key, entries)
     cli_login_fleet.refresh(key)
-    print(f"added {args.label}")
+    print(
+        f"{cli_style.ok('added')} {cli_style.bold(args.label)} "
+        + cli_style.dim(f"({args.site})")
+    )
     return 0

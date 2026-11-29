@@ -52,7 +52,7 @@ def add(term, *argv, typed=(), stdin=None):
 def test_a_site_asks_for_the_username_and_the_password_and_nothing_else(term):
     init(term)
     assert add(term, "amazon.ca", typed=[USER]) == 0
-    assert term.out.strip().endswith("added amazon")
+    assert term.out.strip().endswith("added amazon (amazon.ca)")
     # the passphrase first, then the username, then the password twice
     assert term.order == ["hidden", "visible", "hidden", "hidden"]
     assert term.asked == ["username: "]
@@ -417,7 +417,7 @@ def test_a_bare_add_asks_again_for_an_answer_that_cannot_be_stored(term):
 def test_a_bare_add_without_a_terminal_names_what_it_needs(term):
     init(term)
     assert term.run("add", stdin=FakeStdin(tty=False)) == 2
-    assert "missing SITE (amazon.ca or https://...), --user;" in term.err
+    assert "error: missing SITE (amazon.ca or https://...), --user\n" in term.err
     assert term.order == []
 
 

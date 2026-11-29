@@ -42,9 +42,20 @@ class Report(NamedTuple):
     detail: str
     own: bool
 
-    def line(self) -> str:
+    def text(self) -> str:
         more = f" ({self.detail})" if self.detail else ""
         return f"  {self.version} port {self.port}: {self.state}{more}"
+
+    def line(self) -> str:
+        """:meth:`text`, with the state in green when it is unlocked, and in yellow
+        when it is anything but locked (refused, unreachable, no status)."""
+        from stealth_chrome_devtools_mcp import cli_style
+
+        if self.state == "locked":
+            return self.text()
+        paint = cli_style.ok if self.state.startswith(UNLOCKED) else cli_style.warn
+        more = f" ({self.detail})" if self.detail else ""
+        return f"  {self.version} port {self.port}: {paint(self.state)}{more}"
 
 
 def _payload(answer: _Answer) -> dict[str, object]:
@@ -95,7 +106,8 @@ def _key_body(key: bytes, ttl_seconds: object) -> dict[str, object]:
 def _unlock_result(answer: _Answer) -> tuple[str, str]:
     code, payload = answer.reply.status_code, _payload(answer)
     if code == HTTPStatus.OK:
-        return UNLOCKED, f"{payload.get('entries')} logins"
+        count = payload.get("entries")
+        return UNLOCKED, f"{count} login{'' if count == 1 else 's'}"
     if code in (HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED):
         return REFUSED, f"too old: it has no vault routes (HTTP {code})"
     if code == HTTPStatus.UNAUTHORIZED:
@@ -144,11 +156,14 @@ def refresh(key: bytes) -> None:
             why = f"HTTP {sent.reply.status_code}"
         else:
             why = "it did not answer"
-        sys.stderr.write(
+        from stealth_chrome_devtools_mcp import cli_style
+
+        note = (
             f"note: the backend {entry.get('version', '?')} on port "
             f"{entry.get('port')} did not take the new vault ({why}); run "
-            "`stealthy login unlock` again\n"
+            "`stealthy login unlock` again"
         )
+        sys.stderr.write(cli_style.warn(note, sys.stderr) + "\n")
 
 
 def _status_result(here: bool) -> Callable[[_Answer], tuple[str, str]]:

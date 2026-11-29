@@ -23,6 +23,8 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from stealth_chrome_devtools_mcp import cli_style
+
 if TYPE_CHECKING:
     import argparse
     from collections.abc import Callable
@@ -59,16 +61,14 @@ def describe(document: Document) -> str:
         device = document.get("device")
         store = device.get("store") if isinstance(device, dict) else None
         unsaved = (
-            " A keyring that is not saved across restarts loses the key: make "
-            "that export now."
+            "; a keyring not saved across restarts loses the key: export now"
             if store == "secret-service"
             else ""
         )
         return (
-            f"second factor: this {_STORES.get(str(store), 'OS account')}; a copy of "
-            "the file cannot be opened elsewhere. Before a new machine, a new "
-            "account, an OS reinstall or an administrator resetting your "
-            f"password: `stealthy login export FILE`.{unsaved}"
+            f"second factor: this {_STORES.get(str(store), 'OS account')} (the file "
+            "cannot be opened elsewhere; `stealthy login export FILE` before a new "
+            f"machine, an OS reinstall or a password reset{unsaved})"
         )
     if device_key.store_name() is None:
         return (
@@ -166,9 +166,8 @@ def cmd_bind(_args: argparse.Namespace) -> int:
         return 0
     if device_key.store_name() is None:
         raise _RefusedError(
-            "this machine has no account key store to keep a second factor in "
-            "(on Linux: a Secret Service keyring and `secret-tool`); nothing was "
-            "changed"
+            "this machine has no account key store to keep a second factor in",
+            hint="on Linux that is a Secret Service keyring and `secret-tool`",
         )
     passphrase, entries = _reopen(document)
     header = vault_crypto.new_header()
@@ -183,11 +182,14 @@ def cmd_bind(_args: argparse.Namespace) -> int:
         forget_unused(header)  # unless the write landed, the file has the old key
         raise
     for warning in _lock_everywhere():  # every held key is the old one now
-        print(f"warning: {warning}", file=sys.stderr)
+        print(cli_style.warn(f"warning: {warning}", sys.stderr), file=sys.stderr)
     print(describe(header))
-    print("Copies of the file made before now (backups, sync history) still open")
-    print("with the passphrase alone.")
-    print("the key changed: `stealthy login unlock` again to let agents use it")
+    print(
+        cli_style.dim(
+            "next: `stealthy login unlock` again (the key changed); copies of the "
+            "file made before now still open with the passphrase alone"
+        )
+    )
     return 0
 
 
@@ -226,10 +228,14 @@ def cmd_export(args: argparse.Namespace) -> int:
         if isinstance(exc, (OSError, vault_crypto.VaultError)):
             raise _RefusedError(f"could not write {target} ({exc})") from None
         raise
-    print(f"wrote {target}")
-    print("It opens with the passphrase alone, on any machine: keep it somewhere")
-    print("safe and delete it once it is no longer needed. To use it elsewhere,")
-    print(f"put it at {_store().VAULT_PATH} there, then `stealthy login bind`.")
+    print(f"{cli_style.ok('wrote')} {target}")
+    print(
+        cli_style.dim(
+            "next: it opens with the passphrase alone on any machine, so keep it "
+            f"safe and delete it when done; elsewhere put it at {_store().VAULT_PATH}"
+            ", then `stealthy login bind`"
+        )
+    )
     return 0
 
 
