@@ -32,10 +32,16 @@ the caller's host gate, passed in as ``allowed``.
 
 **Where.** The top document and its DIRECT child frames, top first (a login widget
 in one iframe is common; a frame inside a frame is not a login form a vault should
-type into). A child frame that Chrome serves from another process answers nothing
-here and reads as absent, which fails toward "unknown form" (``needs_user``).
-:func:`clear_passwords` is the exception: it walks EVERY frame, because clearing
-is the safe direction.
+type into). A child frame that Chrome serves from another process (a cross-site
+iframe is one, whatever ``--disable-features`` says: measured on Chrome 158) is not in
+the tab's frame tree at all: it is a target of its own, so it is listed from
+``Target.getTargets`` (its ``parentFrameId`` must be the top frame), attached to ONCE
+(flattened, over the tab's own connection; the session is kept on the tab and detached
+by :func:`clear_passwords`), and every read, evaluation and keystroke below reaches it
+through that session. Keys need no session: after the field is focused in its own
+frame Chrome routes the page's key events there (measured). No domain is enabled in
+the session (nodriver hands a child session's events to the tab's handlers).
+:func:`clear_passwords` walks EVERY frame, because clearing is the safe direction.
 """
 
 from __future__ import annotations
@@ -44,7 +50,7 @@ import asyncio
 import contextlib
 import json
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 
 from nodriver import cdp
 from nodriver.core import element as nodriver_element
@@ -54,10 +60,12 @@ from stealth_chrome_devtools_mcp.embedded import page_natives
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from nodriver import Tab
     from nodriver.core.element import Element
+
+_T = TypeVar("_T")
 
 KINDS = ("username", "password")
 
@@ -239,8 +247,88 @@ def _frames(tree: cdp.page.FrameTree, *, everything: bool) -> list[cdp.page.Fram
     return ids
 
 
+#: The attribute of a tab that holds ``{frame id: session id}`` for the child frames
+#: Chrome serves from another process (a nodriver ``Tab`` cannot be a dict key).
+_SESSIONS = "_login_frame_sessions"
+
+
+def _sessions(tab: Tab) -> dict[str, str]:
+    held = getattr(tab, _SESSIONS, None)
+    if not isinstance(held, dict):
+        held = {}
+        with contextlib.suppress(AttributeError):  # a tab that takes no attribute
+            setattr(tab, _SESSIONS, held)  # then each ask attaches again
+    return held
+
+
+def session_of(tab: Tab, frame_id: str) -> str | None:
+    """The session of ``frame_id`` when another process serves it, else ``None``."""
+    return _sessions(tab).get(str(frame_id))
+
+
+async def _remote_frames(tab: Tab, main: cdp.page.FrameId) -> list[cdp.page.FrameId]:
+    """The direct child frames of ``main`` that live in another process, each
+    attached to (once). A frame that cannot be attached to reads as absent."""
+    held = _sessions(tab)
+    try:
+        targets = await tab.send(cdp.target.get_targets())
+    except Exception as error:  # noqa: BLE001  PERMANENT(a browser that will not list targets has no other-process frame to read)
+        debug_logger.log_debug(
+            "login_form", "_remote_frames", f"no target list: {type(error).__name__}"
+        )
+        return []
+    live = [
+        str(info.target_id)
+        for info in targets
+        if info.type_ == "iframe" and str(info.parent_frame_id) == str(main)
+    ]
+    for gone in set(held) - set(live):
+        del held[gone]
+    frames = []
+    for target in live:
+        if target not in held:
+            try:
+                held[target] = str(
+                    await tab.send(
+                        cdp.target.attach_to_target(
+                            cdp.target.TargetID(target), flatten=True
+                        )
+                    )
+                )
+            except Exception as error:  # noqa: BLE001  PERMANENT(a frame that will not be attached to reads as absent)
+                debug_logger.log_debug(
+                    "login_form",
+                    "_remote_frames",
+                    f"a frame was not attached to: {type(error).__name__}",
+                )
+                continue
+        frames.append(cdp.page.FrameId(target))
+    return frames
+
+
 async def _frame_ids(tab: Tab, *, everything: bool = False) -> list[cdp.page.FrameId]:
-    return _frames(await tab.send(cdp.page.get_frame_tree()), everything=everything)
+    """The frames of the tab, then the direct children Chrome serves from another
+    process (:func:`session_of` is not ``None`` for those)."""
+    tree = await tab.send(cdp.page.get_frame_tree())
+    return [
+        *_frames(tree, everything=everything),
+        *await _remote_frames(tab, tree.frame.id_),
+    ]
+
+
+async def frame_count(tab: Tab) -> int:
+    """How many direct child frames the top document has (a frame of another process
+    counts)."""
+    return len(await _frame_ids(tab)) - 1
+
+
+async def remote_frame_url(tab: Tab, frame_id: str) -> str:
+    """The URL Chrome reports for ``frame_id`` when it lives in another process (a
+    target's own URL, never page script), or ``""``."""
+    for info in await tab.send(cdp.target.get_targets()):
+        if str(info.target_id) == str(frame_id):
+            return str(info.url or "")
+    return ""
 
 
 async def _world(
@@ -249,8 +337,10 @@ async def _world(
     """The isolated world of ``frame_id``, or ``None`` when Chrome will not give
     one (the frame went away, or it lives in another process)."""
     try:
-        return await page_natives.frame_world(tab, frame_id)
-    except Exception as error:  # noqa: BLE001  PERMANENT(a frame that has gone or lives elsewhere reads as absent)
+        return await page_natives.frame_world(
+            tab, frame_id, session_of(tab, str(frame_id))
+        )
+    except Exception as error:  # noqa: BLE001  PERMANENT(a frame that has gone reads as absent)
         debug_logger.log_debug(
             "login_form", "_world", f"no world for a frame: {type(error).__name__}"
         )
@@ -267,6 +357,26 @@ CONTEXT_RETRY_S = 0.1
 
 def _context_vanished(error: ProtocolException) -> bool:
     return error.code == _NO_CONTEXT_CODE and _NO_CONTEXT_TEXT in (error.message or "")
+
+
+#: Chrome's answer to a command sent in a session whose frame has gone.
+_NO_SESSION_CODE = -32001
+
+
+def _session_gone(error: ProtocolException, session: str | None) -> bool:
+    return session is not None and error.code == _NO_SESSION_CODE
+
+
+async def _send(
+    tab: Tab,
+    command: Generator[dict[str, object], dict[str, object], _T],
+    session: str | None,
+) -> _T:
+    """``command`` on ``tab``, or on the flattened ``session`` of one of its frames
+    that lives in another process (sent over ``tab``'s own connection)."""
+    if session is None:
+        return await tab.send(command)
+    return await tab.send(command, sessionId=session)
 
 
 async def _evaluate(
@@ -286,15 +396,19 @@ async def _evaluate(
         if world is None:
             return None
         try:
-            result, thrown = await tab.send(
+            result, thrown = await _send(
+                tab,
                 cdp.runtime.evaluate(
                     expression,
                     context_id=world,
                     return_by_value=by_value,
                     user_gesture=False,
-                )
+                ),
+                session_of(tab, str(frame_id)),
             )
         except ProtocolException as error:
+            if _session_gone(error, session_of(tab, str(frame_id))):
+                return None
             if not _context_vanished(error):
                 raise
             if attempt < CONTEXT_TRIES - 1:
@@ -323,15 +437,51 @@ async def probe(tab: Tab, frame_id: str | None = None) -> dict[str, bool]:
 async def find_field(tab: Tab, kind: str) -> tuple[Element, str] | None:
     """The visible ``kind`` (``"username"`` or ``"password"``) field as
     ``(element, frame_id)``, or ``None``. The top document first, then each
-    direct child frame."""
+    direct child frame (the ones of another process last)."""
     script = _find_js(kind)
     for frame in await _frame_ids(tab):
         result = await _evaluate(tab, frame, script, by_value=False)
         if result is None or result.object_id is None or result.subtype == "null":
             continue
+        session = session_of(tab, str(frame))
+        if session is not None:
+            return RemoteField(tab, session, result.object_id), str(frame)
         node = await tab.send(cdp.dom.describe_node(object_id=result.object_id))
         return nodriver_element.create(node, tab), str(frame)
     return None
+
+
+class RemoteField:
+    """The two things the login does to a field, for one in a frame of another
+    process: ``focus()`` it and ``apply()`` a page-side comparison to it. Both run in
+    the frame's own session; the keys themselves go through the tab
+    (:func:`text_entry.type_characters`), which Chrome routes to the focused frame."""
+
+    def __init__(
+        self, tab: Tab, session: str, object_id: cdp.runtime.RemoteObjectId
+    ) -> None:
+        self._tab, self._session, self._object_id = tab, session, object_id
+
+    async def focus(self) -> None:
+        """``DOM.focus`` in the frame's session: the field's own ``focus()`` does not
+        take in a sandboxed frame (measured: ``activeElement`` stays on the body and
+        the keys that follow are lost), and this does."""
+        await _send(self._tab, cdp.dom.focus(object_id=self._object_id), self._session)
+
+    async def apply(self, script: str) -> object:
+        """``script`` is ``"(e) => ..."``, as :meth:`Element.apply` takes it."""
+        answer, thrown = await _send(
+            self._tab,
+            cdp.runtime.call_function_on(
+                f"function() {{ return ({script})(this); }}",
+                object_id=self._object_id,
+                return_by_value=True,
+                silent=True,
+                user_gesture=False,
+            ),
+            self._session,
+        )
+        return None if thrown is not None else answer.value
 
 
 async def link_records(tab: Tab) -> list[dict[str, object]]:
@@ -492,10 +642,12 @@ async def wait_for_frame(tab: Tab, frame_id: str) -> None:
     )
     with contextlib.suppress(Exception):
         async with asyncio.timeout(FRAME_WAIT_S):
-            await tab.send(
+            await _send(
+                tab,
                 cdp.runtime.evaluate(
                     script, context_id=world, await_promise=True, user_gesture=False
-                )
+                ),
+                session_of(tab, frame_id),
             )
 
 
@@ -519,19 +671,36 @@ async def clear_passwords(tab: Tab) -> None:
                 "clear_passwords",
                 f"a frame could not be cleared: {type(error).__name__}",
             )
+    await _detach_all(tab)
+
+
+async def _detach_all(tab: Tab) -> None:
+    """Detach every session :func:`_remote_frames` attached (best effort: the tab is
+    closed next, and a session dies with its target)."""
+    held = _sessions(tab)
+    for frame, session in list(held.items()):
+        del held[frame]
+        with contextlib.suppress(Exception):
+            await tab.send(
+                cdp.target.detach_from_target(session_id=cdp.target.SessionID(session))
+            )
 
 
 __all__ = [
     "KINDS",
     "PROBE_JS",
     "PROBE_KEYS",
+    "RemoteField",
     "clear_passwords",
     "find_field",
     "form_action",
+    "frame_count",
     "holds",
     "link_element",
     "link_records",
     "probe",
     "rank_links",
+    "remote_frame_url",
+    "session_of",
     "wait_for_frame",
 ]

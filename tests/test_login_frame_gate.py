@@ -1,0 +1,497 @@
+"""A sign-in form inside an iframe (T-22231): where it is read, and where it may be
+typed. No browser: the tab is a script of CDP answers.
+
+The real-Chrome counterpart is ``test_login_frames.py``. These pin the decisions one
+by one: a frame another process serves is listed from its target and reached through
+its own session, a form that sits in a frame the login does not allow is reported (with
+the one command that allows it) and never typed into, and the confirmation says what
+it saw.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+from nodriver import cdp
+from nodriver.core.connection import ProtocolException
+
+from stealth_chrome_devtools_mcp.embedded import login_flow, login_form
+
+TOP = "https://partner.example.com/sign-in"
+FRAME = "https://secure.example.com/identity/signin"
+HOSTS = ["partner.example.com"]
+
+
+def _command(command):
+    step = next(command)
+    command.close()
+    return step["method"], step.get("params", {})
+
+
+def _target(kind, target_id, parent, url):
+    return SimpleNamespace(
+        type_=kind, target_id=target_id, parent_frame_id=parent, url=url
+    )
+
+
+class FakeTab:
+    """Answers the commands the frame code sends; records ``(method, session)``."""
+
+    def __init__(self, targets=(), tree_children=()):
+        self.targets = list(targets)
+        self.children = list(tree_children)
+        self.sent: list[tuple[str, str | None]] = []
+        self.attached = 0
+        self.dead: set[str] = set()
+
+    async def send(self, command, sessionId=None):  # noqa: N803  PERMANENT(nodriver's own keyword)
+        method, params = _command(command)
+        self.sent.append((method, sessionId))
+        if sessionId in self.dead:
+            raise ProtocolException(
+                {"code": -32001, "message": "Session with given id not found."}
+            )
+        if method == "Page.getFrameTree":
+            kids = [
+                SimpleNamespace(
+                    frame=SimpleNamespace(id_=name, url=url), child_frames=None
+                )
+                for name, url in self.children
+            ]
+            return SimpleNamespace(
+                frame=SimpleNamespace(id_="MAIN", url=TOP), child_frames=kids or None
+            )
+        if method == "Target.getTargets":
+            return self.targets
+        if method == "Target.attachToTarget":
+            self.attached += 1
+            return f"S-{params['targetId']}"
+        if method == "Target.detachFromTarget":
+            return None
+        raise AssertionError(method)
+
+
+# ----------------------------------------------------- listing the frames
+
+
+async def test_a_frame_of_another_process_is_listed_after_the_frames_of_the_tree():
+    tab = FakeTab(
+        targets=[_target("iframe", "T1", "MAIN", FRAME)],
+        tree_children=[("IN", "https://partner.example.com/x")],
+    )
+    ids = await login_form._frame_ids(tab)
+    assert [str(i) for i in ids] == ["MAIN", "IN", "T1"]
+    assert login_form.session_of(tab, "T1") == "S-T1"
+    assert login_form.session_of(tab, "IN") is None
+    assert login_form.session_of(tab, "MAIN") is None
+
+
+async def test_only_a_direct_child_iframe_of_this_page_is_listed():
+    tab = FakeTab(
+        targets=[
+            _target("iframe", "NESTED", "ELSEWHERE", FRAME),  # another page's frame
+            _target("page", "OTHER", "", TOP),
+            _target("service_worker", "SW", "", "https://x.example/sw.js"),
+            _target("iframe", "T1", "MAIN", FRAME),
+        ]
+    )
+    ids = await login_form._frame_ids(tab)
+    assert [str(i) for i in ids] == ["MAIN", "T1"]
+    assert tab.attached == 1
+
+
+async def test_a_frame_is_attached_to_once_however_often_it_is_listed():
+    tab = FakeTab(targets=[_target("iframe", "T1", "MAIN", FRAME)])
+    for _ in range(4):
+        await login_form._frame_ids(tab)
+    assert tab.attached == 1
+
+
+async def test_a_frame_that_went_away_is_forgotten_and_a_new_one_attached_to():
+    tab = FakeTab(targets=[_target("iframe", "T1", "MAIN", FRAME)])
+    await login_form._frame_ids(tab)
+    tab.targets = [_target("iframe", "T2", "MAIN", FRAME)]
+    await login_form._frame_ids(tab)
+    assert login_form.session_of(tab, "T1") is None
+    assert login_form.session_of(tab, "T2") == "S-T2"
+    assert tab.attached == 2
+
+
+async def test_a_frame_that_cannot_be_attached_to_reads_as_absent():
+    tab = FakeTab(targets=[_target("iframe", "T1", "MAIN", FRAME)])
+    real = tab.send
+
+    async def refuse_attach(command, sessionId=None):  # noqa: N803  PERMANENT(nodriver's own keyword)
+        if command.gi_code.co_name == "attach_to_target":
+            command.close()
+            raise ProtocolException({"code": -32000, "message": "no"})
+        return await real(command, sessionId)
+
+    tab.send = refuse_attach
+    ids = await login_form._frame_ids(tab)
+    assert [str(i) for i in ids] == ["MAIN"]
+
+
+async def test_the_url_of_a_frame_of_another_process_is_its_targets():
+    tab = FakeTab(targets=[_target("iframe", "T1", "MAIN", FRAME)])
+    assert await login_form.remote_frame_url(tab, "T1") == FRAME
+    assert await login_form.remote_frame_url(tab, "GONE") == ""
+
+
+async def test_the_frames_are_counted_without_the_top_document():
+    tab = FakeTab(
+        targets=[_target("iframe", "T1", "MAIN", FRAME)],
+        tree_children=[("IN", "https://partner.example.com/x")],
+    )
+    assert await login_form.frame_count(tab) == 2
+    assert await login_form.frame_count(FakeTab()) == 0
+
+
+# ------------------------------------------- reaching it through its session
+
+
+async def test_a_command_for_a_remote_frame_goes_in_that_frames_session(monkeypatch):
+    tab = FakeTab(targets=[_target("iframe", "T1", "MAIN", FRAME)])
+    await login_form._frame_ids(tab)
+    worlds = []
+
+    async def frame_world(_tab, frame, session=None):
+        worlds.append((str(frame), session))
+        return cdp.runtime.ExecutionContextId(7)
+
+    monkeypatch.setattr(login_form.page_natives, "frame_world", frame_world)
+    tab.sent.clear()
+
+    async def send(command, sessionId=None):  # noqa: N803  PERMANENT(nodriver's own keyword)
+        method, _params = _command(command)
+        tab.sent.append((method, sessionId))
+        return SimpleNamespace(value={"password": True}), None
+
+    tab.send = send
+    answer = await login_form._evaluate(tab, "T1", "1", by_value=True)
+    assert answer.value == {"password": True}
+    assert worlds == [("T1", "S-T1")]
+    assert tab.sent == [("Runtime.evaluate", "S-T1")]
+    tab.sent.clear()
+    await login_form._evaluate(tab, "MAIN", "1", by_value=True)
+    assert tab.sent == [("Runtime.evaluate", None)]  # the page's own frame: no session
+
+
+async def test_a_session_that_died_reads_as_a_frame_that_is_absent(monkeypatch):
+    tab = FakeTab(targets=[_target("iframe", "T1", "MAIN", FRAME)])
+    await login_form._frame_ids(tab)
+    tab.dead.add("S-T1")
+
+    async def frame_world(_tab, _frame, _session=None):
+        return cdp.runtime.ExecutionContextId(7)
+
+    monkeypatch.setattr(login_form.page_natives, "frame_world", frame_world)
+    assert await login_form._evaluate(tab, "T1", "1", by_value=True) is None
+
+
+async def test_a_remote_field_focuses_and_compares_in_its_own_session():
+    sent = []
+
+    class Tab:
+        async def send(self, command, sessionId=None):  # noqa: N803  PERMANENT(nodriver's own keyword)
+            method, params = _command(command)
+            sent.append((method, params["objectId"], params.get("functionDeclaration")))
+            assert sessionId == "S-1"
+            return SimpleNamespace(value=True), None
+
+    field = login_form.RemoteField(Tab(), "S-1", cdp.runtime.RemoteObjectId("OBJ"))
+
+    class FocusTab(Tab):
+        async def send(self, command, sessionId=None):  # noqa: N803  PERMANENT(nodriver's own keyword)
+            method, params = _command(command)
+            sent.append((method, params["objectId"], None))
+            assert sessionId == "S-1"
+
+    await login_form.RemoteField(
+        FocusTab(), "S-1", cdp.runtime.RemoteObjectId("OBJ")
+    ).focus()
+    assert await field.apply("(e) => e.value.length === 3") is True
+    assert sent == [
+        ("DOM.focus", "OBJ", None),  # not the page's own focus(): see RemoteField.focus
+        (
+            "Runtime.callFunctionOn",
+            "OBJ",
+            "function() { return ((e) => e.value.length === 3)(this); }",
+        ),
+    ]
+    assert await login_form.holds(field, 3) is True
+
+
+async def test_clearing_detaches_what_was_attached_to(monkeypatch):
+    tab = FakeTab(targets=[_target("iframe", "T1", "MAIN", FRAME)])
+    await login_form._frame_ids(tab)
+
+    async def evaluate(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(login_form, "_evaluate", evaluate)
+    await login_form.clear_passwords(tab)
+    assert ("Target.detachFromTarget", None) in tab.sent
+    assert login_form.session_of(tab, "T1") is None
+
+
+# ------------------------------------- a form in a frame the login does not allow
+
+
+def _page(monkeypatch, frame_url, *, kind="password", in_frame=True, remote=False):
+    """A tab on TOP with a form in a frame at ``frame_url`` (or in the page)."""
+    tree = SimpleNamespace(
+        frame=SimpleNamespace(id_="MAIN", url=TOP),
+        child_frames=(
+            []
+            if remote
+            else [
+                SimpleNamespace(
+                    frame=SimpleNamespace(id_="CHILD", url=frame_url), child_frames=None
+                )
+            ]
+        ),
+    )
+
+    class Tab:
+        async def send(self, _command):
+            return tree
+
+    async def find_field(_tab, wanted):
+        assert wanted == kind
+        return object(), ("CHILD" if in_frame else "MAIN")
+
+    async def remote_url(_tab, _frame):
+        return frame_url
+
+    monkeypatch.setattr(login_form, "find_field", find_field)
+    monkeypatch.setattr(login_form, "remote_frame_url", remote_url)
+    return Tab()
+
+
+STATE = {"username": False, "password": True, "otp": False}
+ENTRY = {"login_url": TOP, "hosts": HOSTS, "site": "example.com"}
+
+
+async def test_a_form_in_a_frame_on_a_host_not_allowed_says_so_and_how_to_allow_it(
+    monkeypatch,
+):
+    login_flow._LABEL.set("newegg")
+    tab = _page(monkeypatch, FRAME)
+    outcome, detail = await login_flow._framed_elsewhere(tab, ENTRY, HOSTS, STATE)
+    assert outcome == "needs_user"
+    assert "the sign-in form is in a frame on secure.example.com" in detail
+    assert "which this login does not allow" in detail
+    assert "nothing was typed" in detail
+    assert (
+        "`stealthy login edit newegg --host partner.example.com "
+        "--host secure.example.com`"
+    ) in detail
+    assert HOSTS == ["partner.example.com"]  # nothing was widened
+
+
+async def test_a_frame_of_another_process_is_judged_by_its_targets_url(monkeypatch):
+    login_flow._LABEL.set("newegg")
+    tab = _page(monkeypatch, FRAME, remote=True)
+    outcome, detail = await login_flow._framed_elsewhere(tab, ENTRY, HOSTS, STATE)
+    assert outcome == "needs_user"
+    assert "a frame on secure.example.com" in detail
+
+
+async def test_the_command_names_every_host_because_host_replaces_them(monkeypatch):
+    login_flow._LABEL.set("work")
+    two = ["a.example.com", "partner.example.com"]
+    tab = _page(monkeypatch, FRAME)
+    _outcome, detail = await login_flow._framed_elsewhere(
+        tab, {**ENTRY, "hosts": two}, [*two], STATE
+    )
+    assert "stealthy login edit work --host a.example.com " in detail
+    assert detail.endswith("--host secure.example.com`")
+    assert "--host partner.example.com" in detail
+
+
+async def test_a_login_with_no_sign_in_page_is_given_the_page_it_is_on(monkeypatch):
+    login_flow._LABEL.set("shop")
+    tab = _page(monkeypatch, FRAME)
+    site_only = {"site": "example.com", "login_url": None}
+    hosts = login_flow.vault_site.SiteHosts("example.com")
+    _outcome, detail = await login_flow._framed_elsewhere(tab, site_only, hosts, STATE)
+    # an entry with no login URL has no host list to edit: it is given the page
+    assert detail.endswith(
+        f'`stealthy login edit shop --login-url "{TOP}" '
+        "--host partner.example.com --host secure.example.com`"
+    )
+
+
+async def test_the_label_is_a_placeholder_when_none_is_known(monkeypatch):
+    login_flow._LABEL.set("")
+    tab = _page(monkeypatch, FRAME)
+    _outcome, detail = await login_flow._framed_elsewhere(tab, ENTRY, HOSTS, STATE)
+    assert "stealthy login edit LABEL --host" in detail
+
+
+@pytest.mark.parametrize(
+    ("why", "frame_url", "in_frame", "hosts"),
+    [
+        ("the form is in the page itself", FRAME, False, HOSTS),
+        ("the frame's host is allowed", "https://partner.example.com/f", True, HOSTS),
+        ("the page itself is not allowed", FRAME, True, ["elsewhere.example.org"]),
+        (
+            "adding the host would not help: http",
+            "http://secure.example.com/f",
+            True,
+            HOSTS,
+        ),
+        (
+            "adding the host would not help: a port",
+            "https://secure.example.com:8443/f",
+            True,
+            HOSTS,
+        ),
+        ("a frame with no host", "about:blank", True, HOSTS),
+    ],
+)
+async def test_everything_else_is_left_to_the_type_time_gate(
+    monkeypatch, why, frame_url, in_frame, hosts
+):
+    tab = _page(monkeypatch, frame_url, in_frame=in_frame)
+    assert await login_flow._framed_elsewhere(tab, ENTRY, hosts, STATE) is None, why
+
+
+async def test_nothing_is_looked_for_when_no_field_will_be_typed(monkeypatch):
+    async def never(*_args):
+        raise AssertionError("looked for a field")
+
+    monkeypatch.setattr(login_form, "find_field", never)
+    none = {"username": False, "password": False, "otp": True}
+    assert await login_flow._framed_elsewhere(object(), ENTRY, HOSTS, none) is None
+
+
+async def test_the_username_step_is_the_field_asked_for_first(monkeypatch):
+    tab = _page(monkeypatch, FRAME, kind="username")
+    state = {"username": True, "password": False, "otp": False}
+    outcome, detail = await login_flow._framed_elsewhere(tab, ENTRY, HOSTS, state)
+    assert outcome == "needs_user"
+    assert "secure.example.com" in detail
+
+
+async def test_the_login_stops_there_and_types_nothing(monkeypatch):
+    typed = []
+
+    async def found(_tab, _entry, _hosts):
+        return login_flow.login_discover.Found(STATE, TOP, TOP)
+
+    async def framed(_tab, _entry, _hosts, _state):
+        return ("needs_user", "the sign-in form is in a frame on secure.example.com")
+
+    async def type_into(*_args):
+        typed.append(1)
+        return True
+
+    monkeypatch.setattr(login_flow, "_find_form", found)
+    monkeypatch.setattr(login_flow, "_framed_elsewhere", framed)
+    monkeypatch.setattr(login_flow, "_type_into", type_into)
+    entry = {**ENTRY, "username": "u", "password": "p"}
+    outcome, detail = await login_flow._sealed_login(None, entry)
+    assert outcome == "needs_user"
+    assert "secure.example.com" in detail
+    assert typed == []
+
+
+# ----------------------------------------------- the confirmation, for a frame
+
+
+class _Revisit:
+    def __init__(self):
+        self.url = None
+
+    async def send(self, command):
+        self.url = next(command)["params"]["url"]
+        command.close()
+        return ("frame", "loader", None)
+
+
+def _revisit(monkeypatch, state, url, frames):
+    async def wait_for(_tab, _seconds, _ready, _hosts=None):
+        return state, url
+
+    async def count(_tab):
+        return frames
+
+    monkeypatch.setattr(login_flow, "_wait_for", wait_for)
+    monkeypatch.setattr(login_form, "frame_count", count)
+
+
+NO_FORM = dict.fromkeys(login_form.PROBE_KEYS, False)
+
+
+async def test_a_login_page_that_stays_put_with_empty_frames_says_so(monkeypatch):
+    _revisit(monkeypatch, NO_FORM, TOP, frames=1)
+    outcome, detail = await login_flow._confirm(_Revisit(), HOSTS, TOP)
+    assert outcome == "needs_user"
+    assert "stays put; 1 frame(s) on it show no form yet" in detail
+
+
+async def test_a_login_page_that_stays_put_with_no_frames_does_not_mention_any(
+    monkeypatch,
+):
+    _revisit(monkeypatch, NO_FORM, TOP, frames=0)
+    outcome, detail = await login_flow._confirm(_Revisit(), HOSTS, TOP)
+    assert outcome == "needs_user"
+    assert "frame" not in detail
+    assert "(it offers its form, or stays put)" in detail
+
+
+async def test_a_form_that_is_back_in_a_frame_is_needs_user_not_logged_in(
+    monkeypatch,
+):
+    """The probe covers the frames, so a form that sits in an iframe is seen."""
+    _revisit(monkeypatch, {**NO_FORM, "username": True}, TOP, frames=1)
+    outcome, detail = await login_flow._confirm(_Revisit(), HOSTS, TOP)
+    assert outcome == "needs_user"
+    assert "offers its form" in detail
+
+
+async def test_a_login_page_that_sends_us_on_is_logged_in_whatever_its_frames(
+    monkeypatch,
+):
+    _revisit(monkeypatch, NO_FORM, "https://partner.example.com/dashboard", frames=1)
+    outcome, _detail = await login_flow._confirm(_Revisit(), HOSTS, TOP)
+    assert outcome == "logged_in"
+
+
+# ------------------------------------------------ the gate at typing time
+
+
+async def test_a_frame_of_another_process_is_gated_by_its_targets_url(monkeypatch):
+    """``_type_into`` reads a frame's URL from the tree and, for one the tree does not
+    hold, from its target: a host that is not allowed is refused whichever it is."""
+    from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
+
+    tree = SimpleNamespace(
+        frame=SimpleNamespace(id_="MAIN", url=TOP), child_frames=None
+    )
+
+    class Tab:
+        browser = object()
+
+        async def send(self, _command):
+            return tree
+
+    async def clean(_browser):
+        return None
+
+    async def find_field(_tab, _kind):
+        return object(), "T1"
+
+    async def remote_url(_tab, _frame):
+        return "https://evil.example.org/x"
+
+    monkeypatch.setattr(login_flow.debug_port_guard, "verify_clean", clean)
+    monkeypatch.setattr(login_form, "find_field", find_field)
+    monkeypatch.setattr(login_form, "remote_frame_url", remote_url)
+    with pytest.raises(ToolError) as caught:
+        await login_flow._type_into(Tab(), "password", "secret-not-typed", HOSTS)
+    assert "not on a host" in str(caught.value)
+    assert "secret-not-typed" not in str(caught.value)

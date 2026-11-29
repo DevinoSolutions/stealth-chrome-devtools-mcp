@@ -55,6 +55,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_discover,
     login_evidence,
     login_form,
+    login_frames,
     login_seal,
     secret_registry,
     tab_open,
@@ -184,6 +185,11 @@ _FORM_HOST: contextvars.ContextVar[str] = contextvars.ContextVar(
 )
 
 
+#: The label of the login being run, for the one command a person is told to type
+#: (:func:`_framed_elsewhere`); empty outside a run.
+_LABEL: contextvars.ContextVar[str] = contextvars.ContextVar("login_label", default="")
+
+
 class LoginTimedOutError(ToolError):
     """The login ran out of :data:`LOGIN_BUDGET_S`. Audited as ``timed_out``."""
 
@@ -226,6 +232,7 @@ async def _run(
     except KeyError:
         raise ToolError(f"there is no stored login named {label!r}") from None
     _FORM_HOST.set("")
+    _LABEL.set(label)
     if entry["kind"] == "provider":
         return await _provider(browser_manager, instance_id, label, caller, entry)
     if entry.get("frozen"):
@@ -687,6 +694,8 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
     state, _url, form_url, home = found
     if state["otp"] and not (state["username"] or state["password"]):
         return _TOTP
+    if refusal := await _framed_elsewhere(tab, entry, hosts, state):
+        return refusal
     if state["username"]:
         if not await _type_into(tab, "username", entry["username"], hosts):
             return "needs_user", "the username field did not take all of the typed text"
@@ -698,6 +707,24 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
 
 
 _TOTP = ("needs_totp", "a one-time code is being asked for")
+
+
+async def _url_in(tab: Tab, tree: cdp.page.FrameTree, frame_id: str | None) -> str:
+    """The URL the browser reports for ``frame_id`` (the top frame when ``None``): its
+    place in the tab's frame tree, or, for a frame another process serves, its own
+    target (never page script)."""
+    return _frame_url(tree, frame_id) or (
+        await login_form.remote_frame_url(tab, frame_id) if frame_id else ""
+    )
+
+
+async def _framed_elsewhere(
+    tab: Tab, entry: dict[str, object], hosts: list[str], state: dict[str, bool]
+) -> tuple[str, str] | None:
+    """:func:`login_frames.framed_elsewhere` with this module's gate and label."""
+    return await login_frames.framed_elsewhere(
+        tab, entry, hosts, state, _LABEL.get(), _url_in, origin_allowed, _land
+    )
 
 
 def _has_form(state: dict[str, bool], _url: str) -> bool:
@@ -808,9 +835,9 @@ async def _type_into(tab: Tab, kind: str, text: object, hosts: list[str]) -> boo
     element, frame_id = found
     tree = await tab.send(cdp.page.get_frame_tree())
     _land(hosts, _frame_url(tree, None))
-    if not origin_allowed(_frame_url(tree, frame_id), hosts) or not origin_allowed(
-        _frame_url(tree, None), hosts
-    ):
+    if not origin_allowed(
+        await _url_in(tab, tree, frame_id), hosts
+    ) or not origin_allowed(_frame_url(tree, None), hosts):
         raise ToolError(_GENERIC_ORIGIN_REFUSAL)
     action = await login_form.form_action(tab, kind, frame_id)
     if action is not None and not origin_allowed(action, hosts):
@@ -959,9 +986,12 @@ async def _confirm(tab: Tab, hosts: list[str], login_url: str) -> tuple[str, str
         hosts,
     )
     if _has_form(state, url) or not _moved_on(url, hosts, login_url):
+        frames = await login_form.frame_count(tab)
         return (
             "needs_user",
             "a cookie was set, but the login page still does not show a signed-in "
-            "session (it offers its form, or stays put); look at it",
+            "session (it offers its form, or stays put"
+            + (f"; {frames} frame(s) on it show no form yet" if frames else "")
+            + "); look at it",
         )
     return "logged_in", "signed in (a session cookie, and the login page sent us on)"

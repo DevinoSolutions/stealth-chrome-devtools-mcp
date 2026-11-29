@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from stealth_chrome_devtools_mcp.embedded import login_evidence, login_flow
+from stealth_chrome_devtools_mcp.embedded import login_evidence, login_flow, login_form
 
 HOSTS = ["accounts.example.com"]
 LOGIN_URL = "https://accounts.example.com/login"
@@ -35,6 +35,16 @@ USERNAME = {**NO_FORM, "username": True}
 NO_MARKS = frozenset()
 SESSION = frozenset({("sid", "accounts.example.com", "/", "0123456789abcdef")})
 CSRF = frozenset({("csrf", "accounts.example.com", "/", "aaaaaaaaaaaaaaaa")})
+
+
+@pytest.fixture(autouse=True)
+def _no_frames(monkeypatch):
+    """These tests have no tab to count frames on: a page with none."""
+
+    async def count(_tab):
+        return 0
+
+    monkeypatch.setattr(login_form, "frame_count", count)
 
 
 @pytest.fixture(autouse=True)
