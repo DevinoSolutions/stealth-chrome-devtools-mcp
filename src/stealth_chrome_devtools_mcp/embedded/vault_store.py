@@ -82,6 +82,8 @@ _LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _HOST_RE = vault_site.HOST_RE
 _KINDS = ("password", "provider")
 _AUDIT_KEYS = ("label", "instance", "caller", "outcome")
+#: The longest sentence an audit line keeps of what a login said.
+_DETAIL_CAP = 600
 
 _logger = logging.getLogger("stealth.vault_store")
 _lock = threading.RLock()
@@ -471,6 +473,17 @@ def add_entry(label: str, entry: Entry) -> int:
     return count
 
 
+def _audit_facts(facts: dict[str, str] | None) -> dict[str, str]:
+    """The login's ``cause``, ``next`` command and ``detail`` sentence for the audit
+    line (only those three keys, as text, the sentence cut to 600 characters)."""
+    given = facts or {}
+    return {
+        key: str(given[key])[:_DETAIL_CAP]
+        for key in ("cause", "next", "detail")
+        if given.get(key)
+    }
+
+
 def audit(  # noqa: PLR0913  PERMANENT(the audit line's fields are its signature; callers pass them by keyword)
     label: str,
     instance_id: str,
@@ -478,6 +491,7 @@ def audit(  # noqa: PLR0913  PERMANENT(the audit line's fields are its signature
     outcome: str,
     host: str | None = None,
     trace: list[dict[str, object]] | None = None,
+    facts: dict[str, str] | None = None,
 ) -> None:
     """Append one line to the audit log: time, label, instance, caller, outcome, the
     ``host`` a sign-in form was found on when a walk of the site found it, and the
@@ -491,6 +505,7 @@ def audit(  # noqa: PLR0913  PERMANENT(the audit line's fields are its signature
         **dict(zip(_AUDIT_KEYS, (label, instance_id, caller, outcome), strict=True)),
         **({"host": host} if host else {}),
         **({"trace": trace} if trace else {}),
+        **_audit_facts(facts),
     }
     line = secret_registry.redact(json.dumps(record, separators=(",", ":"))) + "\n"
     try:

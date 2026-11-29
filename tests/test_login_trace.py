@@ -360,14 +360,21 @@ async def test_every_outcome_carries_a_trace_that_ends_with_it(
     assert kwargs["trace"] == trace
 
 
-async def test_a_needs_user_says_where_the_steps_are_unless_it_names_a_command(
-    scripted,
-):
-    script, run, _audits, _entry = scripted
+async def test_a_needs_user_names_its_cause_and_its_command(scripted):
+    script, run, audits, _entry = scripted
     script("needs_user", "the page gave no clear answer")
-    assert "stealthy login audit --last" in (await run())["detail"]
+    result = await run()
+    assert result["cause"] == "not_confirmed"
+    assert result["next"] == "`stealthy login try work --watch`"
+    assert result["detail"].endswith("; next: `stealthy login try work --watch`")
+    # a command the sentence already names is kept, and nothing is added after it
     script("needs_user", "no form; run `stealthy login edit work --host x`")
-    assert "audit --last" not in (await run())["detail"]
+    again = await run()
+    assert again["detail"] == "no form; run `stealthy login edit work --host x`"
+    assert again["next"] == "`stealthy login edit work --host x`"
+    # and the audit line keeps the cause, the command and the sentence
+    facts = audits[-1][1]["facts"]
+    assert facts["cause"] == again["cause"] and facts["next"] == again["next"]
 
 
 async def test_a_refusal_ends_with_the_trace_as_one_line(scripted):
@@ -377,7 +384,8 @@ async def test_a_refusal_ends_with_the_trace_as_one_line(scripted):
         await run()
     message = str(caught.value)
     assert message.startswith(
-        "the page is not on a host this login may be used on [trace: "
+        "the page is not on a host this login may be used on; next: "
+        "`stealthy login why work` [trace: "
     )
     assert message.endswith(
         "opening its tab @ https://accounts.example.test/in; "

@@ -1,0 +1,133 @@
+"""WHY a login ended as it did, in a small closed set of named causes, and the one
+thing to do about it (T-22231).
+
+Every outcome of ``login`` that is not a sign-in, and every refusal, is one of
+:data:`CAUSES`, each with a plain sentence and, where a person or an agent can act,
+the exact command (:func:`fix`). The detail text of a result may already carry its own
+command (a gate refusal names the ``stealthy login edit LABEL --host ...`` that would
+allow it); that one is kept, because it knows the host. The rest take the command of
+their cause, so no answer ends at "was not found" and leaves the reader to guess.
+
+The cause is read from the outcome and the sentence the login already says, in one
+table (:data:`_RULES`, first match wins), not from a second set of flags beside each
+``return`` in ``login_flow``: a new sentence that matches no rule is ``other``, whose
+fix still tells the person where to look (``stealthy login why LABEL``). The rules are
+pinned in ``tests/test_login_cause.py`` against the sentences the real flows produce.
+
+A leaf: no import of the login modules, no secret, no page text.
+"""
+
+from __future__ import annotations
+
+import re
+
+#: cause -> what happened, in a plain sentence (``stealthy login why`` prints it).
+CAUSES: dict[str, str] = {
+    "signed_in": "the login signed in",
+    "unknown_login": "no stored login has that label",
+    "vault_locked": "the vault is locked, so no login can be used",
+    "frozen": "this login was rejected earlier and is frozen, so it is not retried",
+    "page_unreachable": "the sign-in page could not be loaded",
+    "no_form": "no sign-in form was found on the page",
+    "host_not_allowed": "the form, or where it sends the password, is on a host this "
+    "login does not allow, so nothing was typed",
+    "typing_failed": "a field did not take the typed text, so nothing was submitted",
+    "no_password_step": "the page did not ask for a password after the username",
+    "code_needed": "the site asked for a one-time code",
+    "password_rejected": "the site refused the password (the login is frozen)",
+    "not_confirmed": "the password was submitted but the page gave no clear sign of a "
+    "signed-in session",
+    "timed_out": "the login ran out of its time and was stopped",
+    "browser_not_ready": "the browser could not be used safely for a vault login",
+    "other": "the login stopped for a reason this list does not name",
+}
+
+#: Said when no command of the detail's own and none of the cause's applies.
+_WHY = "`stealthy login why {label}`"
+_WATCH = "`stealthy login try {label} --watch`"
+
+#: cause -> the command that deals with it (``{label}`` is the login's label).
+_FIX: dict[str, str] = {
+    "unknown_login": "`stealthy login list`",
+    "vault_locked": "`stealthy login unlock`",
+    "frozen": "`stealthy login edit {label}`",
+    "page_unreachable": "`stealthy login edit {label} --login-url https://...`",
+    "no_form": "`stealthy login edit {label} --login-url https://...`",
+    "typing_failed": _WATCH,
+    "no_password_step": _WATCH,
+    "code_needed": _WATCH,
+    "password_rejected": "`stealthy login edit {label}`",
+    "not_confirmed": _WATCH,
+    "timed_out": _WATCH,
+    "browser_not_ready": _WHY,
+    "other": _WHY,
+}
+
+# Each rule: (cause, outcome or None, a phrase of the sentence or None). First wins.
+_RULES: tuple[tuple[str, str | None, str | None], ...] = (
+    ("signed_in", "logged_in", None),
+    ("signed_in", "already_logged_in", None),
+    ("signed_in", "use_provider", None),
+    ("password_rejected", "rejected", None),
+    ("code_needed", "needs_totp", None),
+    ("timed_out", "timed_out", None),
+    ("vault_locked", "locked", None),
+    ("unknown_login", None, "no stored login named"),
+    ("frozen", None, "is frozen so it is not retried"),
+    ("host_not_allowed", None, "does not allow"),
+    ("host_not_allowed", None, "not on a host this login may be used on"),
+    ("page_unreachable", None, "could not be loaded"),
+    ("no_form", None, "no sign-in form was found"),
+    ("no_form", None, "no username or password field was found"),
+    ("typing_failed", None, "did not take"),
+    ("typing_failed", None, "went away before it could be typed into"),
+    ("no_password_step", None, "did not ask for a password"),
+    ("not_confirmed", None, "a cookie was set"),
+    ("not_confirmed", None, "gave no sign of a session"),
+    ("not_confirmed", None, "went back to its first step"),
+    ("not_confirmed", None, "gave no clear answer"),
+    ("browser_not_ready", "refused", "browser"),
+    ("browser_not_ready", "refused", "DevTools"),
+)
+
+_COMMAND = re.compile(r"`(stealthy [^`]+)`")
+
+
+def of(outcome: str, detail: str) -> str:
+    """The cause of a login that ended as ``outcome`` with ``detail``."""
+    for cause, wants, phrase in _RULES:
+        if (wants is None or wants == outcome) and (phrase is None or phrase in detail):
+            return cause
+    return "other"
+
+
+def command_in(detail: str) -> str:
+    """The first ``stealthy ...`` command the detail already names, in backticks."""
+    found = _COMMAND.search(detail)
+    return f"`{found.group(1)}`" if found else ""
+
+
+def fix(cause: str, label: str, detail: str = "") -> str:
+    """The command to run for ``cause``: the one the detail names, else the cause's
+    own; empty for a login that signed in."""
+    if cause == "signed_in":
+        return ""
+    return command_in(detail) or _FIX.get(cause, _WHY).format(label=label or "LABEL")
+
+
+def tail(cause: str, label: str, detail: str) -> str:
+    """What to add to a detail so it ends with its fix: nothing when it already names
+    a command, else ``"; next: `...`"``."""
+    if cause == "signed_in" or command_in(detail):
+        return ""
+    return f"; next: {fix(cause, label)}"
+
+
+def attach(result: dict[str, object], label: str) -> None:
+    """Give a ``login`` result its ``cause`` and ``next`` (and a detail that ends with
+    a command when it had none). A ``signed_in`` result carries an empty ``next``."""
+    outcome, detail = str(result.get("outcome", "")), str(result.get("detail", ""))
+    cause = of(outcome, detail)
+    result["detail"] = detail + tail(cause, label, detail)
+    result["cause"] = cause
+    result["next"] = fix(cause, label, detail)
