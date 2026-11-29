@@ -80,3 +80,48 @@ async def framed_elsewhere(  # noqa: PLR0913  PERMANENT(the caller's gate, label
         f"the sign-in form is in a frame on {host}, which this login does not "
         f"allow, so nothing was typed; a person can allow it with `{command}`",
     )
+
+
+def _counts(found: object) -> str:
+    return ", ".join(
+        f"{count} {name}"
+        for name, count in sorted(found.items())  # type: ignore[attr-defined]
+    )
+
+
+def _describe(
+    frame: login_form.FrameSurvey,
+    hosts: list[str],
+    allowed: Callable[[str, list[str]], bool],
+) -> str:
+    host = urllib.parse.urlsplit(frame.url).hostname or "no host"
+    where = f"{'the page' if frame.top else 'a frame'} on {host}"
+    if not frame.top and not allowed(frame.url, hosts):
+        where += " (a host this login does not allow)"
+    answer = frame.answer or {}
+    if not frame.world:
+        return f"{where}: it could not be read"
+    if "error" in answer:
+        return f"{where}: reading it failed ({answer['error']})"
+    usable, hidden = answer.get("usable") or {}, answer.get("hidden") or {}
+    text = f"{where}: {answer.get('total', 0)} input(s)"
+    if usable:
+        text += f"; usable: {_counts(usable)}"
+    if hidden:
+        text += f"; not usable: {_counts(hidden)}"
+    return text
+
+
+async def no_field(
+    tab: Tab, hosts: list[str], allowed: Callable[[str, list[str]], bool]
+) -> str:
+    """The detail of "no form was found": the sentence, then (looked at: ...) what the
+    page and its frames held (a host and counts only, never a value, a name or an id).
+    The sentence alone when the tab cannot say."""
+    sentence = "no username or password field was found on the page"
+    try:
+        frames = await login_form.survey(tab)
+    except Exception:  # noqa: BLE001  PERMANENT(a diagnostic never replaces the answer it explains)
+        return sentence
+    seen = "; ".join(_describe(frame, hosts, allowed) for frame in frames)
+    return f"{sentence} (looked at: {seen})"

@@ -50,7 +50,7 @@ import asyncio
 import contextlib
 import json
 import re
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 from nodriver import cdp
 from nodriver.core import element as nodriver_element
@@ -84,10 +84,18 @@ PROBE_KEYS = (
 #: The longest :func:`wait_for_frame` waits for the page to produce a frame.
 FRAME_WAIT_S = 2.0
 
+#: The smallest box (CSS px, each way) of an input a person could use: a 1 px field is
+#: a trap, never a field.
+MIN_BOX_PX = 8
+
 #: The shared helpers every script below starts with. Everything is read through
 #: the isolated world's own prototypes, and nothing leaves the page except booleans
 #: and (for :func:`find_field`) one node reference.
-_LIB_JS = """
+_LIB_JS = (
+    "const MIN_BOX = "
+    + str(MIN_BOX_PX)
+    + ";"
+    + """
 const visible = (el) => {
     if (el.disabled) return false;
     if (el.getClientRects().length === 0) return false;
@@ -96,7 +104,65 @@ const visible = (el) => {
     const style = getComputedStyle(el);
     return style.display !== 'none' && style.visibility !== 'hidden';
 };
-const inputs = Array.from(document.querySelectorAll('input')).filter(visible);
+// Why a person could NOT use this input, or '' when one could (T-22231). A fraud
+// vendor plants inputs a bot fills and a person never sees (a password box off the
+// screen, at opacity 0, clipped to a point, behind another element): typing the real
+// password into one flags the account and hands the password to the vendor. So an
+// input counts only when it has a real box, is not hidden by any ancestor, can be
+// scrolled into view and is not covered (the point at its centre hits it, a part of
+// it or its label).
+const why = (el) => {
+    if (el.disabled) return 'disabled';
+    if (el.getClientRects().length === 0) return 'no-box';
+    const box = el.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return 'no-box';
+    const own = getComputedStyle(el);
+    if (own.display === 'none') return 'display';
+    if (own.visibility !== 'visible') return 'visibility';
+    if (box.width < MIN_BOX || box.height < MIN_BOX) return 'tiny';
+    if (el.getAttribute('tabindex') === '-1') return 'tabindex';
+    let [left, top, right, bottom] = [box.left, box.top, box.right, box.bottom];
+    let fixed = false;
+    for (let up = el; up; up = up.parentElement) {
+        const style = up === el ? own : getComputedStyle(up);
+        if (up.getAttribute('aria-hidden') === 'true' || up.inert) return 'aria-hidden';
+        if (parseFloat(style.opacity) < 0.05) return 'opacity';
+        if (style.position === 'fixed') fixed = true;
+        if (/rect\\(\\s*0(px)?[ ,]+0(px)?[ ,]+0(px)?[ ,]+0(px)?\\s*\\)/.test(style.clip)
+            || /inset\\(\\s*(5\\d|[6-9]\\d|100)(\\.\\d+)?%/.test(style.clipPath)) {
+            return 'clipped';
+        }
+        const edge = up === document.body || up === document.documentElement;
+        const clipX = style.overflowX !== 'visible';
+        const clipY = style.overflowY !== 'visible';
+        if (!edge && up !== el && (clipX || clipY)) {
+            const at = up.getBoundingClientRect();
+            if (clipX) {
+                left = Math.max(left, at.left);
+                right = Math.min(right, at.right);
+            }
+            if (clipY) {
+                top = Math.max(top, at.top);
+                bottom = Math.min(bottom, at.bottom);
+            }
+        }
+    }
+    if (right - left < MIN_BOX || bottom - top < MIN_BOX) return 'clipped';
+    const [dx, dy] = fixed ? [0, 0] : [scrollX, scrollY];
+    if (right + dx <= 0 || bottom + dy <= 0) return 'offscreen';
+    if (fixed && (left >= innerWidth || top >= innerHeight)) return 'offscreen';
+    const [x, y] = [(left + right) / 2, (top + bottom) / 2];
+    if (x >= 0 && y >= 0 && x < innerWidth && y < innerHeight) {
+        const hit = document.elementFromPoint(x, y);
+        if (hit && hit !== el && !el.contains(hit)
+            && !Array.from(el.labels || []).some((label) => label.contains(hit))) {
+            return 'covered';
+        }
+    }
+    return '';
+};
+const allInputs = Array.from(document.querySelectorAll('input'));
+const inputs = allInputs.filter((el) => why(el) === '');
 const autocomplete = (el) => (el.getAttribute('autocomplete') || '').toLowerCase();
 const says = (el, token) => autocomplete(el).split(/\\s+/).includes(token);
 const isOtp = (el) => {
@@ -104,7 +170,14 @@ const isOtp = (el) => {
     const mode = (el.getAttribute('inputmode') || '').toLowerCase();
     return mode === 'numeric' && el.maxLength > 0 && el.maxLength <= 8;
 };
-const passwords = inputs.filter((el) => el.type === 'password');
+// Of several usable password fields the likelier real one first: one the page says
+// is the current password, then one whose form has a submit button a person can see.
+const submits = (el) => !!el.form && Array.from(el.form.querySelectorAll(
+    'button:not([type]), button[type=submit], input[type=submit], input[type=image]'
+)).some(visible);
+const passwords = inputs.filter((el) => el.type === 'password').sort((a, b) =>
+    (says(b, 'current-password') - says(a, 'current-password'))
+    || (submits(b) - submits(a)));
 const otps = inputs.filter((el) => el.type !== 'password' && isOtp(el));
 const textual = (el) => ['text', 'email', 'tel', 'search', ''].includes(el.type);
 const named = (el) => /(^|\\s)(username|email)(\\s|$)/.test(autocomplete(el))
@@ -131,6 +204,7 @@ const usernames = () => {
     return before.length ? [before[before.length - 1]] : [];
 };
 """
+)
 
 #: Answers ``{"username", "password", "otp", "password_has_value", "error",
 #: "password_new", "password_multi", "username_hinted"}``, all booleans. The last
@@ -154,6 +228,28 @@ PROBE_JS = (
         ),
     };
 })()"""
+)
+
+#: What the inputs of one document are, for a person who needs to know why none was
+#: used: ``{"total", "usable": {kind: n}, "hidden": {reason: n}}`` (never a value, a
+#: name or an id), or ``{"error": name}`` when the script itself failed.
+_SURVEY_JS = (
+    "(() => { try {"
+    + _LIB_JS
+    + """
+    const out = {total: 0, usable: {}, hidden: {}};
+    for (const el of allInputs) {
+        if (el.type === 'hidden') continue;
+        out.total += 1;
+        const reason = why(el);
+        const kind = el.type === 'password' ? 'password'
+            : el.type === 'email' ? 'email' : textual(el) ? 'text' : 'other';
+        const bucket = reason === '' ? out.usable : out.hidden;
+        const key = reason === '' ? kind : reason;
+        bucket[key] = (bucket[key] || 0) + 1;
+    }
+    return out;
+} catch (e) { return {error: String(e && e.name || 'error')}; } })()"""
 )
 
 #: Sets every password input to ``''`` (visible or not), answers how many it found.
@@ -434,6 +530,41 @@ async def probe(tab: Tab, frame_id: str | None = None) -> dict[str, bool]:
     return answer
 
 
+class FrameSurvey(NamedTuple):
+    """What one frame held when no form was found: ``url`` (the browser's, never page
+    script), ``top`` (the page itself, not a child frame), ``world`` (whether it could
+    be read at all) and ``answer`` (:data:`_SURVEY_JS`'s, ``None`` without a world)."""
+
+    url: str
+    top: bool
+    world: bool
+    answer: dict[str, object] | None
+
+
+async def survey(tab: Tab) -> list[FrameSurvey]:
+    """The top document and its direct child frames, each with what its inputs were
+    (:data:`_SURVEY_JS`): the answer to "why was no form found"."""
+    tree = await tab.send(cdp.page.get_frame_tree())
+    urls = {str(tree.frame.id_): str(tree.frame.url or "")}
+    for child in tree.child_frames or []:
+        urls[str(child.frame.id_)] = str(child.frame.url or "")
+    found = []
+    for frame in await _frame_ids(tab):
+        name = str(frame)
+        url = urls.get(name) or await remote_frame_url(tab, name)
+        result = await _evaluate(tab, frame, _SURVEY_JS, by_value=True)
+        answer = result.value if result is not None else None
+        found.append(
+            FrameSurvey(
+                url,
+                name == str(tree.frame.id_),
+                result is not None,
+                answer if isinstance(answer, dict) else None,
+            )
+        )
+    return found
+
+
 async def find_field(tab: Tab, kind: str) -> tuple[Element, str] | None:
     """The visible ``kind`` (``"username"`` or ``"password"``) field as
     ``(element, frame_id)``, or ``None``. The top document first, then each
@@ -690,6 +821,7 @@ __all__ = [
     "KINDS",
     "PROBE_JS",
     "PROBE_KEYS",
+    "FrameSurvey",
     "RemoteField",
     "clear_passwords",
     "find_field",
@@ -702,5 +834,6 @@ __all__ = [
     "rank_links",
     "remote_frame_url",
     "session_of",
+    "survey",
     "wait_for_frame",
 ]
