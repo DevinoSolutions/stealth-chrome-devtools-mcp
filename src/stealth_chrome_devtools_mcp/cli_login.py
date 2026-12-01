@@ -420,9 +420,15 @@ def _request(method: str, path: str, body: object = None) -> tuple[int, dict]:
             f"no backend is serving this shell (state: {status})",
             hint="any `stealthy` tool call starts one",
         )
-    url = urllib.parse.urlsplit(singleton._backend_http_url(port))._replace(path=path)
+    base = singleton._backend_http_url(port)
+    url = urllib.parse.urlsplit(base)._replace(path=path)
     try:
         with httpx.Client(trust_env=False, timeout=10.0) as client:
+            who = f"the listener on port {port}"
+            if refused := backend_token.prove(client, base, who):  # before ANY secret
+                raise _NoBackendError(
+                    refused, hint="`stealthy restart` starts your own"
+                )
             reply = client.request(
                 method, url.geturl(), json=body, headers=backend_token.auth_headers()
             )
@@ -530,13 +536,16 @@ def _ask_one(
     from stealth_chrome_devtools_mcp.embedded import backend_token, singleton
 
     port = entry["port"]
-    url = urllib.parse.urlsplit(singleton._backend_http_url(port))._replace(path=path)
+    base = singleton._backend_http_url(port)
+    url = urllib.parse.urlsplit(base)._replace(path=path)
     sent: dict[str, object] = {"headers": backend_token.auth_headers()}
     if body is not None:
         sent["json"] = body
     who = f"the backend on port {port} (release {entry.get('version', '?')})"
     try:
         with httpx.Client(trust_env=False, timeout=5.0) as client:
+            if refused := backend_token.prove(client, base, who):
+                return refused
             reply = client.request(method, url.geturl(), **sent)
     except httpx.ConnectError:
         if _backend_gone(entry):
