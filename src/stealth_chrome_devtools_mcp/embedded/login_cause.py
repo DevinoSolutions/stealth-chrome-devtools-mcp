@@ -29,6 +29,8 @@ CAUSES: dict[str, str] = {
     "frozen": "this login was rejected earlier and is frozen, so it is not retried",
     "page_unreachable": "the sign-in page could not be loaded",
     "no_form": "no sign-in form was found on the page",
+    "covered_by_dialog": "a dialog (a cookie or consent banner) is open over the "
+    "sign-in form, so nothing was typed",
     "host_not_allowed": "the form, or where it sends the password, is on a host this "
     "login does not allow, so nothing was typed",
     "typing_failed": "a field did not take the typed text, so nothing was submitted",
@@ -53,6 +55,7 @@ _FIX: dict[str, str] = {
     "frozen": "`stealthy login edit {label}`",
     "page_unreachable": "`stealthy login edit {label} --login-url https://...`",
     "no_form": "`stealthy login edit {label} --login-url https://...`",
+    "covered_by_dialog": _WATCH,
     "typing_failed": _WATCH,
     "no_password_step": _WATCH,
     "code_needed": _WATCH,
@@ -74,6 +77,7 @@ _RULES: tuple[tuple[str, str | None, str | None], ...] = (
     ("vault_locked", "locked", None),
     ("unknown_login", None, "no stored login named"),
     ("frozen", None, "is frozen so it is not retried"),
+    ("covered_by_dialog", None, "a dialog is open over the page"),
     ("host_not_allowed", None, "does not allow"),
     ("host_not_allowed", None, "not on a host this login may be used on"),
     ("page_unreachable", None, "could not be loaded"),

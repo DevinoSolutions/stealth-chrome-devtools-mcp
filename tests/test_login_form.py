@@ -66,6 +66,17 @@ PAGES = {
     "/action-none": """<input id=u type=text autocomplete=username>
       <input id=p type=password>""",
     "/frame": """<h1>host</h1><iframe src="/one-step" width=400 height=200></iframe>""",
+    # react-modal: the app root is aria-hidden while a consent dialog is open over it
+    "/under-dialog": """<div id=app aria-hidden=true><form>
+      <input id=u type=email autocomplete=username>
+      <input id=p type=password autocomplete=current-password></form></div>
+      <div role=dialog aria-modal=true style="position:fixed;inset:0;background:#fff">
+      <button>Accept all</button></div>""",
+    # the same form, aria-hidden by a page with NO dialog open: stays what it was
+    "/aria-hidden-no-dialog": """<div aria-hidden=true><form>
+      <input id=u type=email><input id=p type=password></form></div>""",
+    "/frame-elsewhere": """<h1>host</h1>
+      <iframe src="@@OTHER@@/one-step" width=400 height=200></iframe>""",
     "/otp": """<form><input id=code type=text autocomplete=one-time-code></form>""",
     "/otp-numeric": """<form><input id=code type=text inputmode=numeric maxlength=6></form>""",
     "/numeric-long": """<form><input id=n type=text inputmode=numeric maxlength=20></form>""",
@@ -200,6 +211,9 @@ def site():
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             body = PAGES.get(self.path.split("?")[0])
+            if body is not None:  # a second host: this server again, by another name
+                other = f"http://localhost:{self.server.server_port}"
+                body = body.replace("@@OTHER@@", other)
             self.send_response(200 if body is not None else 404)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
@@ -260,6 +274,37 @@ async def test_probe_reads_the_form(site, tmp_path, path, expected):
         answer = await login_form.probe(tab)
     assert {k: answer[k] for k in expected} == expected
     assert answer["password_has_value"] is False
+
+
+async def test_a_form_in_a_frame_on_another_host_is_not_counted_when_asked_to(
+    site, tmp_path
+):
+    """L2: "the login form came back" must not come from a third party's frame."""
+    async with _tab_on(site, "/frame-elsewhere", tmp_path) as tab:
+        everything = await login_form.probe(tab)
+        mine = await login_form.probe(tab, allowed=lambda url: "127.0.0.1" in url)
+        anyone = await login_form.probe(tab, allowed=lambda _url: True)
+    assert everything["password"] is True
+    assert mine["password"] is False
+    assert anyone["password"] is True
+
+
+async def test_a_form_under_an_open_dialog_is_reported_as_such_and_still_not_typed(
+    site, tmp_path
+):
+    """L3, measured on live EU pages (booking.com's search box is aria-hidden under
+    its open dialog; zalando's inactive panels are aria-hidden with none): an input
+    hidden by a dialog reads ``under-dialog`` in the survey, and is still unusable."""
+    async with _tab_on(site, "/under-dialog", tmp_path) as tab:
+        (frame,) = [one for one in await login_form.survey(tab) if one.top]
+        state = await login_form.probe(tab)
+    assert frame.answer["hidden"] == {"under-dialog": 2}, frame.answer
+    assert frame.answer["usable"] == {}
+    assert state["username"] is False
+    assert state["password"] is False
+    async with _tab_on(site, "/aria-hidden-no-dialog", tmp_path) as tab:
+        (frame,) = [one for one in await login_form.survey(tab) if one.top]
+    assert frame.answer["hidden"] == {"aria-hidden": 2}, frame.answer
 
 
 async def test_a_hidden_decoy_password_field_is_ignored(site, tmp_path):

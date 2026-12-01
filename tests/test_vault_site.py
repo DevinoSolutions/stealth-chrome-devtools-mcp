@@ -295,3 +295,61 @@ def test_a_host_is_compared_in_the_form_a_url_has_it():
 def test_a_site_must_be_written_as_punycode_not_unicode():
     assert vault_site.site_problem(PUNYCODE) is None
     assert vault_site.site_problem("bücher.de") is not None
+
+
+class _Tab:
+    """A tab that only records its handlers and the commands sent."""
+
+    def __init__(self):
+        self.handlers, self.sent = [], []
+
+    def add_handler(self, _event_type, callback):
+        self.handlers.append(callback)
+
+    async def send(self, command):
+        self.sent.append(command)
+
+
+def _navigated(url, *, top=True):
+    from types import SimpleNamespace
+
+    frame = SimpleNamespace(url=url, parent_id=None if top else "parent")
+    return SimpleNamespace(frame=frame)
+
+
+async def test_a_subdomain_reached_through_an_off_site_hop_between_two_polls_is_refused():
+    """L4: the polls sample every 0.4 s, so a chain gate -> off-site -> subdomain looked
+    like gate -> subdomain. With the committed navigations in order it ends at the
+    off-site page, and the subdomain does not join."""
+    hosts = vault_site.SiteHosts("amazon.ca")
+    tab = _Tab()
+    await hosts.watch(tab)
+    (committed,) = tab.handlers
+    for url in (
+        "https://www.amazon.ca/",
+        "https://attacker.example/",
+        "https://accounts.amazon.ca/ap/signin",
+    ):
+        committed(_navigated(url))
+        hosts.land(url)  # the poll that happens to see the last page only
+    assert "accounts.amazon.ca" not in hosts
+    assert list(hosts) == ["amazon.ca", "www.amazon.ca"]
+
+
+async def test_a_subdomain_the_site_sends_the_browser_to_still_joins_when_watched():
+    hosts = vault_site.SiteHosts("amazon.ca")
+    tab = _Tab()
+    await hosts.watch(tab)
+    (committed,) = tab.handlers
+    committed(_navigated("https://www.amazon.ca/"))
+    committed(_navigated("https://accounts.amazon.ca/ap/signin"))
+    committed(_navigated("https://ads.example/", top=False))  # a child frame: ignored
+    assert "accounts.amazon.ca" in hosts
+    assert "ads.example" not in hosts
+
+
+async def test_a_poll_alone_lands_nothing_once_the_gate_is_watched():
+    hosts = vault_site.SiteHosts("amazon.ca")
+    await hosts.watch(_Tab())
+    hosts.land("https://accounts.amazon.ca/ap/signin")
+    assert "accounts.amazon.ca" not in hosts

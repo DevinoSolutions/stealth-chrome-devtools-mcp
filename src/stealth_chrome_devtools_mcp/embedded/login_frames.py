@@ -286,6 +286,15 @@ async def observe(
     return facts
 
 
+def _under_a_dialog(facts: list[dict[str, object]]) -> bool:
+    """Whether inputs sit under an open dialog and none is usable anywhere."""
+    under = False
+    for one in facts:
+        hidden = one.get("hidden")
+        under = under or (isinstance(hidden, dict) and "under-dialog" in hidden)
+    return under and not any(one.get("usable") for one in facts)
+
+
 async def no_field(
     tab: Tab, hosts: list[str], allowed: Callable[[str, list[str]], bool]
 ) -> str:
@@ -296,6 +305,11 @@ async def no_field(
     facts = await observe(tab, hosts, allowed)
     if not facts:
         return sentence
+    if _under_a_dialog(facts):
+        sentence = (
+            "a dialog is open over the page and covers its login form: close it "
+            "(a cookie or consent banner?), then run the login again"
+        )
     return f"{sentence} (looked at: {'; '.join(_describe(one) for one in facts)})"
 
 
