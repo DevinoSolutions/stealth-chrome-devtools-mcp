@@ -178,8 +178,11 @@ class FakeBackend:
     vault route is 404), ``"dead"`` (its process is gone), ``"silent"`` (no answer),
     ``"refuses"`` (answers ``409`` to a key)."""
 
-    def __init__(self, version, *, mode="up", unlocked=False, expires_in=None):
+    def __init__(
+        self, version, *, mode="up", unlocked=False, expires_in=None, vault="own"
+    ):
         self.version, self.mode = version, mode
+        self.vault = vault  # "own": the CLI's file; anything else: another one
         self.unlocked, self.expires_in = unlocked, expires_in
         self.keys: list[dict] = []
 
@@ -197,6 +200,9 @@ class FakeBackend:
                     "exists": True,
                     "unlocked": self.unlocked,
                     "expires_in": self.expires_in,
+                    "vault": vault_store.vault_id()
+                    if self.vault == "own"
+                    else self.vault,
                 },
             )
         if path == routes.UNLOCK_PATH:

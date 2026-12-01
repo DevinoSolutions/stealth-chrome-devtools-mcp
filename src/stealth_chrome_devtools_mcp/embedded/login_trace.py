@@ -162,6 +162,12 @@ def scrub(text: object, cap: int = TEXT_CAP) -> str:
     return _scrub(_CURRENT.get(), text, cap)
 
 
+def printable(text: object) -> str:
+    """``text`` with every control character (and line or bidi separator) turned into
+    a space: what a line read back from a file a person could have edited may print."""
+    return _CONTROL.sub(" ", str(text))
+
+
 def _variants(secret: str) -> list[str]:
     if not secret:
         return []

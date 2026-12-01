@@ -59,20 +59,21 @@ def render(row: dict[str, object]) -> list[str]:
     """The answer as lines of text for a terminal."""
     from stealth_chrome_devtools_mcp.embedded import login_cause, login_trace
 
-    outcome = str(row.get("outcome", "?"))
-    cause = str(row.get("cause", ""))
+    text = login_trace.printable  # the audit file may have been edited by hand
+    outcome = text(row.get("outcome", "?"))
+    cause = text(row.get("cause", ""))
     good = cause == "signed_in"
     out = [
-        f"last attempt on {row.get('label')}: "
+        f"last attempt on {text(row.get('label'))}: "
         + (cli_style.ok if good else cli_style.warn)(outcome)
-        + cli_style.dim(f"  ({row.get('time')})")
+        + cli_style.dim(f"  ({text(row.get('time'))})")
     ]
     if cause:
         out.append(f"cause: {cause} - {login_cause.CAUSES.get(cause, '')}")
     if row.get("detail"):
-        out.append(f"it said: {row['detail']}")
+        out.append(f"it said: {text(row['detail'])}")
     if row.get("next"):
-        out.append(f"next: {row['next']}")
+        out.append(f"next: {text(row['next'])}")
     elif not good:
         out.append(
             cli_style.dim(

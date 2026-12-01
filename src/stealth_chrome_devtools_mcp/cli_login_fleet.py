@@ -21,7 +21,9 @@ Module scope imports only the standard library, like ``cli_login_site``.
 from __future__ import annotations
 
 import base64
+import json
 import sys
+from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -137,9 +139,9 @@ def unlocked_backend() -> dict[str, object] | None:
     of another release is not asked at all: this build's route is the only one whose
     behaviour this build knows."""
     from stealth_chrome_devtools_mcp.cli_login import _ask_one, _census
-    from stealth_chrome_devtools_mcp.embedded import vault_routes
+    from stealth_chrome_devtools_mcp.embedded import vault_routes, vault_store
 
-    own = own_release()
+    own, vault = own_release(), vault_store.vault_id()
     for entry in _census()[0]:
         if entry.get("version") != own:
             continue
@@ -151,6 +153,7 @@ def unlocked_backend() -> dict[str, object] | None:
             asked.reply.status_code == HTTPStatus.OK
             and state.get("unlocked") is True
             and state.get("exists") is True
+            and state.get("vault") == vault  # the CLI's own file, not another home's
         ):
             return entry
     return None
@@ -168,14 +171,39 @@ def add_through(
 
     # `frozen` is the backend's to set: a request that names it is refused there
     sent = {key: value for key, value in entry.items() if key != "frozen"}
+    since = datetime.now(tz=timezone.utc).isoformat(timespec="seconds")
     asked = _ask_one(
         backend, vault_routes.ADD_PATH, "POST", {"label": label, "entry": sent}
     )
     if asked is None:
         return DECLINED, "it is gone"
-    if isinstance(asked, str):
-        return DECLINED, "it did not answer"
+    if isinstance(asked, str):  # a timeout is not a refusal: the write may have landed
+        return (ADDED, "") if _recorded_add(label, since) else (DECLINED, asked)
     return _add_outcome(asked.reply.status_code, _payload(asked))
+
+
+def _recorded_add(label: str, since: str) -> bool:
+    """Whether the audit log (plain text, beside the vault) says ``label`` was added at
+    or after ``since``: what a backend that did not answer in time may have done."""
+    from stealth_chrome_devtools_mcp.embedded import vault_store
+
+    try:
+        lines = vault_store.AUDIT_PATH.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for line in reversed(lines[-200:]):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if (
+            isinstance(row, dict)
+            and row.get("label") == label
+            and row.get("outcome") == "added"
+            and str(row.get("time", "")) >= since
+        ):
+            return True
+    return False
 
 
 def _add_outcome(code: int, payload: dict[str, object]) -> tuple[str, str]:

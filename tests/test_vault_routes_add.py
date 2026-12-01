@@ -385,3 +385,59 @@ def test_a_backend_that_writes_through_the_one_path_keeps_freeze_working(client)
     vault_store.freeze("shop")
     assert entries_on_disk()["shop"]["frozen"]
     assert entries_on_disk()["work"]["frozen"] is None
+
+
+# ------------------------------------------------ what a refused add leaves behind
+
+
+def test_a_refused_add_registers_nothing_for_redaction_and_a_kept_one_does(client):
+    """L5: the password used to be registered BEFORE any check, so a refused request
+    (any caller with the token) could make this backend mask text of its choosing."""
+    unlocked()
+    probe = "Zq-unregistered-pw-4711-marker"
+    assert add(client, "work", good(password=probe)).status_code == 409  # label taken
+    assert secret_registry.redact(f"x {probe} x") == f"x {probe} x"
+    assert add(client, "shop", good(password=probe)).status_code == 200
+    assert probe not in secret_registry.redact(f"x {probe} x")
+
+
+@pytest.mark.parametrize(
+    ("site", "login_url", "accepted"),
+    [
+        ("shop.example", "https://accounts.shop.example/signin", True),  # a parent
+        ("accounts.shop.example", "https://accounts.shop.example/signin", True),
+        ("www.shop.example", "https://shop.example/signin", True),  # www is the same
+        ("amazon.ca", "https://accounts.shop.example/signin", False),  # another site
+        ("other.example", "https://shop.example/signin", False),
+        ("shop.example", "https://evilshop.example/signin", False),  # not a parent
+        ("example", "https://shop.example/signin", False),  # a public suffix
+    ],
+)
+def test_the_site_must_match_the_sign_in_pages_host_or_a_parent_of_it(
+    client, site, login_url, accepted
+):
+    """L6: a display ``site`` that names another place made `login list` and the
+    audit say one thing while the password went to another."""
+    unlocked()
+    hostname = login_url.split("/")[2]
+    entry = good(site=site, login_url=login_url, hosts=[hostname])
+    assert (add(client, entry=entry).status_code == 200) is accepted
+    assert ("shop" in entries_on_disk()) is accepted
+
+
+def test_the_added_audit_line_records_the_site_and_the_hosts(client):
+    unlocked()
+    entry = good(
+        login_url="https://accounts.shop.example/signin",
+        hosts=["accounts.shop.example", "shop.example"],
+    )
+    assert add(client, entry=entry).status_code == 200
+    line = json.loads(vault_store.AUDIT_PATH.read_text().splitlines()[-1])
+    assert line["outcome"] == "added"
+    assert line["detail"] == (
+        "site shop.example; hosts accounts.shop.example, shop.example"
+    )
+    assert PASSWORD not in json.dumps(line)
+    assert add(client, "bare", good(site="bare.example")).status_code == 200
+    line = json.loads(vault_store.AUDIT_PATH.read_text().splitlines()[-1])
+    assert line["detail"] == "site bare.example; hosts bare.example, www.bare.example"
