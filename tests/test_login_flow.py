@@ -1121,3 +1121,22 @@ async def test_a_first_visit_that_only_sets_a_cookie_is_loaded_again(site, tmp_p
     assert result["outcome"] == "logged_in", result
     did = [step["did"] for step in result["trace"]]
     assert did.count("loading the login page again") == 1, did
+
+
+async def test_a_first_page_that_settled_empty_is_loaded_again_without_waiting_it_out(
+    site, tmp_path, monkeypatch
+):
+    """The cold-start error page holds no form and no frame. It is loaded again once it
+    has settled (3 s), not after the whole form wait (15 s, measured on a new user's
+    real sign-in), and the trace says why."""
+    monkeypatch.setattr(login_flow, "FIELD_WAIT_S", 15.0)
+    monkeypatch.setattr(login_flow, "RELOAD_WAIT_S", 8.0)
+    unlocked_vault({"work": _entry(site, "/cold-login")})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+    assert result["outcome"] == "logged_in", result
+    steps = {step["did"]: step for step in result["trace"]}
+    again = steps["loading the login page again"]
+    waited_ms = again["ms"] - steps["waiting for the login form"]["ms"]
+    assert waited_ms < 8000, waited_ms
+    assert "settled with no form and no frame" in again["saw"]["reload"]
