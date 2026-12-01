@@ -61,7 +61,7 @@ def script(monkeypatch, readings, marks=NO_MARKS, confirm=None):
     queue = list(readings)
     visits = []
 
-    async def snapshot(_tab):
+    async def snapshot(_tab, _hosts):
         return queue.pop(0) if len(queue) > 1 else queue[0]
 
     async def session_marks(_tab, _urls):
@@ -75,6 +75,29 @@ def script(monkeypatch, readings, marks=NO_MARKS, confirm=None):
     monkeypatch.setattr(login_evidence, "session_marks", session_marks)
     monkeypatch.setattr(login_flow, "_confirm", confirm_)
     return visits
+
+
+async def test_the_form_came_back_is_read_only_from_the_page_and_the_login_hosts_frames(
+    monkeypatch,
+):
+    """L2: a password field in a third party's frame must not read as "the login form
+    came back" (which rejects, and freezes a good entry): the probe is given the host
+    gate, and only the page and frames on the login's hosts count."""
+    seen = []
+
+    async def main(_tab):
+        return HOME, OLD
+
+    async def probe(_tab, frame_id=None, allowed=None):
+        seen.append(allowed)
+        return dict(NO_FORM)
+
+    monkeypatch.setattr(login_flow, "_main", main)
+    monkeypatch.setattr(login_form, "probe", probe)
+    await login_flow._snapshot(None, HOSTS)
+    (allowed,) = seen
+    assert allowed("https://accounts.example.com/frame") is True
+    assert allowed("https://ads.example.net/frame") is False
 
 
 async def outcome(before_marks=NO_MARKS, error=False):

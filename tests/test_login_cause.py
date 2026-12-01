@@ -148,6 +148,17 @@ def test_a_command_the_detail_already_names_is_kept_not_replaced():
     )
 
 
+def test_a_form_covered_by_a_dialog_is_its_own_cause_with_the_watch_command():
+    result = {
+        "outcome": "needs_user",
+        "detail": "a dialog is open over the page and covers its login form: close it "
+        "(a cookie or consent banner?), then run the login again (looked at: ...)",
+    }
+    login_cause.attach(result, "shop")
+    assert result["cause"] == "covered_by_dialog"
+    assert result["next"] == "`stealthy login try shop --watch`"
+
+
 def test_a_sentence_no_rule_matches_is_other_and_still_names_a_command():
     result = {"outcome": "needs_user", "detail": "something new happened"}
     login_cause.attach(result, "shop")
@@ -254,6 +265,28 @@ def test_why_says_an_old_line_had_no_cause_and_never_prints_control_characters(
     out = capsys.readouterr().out
     assert "recorded before causes were" in out
     assert chr(27) not in out
+
+
+def test_why_prints_no_control_character_from_detail_next_label_or_outcome(
+    audit, capsys
+):
+    """L7: only the trace was cleaned; the detail and next of a line edited by hand
+    could still carry an escape sequence to the terminal."""
+    esc = chr(27) + "[2J"
+    _write(
+        audit,
+        _row(
+            "shop" + esc,
+            "needs_user" + esc,
+            cause="other",
+            detail="it said" + esc + chr(7),
+            next="`stealthy login why shop`" + esc,
+        ),
+    )
+    cli_login_why.cmd_why(type("A", (), {"label": None})())
+    out = capsys.readouterr().out
+    assert "it said" in out and "stealthy login why shop" in out
+    assert chr(27) not in out and chr(7) not in out
 
 
 def test_the_audit_line_keeps_cause_next_and_detail_and_no_other_key(audit):

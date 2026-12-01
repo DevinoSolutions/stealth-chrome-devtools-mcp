@@ -160,12 +160,10 @@ _FORM_HOST: contextvars.ContextVar[str] = contextvars.ContextVar(
 )
 
 
-#: The longest sentence (or command) that leaves a login, after its secrets are taken
-#: out (:func:`login_trace.scrub`).
+#: The longest sentence a login says, secrets taken out (:func:`login_trace.scrub`).
 _SAID_CAP = 1500
 
-#: The label of the login being run, for the one command a person is told to type
-#: (:func:`_framed_elsewhere`); empty outside a run.
+#: The label of the login being run, for the command a person is told to type.
 _LABEL: contextvars.ContextVar[str] = contextvars.ContextVar("login_label", default="")
 
 
@@ -216,7 +214,10 @@ async def run(
 
 def _explain(error: ToolError, outcome: str) -> dict[str, str]:
     """End a refusal's message with its fix and the trace as one line (when a step was
-    taken); the cause, fix and sentence the audit line keeps."""
+    taken); the cause, fix and sentence the audit line keeps. Once per error: a
+    provider's login runs another through :func:`run`."""
+    if done := vars(error).get("login_facts"):
+        return done
     login_trace.finish(outcome)
     say, label = login_trace.scrub(str(error), _SAID_CAP), _LABEL.get()
     cause = login_cause.of(outcome, say)
@@ -224,6 +225,7 @@ def _explain(error: ToolError, outcome: str) -> dict[str, str]:
     say += login_cause.tail(cause, label, say)
     line = login_trace.compact(login_trace.snapshot())
     error.args = (f"{say} [trace: {line}]" if line else say,)
+    vars(error)["login_facts"] = facts
     return facts
 
 
@@ -386,7 +388,10 @@ async def _provider(
 ) -> LoginResult:
     via = str(entry["via"])
     login_trace.note(via=via)
-    inner = await run(browser_manager, instance_id, via, caller)
+    try:
+        inner = await run(browser_manager, instance_id, via, caller)
+    finally:
+        _LABEL.set(label)  # the inner login named itself
     signed_in = inner["outcome"] in ("logged_in", "already_logged_in")
     return {
         "outcome": "use_provider" if signed_in else inner["outcome"],
@@ -705,6 +710,7 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
         hosts = vault_site.hosts_of(entry)
     except vault_site.SiteError as exc:  # a vault edited by hand: nothing is typed
         raise ToolError(f"this login's site cannot limit a password: {exc}") from None
+    await vault_site.watch(hosts, tab)  # every committed hop, not what a poll sees
     found = await _find_form(tab, entry, hosts)
     if not isinstance(found, login_discover.Found):
         return found
@@ -871,12 +877,15 @@ async def _type_into(tab: Tab, kind: str, text: object, hosts: list[str]) -> boo
     return await login_form.holds(element, len(value))
 
 
-async def _snapshot(tab: Tab) -> tuple[dict[str, bool], str, str | None]:
-    """``(probe, main URL, loader id)`` of ONE document: the loader id is read before
+async def _snapshot(
+    tab: Tab, hosts: list[str]
+) -> tuple[dict[str, bool], str, str | None]:
+    """``(probe, main URL, loader id)`` of ONE document, a form only counting in the
+    page itself or a frame on the login's hosts: the loader id is read before
     and after the probe, and is ``None`` when they differ (a navigation committed
     between the reads, so the probe may describe the page that was just left)."""
     _url, first = await _main(tab)
-    state = await login_form.probe(tab)
+    state = await login_form.probe(tab, allowed=lambda url: origin_allowed(url, hosts))
     login_trace.fields(state)
     url, second = await _main(tab)
     return state, url, second if first == second else None
@@ -895,7 +904,7 @@ async def _outcome(
     settled = 0
     rejection = login_evidence.Rejection(_REJECT_POLLS, _REJECT_SETTLE_S)
     while True:
-        state, url, loader = await _snapshot(tab)
+        state, url, loader = await _snapshot(tab, hosts)
         _land(hosts, url)
         if loader is None:
             settled = 0

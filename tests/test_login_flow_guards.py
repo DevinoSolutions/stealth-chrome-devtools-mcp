@@ -690,3 +690,47 @@ async def test_a_page_that_could_not_be_loaded_says_which_net_error():
     assert " --login-url https://...`" in detail  # the label is whatever ran last
     assert "`stealthy login edit " in detail
     assert login_flow._STEP.get() == "loading the login page"
+
+
+# ------------------------------------------------------- a provider's nested login
+
+
+def test_a_refusal_that_comes_by_twice_is_explained_once():
+    """L9: a provider's login runs another through ``run``, so the same ToolError
+    was explained by both: its fix and trace were appended twice."""
+    from stealth_chrome_devtools_mcp.embedded import login_trace
+
+    token = login_trace.start("shop")
+    try:
+        login_trace.at("opening its tab")
+        error = ToolError("the page did not load")
+        first = login_flow._explain(error, "refused")
+        said = str(error)
+        second = login_flow._explain(error, "refused")
+    finally:
+        login_trace.end(token)
+    assert second == first
+    assert str(error) == said
+    assert said.count("[trace:") == 1
+    assert said.count("next: ") == 1
+
+
+async def test_a_provider_login_leaves_its_own_label_after_the_inner_one_ran(
+    monkeypatch,
+):
+    """L9: the inner login set the label to its own and left it, so the outer one's
+    command named the wrong login."""
+    unlocked_vault({"work": password_entry(), "shop": provider_entry(via="work")})
+    inners = []
+
+    async def inner(_manager, _instance, label, _caller):
+        login_flow._LABEL.set(label)
+        inners.append(label)
+        return {"outcome": "logged_in", "label": label, "detail": "x", "trace": []}
+
+    monkeypatch.setattr(login_flow, "run", inner)
+    entry = vault_store.entry("shop")
+    login_flow._LABEL.set("shop")
+    await login_flow._provider(_Manager(), "inst-1", "shop", "c", entry)
+    assert inners == ["work"]
+    assert login_flow._LABEL.get() == "shop"

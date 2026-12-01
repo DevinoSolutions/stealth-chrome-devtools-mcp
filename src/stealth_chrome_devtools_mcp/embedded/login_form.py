@@ -251,16 +251,27 @@ PROBE_JS = (
 #: What the inputs of one document are, for a person who needs to know why none was
 #: used: ``{"total", "usable": {kind: n}, "hidden": {reason: n}}`` with kind one of
 #: ``username``, ``password``, ``otp``, ``other`` (never a value, a name or an id), or
-#: ``{"error": name}`` when the script itself failed.
+#: ``{"error": name}`` when the script itself failed. An input that is aria-hidden or
+#: covered while a dialog (a consent banner, a modal) is open over the page and does
+#: not hold it reads ``under-dialog``: the people who must act are told to close it.
+#: Only the REPORT changes: such an input is still never typed into (``why``).
 _SURVEY_JS = (
     "(() => { try {"
     + _LIB_JS
     + """
     const out = {total: 0, title: String(document.title || ''), usable: {}, hidden: {}};
+    const dialogs = Array.from(document.querySelectorAll(
+        '[role=dialog], [role=alertdialog], [aria-modal=true], dialog[open]'
+    )).filter((d) => !d.hidden && getComputedStyle(d).display !== 'none'
+        && getComputedStyle(d).visibility === 'visible');
     for (const el of allInputs) {
         if (el.type === 'hidden') continue;
         out.total += 1;
-        const reason = why(el);
+        let reason = why(el);
+        if ((reason === 'aria-hidden' || reason === 'covered')
+            && dialogs.some((d) => !d.contains(el))) {
+            reason = 'under-dialog';
+        }
         const kind = el.type === 'password' ? 'password'
             : isOtp(el) ? 'otp' : textual(el) ? 'username' : 'other';
         const bucket = reason === '' ? out.usable : out.hidden;
@@ -544,13 +555,44 @@ async def _evaluate(
     return None
 
 
-async def probe(tab: Tab, frame_id: str | None = None) -> dict[str, bool]:
+async def _allowed_frames(
+    tab: Tab, allowed: Callable[[str], bool]
+) -> list[cdp.page.FrameId]:
+    """The top document, and the child frames whose URL (the browser's, never page
+    script) passes ``allowed``."""
+    tree = await tab.send(cdp.page.get_frame_tree())
+    urls = {
+        str(child.frame.id_): str(child.frame.url or "")
+        for child in tree.child_frames or []
+    }
+    kept = []
+    for frame in await _frame_ids(tab):
+        name = str(frame)
+        if name == str(tree.frame.id_) or allowed(
+            urls.get(name) or await remote_frame_url(tab, name)
+        ):
+            kept.append(frame)
+    return kept
+
+
+async def probe(
+    tab: Tab,
+    frame_id: str | None = None,
+    allowed: Callable[[str], bool] | None = None,
+) -> dict[str, bool]:
     """What the sealed tab is showing: ``{"username", "password", "otp",
     "password_has_value"}``.
 
     With ``frame_id`` that one frame; without, the top document and its direct
-    child frames together (a flag is true when any of them has it)."""
-    frames = [cdp.page.FrameId(frame_id)] if frame_id else await _frame_ids(tab)
+    child frames together (a flag is true when any of them has it). With ``allowed``
+    only the child frames whose URL passes it count: a form in a third party's frame
+    (a widget, an ad) is not "the login form came back"."""
+    if frame_id:
+        frames = [cdp.page.FrameId(frame_id)]
+    elif allowed is not None:
+        frames = await _allowed_frames(tab, allowed)
+    else:
+        frames = await _frame_ids(tab)
     answer = dict.fromkeys(PROBE_KEYS, False)
     for frame in frames:
         result = await _evaluate(tab, frame, PROBE_JS, by_value=True)

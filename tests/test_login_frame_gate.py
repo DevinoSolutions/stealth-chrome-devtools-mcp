@@ -515,6 +515,39 @@ async def test_no_form_found_says_what_each_frame_held(monkeypatch):
     )
 
 
+async def test_a_form_under_a_dialog_is_named_so_the_reader_closes_it(monkeypatch):
+    """L3: not "no field was found" (which sends a person to the login URL) but the
+    dialog that covers the form, and what to do about it."""
+    detail = await _no_field(
+        monkeypatch,
+        [
+            _survey(
+                TOP,
+                top=True,
+                answer={"total": 2, "usable": {}, "hidden": {"under-dialog": 2}},
+            )
+        ],
+    )
+    assert detail.startswith("a dialog is open over the page and covers its login form")
+    assert "close it" in detail
+    assert "not usable: 2 under-dialog" in detail
+    # a usable field anywhere keeps the ordinary sentence
+    detail = await _no_field(
+        monkeypatch,
+        [
+            _survey(
+                TOP,
+                top=True,
+                answer={"total": 2, "usable": {"username": 1}, "hidden": {}},
+            ),
+            _survey(
+                FRAME, answer={"total": 1, "usable": {}, "hidden": {"under-dialog": 1}}
+            ),
+        ],
+    )
+    assert detail.startswith("no username or password field was found")
+
+
 async def test_no_form_found_names_each_documents_title_timing_and_readings(
     monkeypatch,
 ):
