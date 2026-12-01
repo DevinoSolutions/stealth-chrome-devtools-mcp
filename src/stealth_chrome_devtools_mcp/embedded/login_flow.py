@@ -43,7 +43,7 @@ import contextlib
 import contextvars
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, NamedTuple
 
 from nodriver import cdp
@@ -59,6 +59,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_frames,
     login_freeze,
     login_seal,
+    login_settle,
     login_trace,
     secret_registry,
     tab_open,
@@ -577,10 +578,14 @@ def _land(hosts: list[str], url: str) -> None:
 
 
 async def _wait_for(
-    tab: Tab, seconds: float, ready: Ready, hosts: list[str] | None = None
+    tab: Tab,
+    seconds: float,
+    ready: Ready,
+    hosts: list[str] | None = None,
+    early: Callable[[Tab], Awaitable[bool]] | None = None,
 ) -> tuple[dict[str, bool], str]:
-    """Poll ``(probe, main URL)`` until ``ready(probe, url)`` or the time is up;
-    the last reading either way. ``hosts`` is told where the page lands."""
+    """Poll ``(probe, main URL)`` until ``ready(probe, url)``, ``early(tab)`` or the
+    time is up; the last reading either way. ``hosts`` is told where the page lands."""
     deadline = time.monotonic() + seconds
     while True:
         state = await login_form.probe(tab)
@@ -588,6 +593,8 @@ async def _wait_for(
         url, _loader = await _main(tab)
         _land(hosts or [], url)
         if ready(state, url) or time.monotonic() >= deadline:
+            return state, url
+        if early is not None and await early(tab):
             return state, url
         await asyncio.sleep(POLL_S)
 
@@ -657,13 +664,20 @@ async def _find_form(
                 f"it with {_edit('--login-url https://...')}"
             )
         _at("waiting for the login form")
-        state, url = await _wait_for(tab, FIELD_WAIT_S, _has_form)
+        began = time.monotonic()
+        state, url = await _wait_for(
+            tab, FIELD_WAIT_S, _has_form, early=login_settle.empty
+        )
+        waited = time.monotonic() - began
         if not (_has_form(state, url) or _moved_on(url, hosts, str(login_url))):
             # A clean profile's FIRST visit to some sites (Newegg's SSO, measured) only
             # sets the cookie their page needs and shows an error page: load it again.
             _at("loading the login page again")
+            if waited < FIELD_WAIT_S:  # the page settled empty: no need to wait it out
+                login_trace.note(reload=login_settle.said(waited))
             if not await _navigate(tab, str(login_url)):
-                state, url = await _wait_for(tab, RELOAD_WAIT_S, _has_form)
+                more = max(RELOAD_WAIT_S, FIELD_WAIT_S - waited)
+                state, url = await _wait_for(tab, more, _has_form)
         if _has_form(state, url):
             return login_discover.Found(state, url, str(login_url))
         stopped = await _no_form(tab, hosts, str(login_url), url)

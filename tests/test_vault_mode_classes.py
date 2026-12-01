@@ -938,6 +938,7 @@ def _sites():
 #: ``desktop_launch._ps_quote`` quotes and ``test_launcher_script`` parses.
 OS_COMMAND_SITES = {
     ("cli_call.py", "_run"): "the `stealthy call` CLI's own subprocess (a shell, no tool)",
+    ("cli_login_try.py", "cmd_try"): "NOT an OS program: the census matches the name `run` of `asyncio.run(coroutine)`, which starts the verb's own coroutine in this process; no argv exists, and no tool calls this CLI verb",
     ("embedded/backend_launch.py", "_popen"): "starts the backend: a fixed argv",
     ("embedded/device_key.py", "_tool_run"): "the CLI's key-store tool: a fixed argv plus an item id checked alphanumeric; no tool calls it",
     ("embedded/desktop_launch.py", "_schtasks"): "schtasks with a fixed argv; the task name is a token",
@@ -951,6 +952,7 @@ OS_COMMAND_SITES = {
 #: spy test above proves each writer asks); the rest are the product's own files.
 WRITE_SITES = {
     ("cli_call.py", "_abandon_stdout"): "the CLI's own stdout redirect",
+    ("cli_login_try.py", "_put"): "`stealthy login try`: writes trace.json (and, with --share after a FAILURE, two fresh-load screenshots of the person's own tab, taken with nothing typed) to <state dir>/login-debug/<label>-<time>/; the label passes the vault's label rule (a-z, 0-9, -) in bundle_dir before any path exists, so no caller text can name another path; owner-only (mode / protected DACL); the trace holds no value, name, id, cookie or query string; a person at a terminal runs it, no tool calls it",
     ("cli_login_device.py", "cmd_export"): "`stealthy login export`: a person at a terminal names the file; no tool calls it",
     ("cli_supervise.py", "cmd_supervise"): "the supervisor's own log",
     ("embedded/atomic_file.py", "write_text"): "THE atomic writer: its callers pass the product's own state files",

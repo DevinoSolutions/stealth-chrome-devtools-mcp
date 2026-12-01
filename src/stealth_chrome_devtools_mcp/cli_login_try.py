@@ -19,9 +19,12 @@ the verb says how to close it. After a sign-in the browser is closed.
   trace never holds the password, a code, a field's value, a cookie, a query string or
   page HTML, and the username only for a ``--show-username`` login: it is safe to
   hand to an agent.
-- with ``--share`` also ``first-page.jpg`` and ``last-page.jpg``: screenshots of a
-  FRESH load, in the person's own tab, of the first and the last page of the trace
-  (scheme, host and path only). Nothing was typed into that tab, and the sealed tab,
+- with ``--share``, after a FAILURE only, also ``first-page.jpg`` and
+  ``last-page.jpg``: screenshots of a FRESH load, in the person's own tab, of the
+  first and the last page of the trace (scheme, host and path only). After a sign-in
+  none is taken: that page could show the account's name, which an entry that does not
+  show its username has not chosen to share. Nothing was typed into that tab, and
+  the sealed tab,
   where the credentials were typed, cannot be photographed by any tool, so a
   screenshot cannot carry a typed secret or a one-time code. Without ``--share`` no
   screenshot is written, and the bundle is the trace alone.
@@ -36,6 +39,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -47,6 +51,7 @@ if TYPE_CHECKING:
     import argparse
 
 POLL_S = 0.7
+_SAFE_LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _GOOD = ("logged_in", "already_logged_in")
 Call = Callable[[str, dict[str, object]], Awaitable[object]]
 Poll = Callable[[], Awaitable[list[dict[str, object]]]]
@@ -191,20 +196,29 @@ async def _shot(call: Call, instance: str, url: str) -> bytes | None:
 
 
 def bundle_dir(label: str) -> Path:
-    """The directory a bundle goes in: owner-only, under the state dir."""
-    from stealth_chrome_devtools_mcp.embedded import backend_registry
+    """The directory a bundle goes in: owner-only, under the state dir. The label is
+    a vault label (``a-z``, ``0-9``, ``-``): nothing else may reach a path."""
+    from stealth_chrome_devtools_mcp.embedded import backend_registry, backend_token
 
+    if not _SAFE_LABEL.fullmatch(label):
+        raise ValueError("a login label is 1-63 characters of a-z, 0-9 and '-'")
     stamp = time.strftime("%Y%m%d-%H%M%S")
     path = backend_registry.STATE_DIR / "login-debug" / f"{label}-{stamp}"
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if os.name == "nt":
+        backend_token.owner_only(path)
     return path
 
 
 def _put(path: Path, data: bytes) -> None:
-    """Write ``data`` to a new owner-only file."""
+    """Write ``data`` to a new owner-only file (mode on POSIX, a protected DACL on
+    Windows, where a mode does nothing)."""
+    from stealth_chrome_devtools_mcp.embedded import backend_token
+
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(data)
+    backend_token.owner_only(path)
 
 
 async def write_bundle(
@@ -221,7 +235,10 @@ async def write_bundle(
     }
     _put(where.directory / "trace.json", json.dumps(record, indent=2).encode())
     written = ["trace.json"]
-    if where.share:
+    if where.share and result.get("outcome") not in _GOOD:
+        # Only after a failure: a fresh load in this browser after a sign-in could show
+        # the signed-in page, and with it an account name the entry did not
+        # choose to show.
         first, last = _pages(result)
         for name, url in (("first-page.jpg", first), ("last-page.jpg", last)):
             data = None
@@ -276,6 +293,13 @@ async def try_it(
             f'`stealthy call close_instance --json \'{{"instance_id": "{instance}"}}\'`'
         )
     out(f"debug bundle: {where.directory}  ({', '.join(files)})")
+    if where.share and good:
+        out(
+            cli_style.dim(
+                "  no screenshots after a sign-in: that page could show the "
+                "account's name"
+            )
+        )
     if not where.share:
         out(
             cli_style.dim(

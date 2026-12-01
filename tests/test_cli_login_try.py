@@ -158,6 +158,28 @@ async def test_share_adds_screenshots_of_the_first_and_last_page_only(tmp_path):
     )  # nothing is ever typed here
 
 
+async def test_share_takes_no_screenshot_after_a_sign_in(tmp_path):
+    """The page after a sign-in can show the account's name."""
+    backend = Backend(result("logged_in", cause="signed_in", next=""))
+    (_res, _instance, files), said = await go(backend, tmp_path, share=True)
+    assert files == ["trace.json"] and "take_screenshot" not in backend.names()
+    assert "no screenshots after a sign-in" in said
+
+
+def test_a_bundle_directory_name_is_a_vault_label_and_nothing_else(
+    tmp_path, monkeypatch
+):
+    from stealth_chrome_devtools_mcp.embedded import backend_registry
+
+    monkeypatch.setattr(backend_registry, "STATE_DIR", tmp_path)
+    for bad in ("../x", "a/b", "A", "a b", "", "-a", "a" * 64, "a\b"):
+        with pytest.raises(ValueError):
+            cli_login_try.bundle_dir(bad)
+    assert not (tmp_path / "login-debug").exists()
+    good = cli_login_try.bundle_dir("shop-1")
+    assert good.parent == tmp_path / "login-debug"
+
+
 async def test_a_large_screenshot_the_backend_saved_is_taken_and_removed(tmp_path):
     saved = tmp_path / "big.jpeg"
     saved.write_bytes(b"BIG")
