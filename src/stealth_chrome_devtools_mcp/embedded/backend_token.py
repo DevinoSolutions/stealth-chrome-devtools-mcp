@@ -37,12 +37,18 @@ unauthenticated backend is exactly what this exists to prevent. :func:`read` and
 header and the backend answers 401, which is the true, diagnosable outcome
 (:data:`UNAUTHORIZED`), rather than a crash in the proxy's cold start.
 
-**What it does not do.** It is a shared secret for a loopback socket, not a
-channel binding. A client sends it to ``127.0.0.1:<recorded port>`` without
-being able to prove who answers, so another user who binds a dead backend's port
-before the next launch can read it from the first probe. It still opens nothing
-else, and the window needs the backend to be down. The same account's own
-processes can read the file, as they can read the browser profiles.
+**Proof that a listener is ours (T-22231).** It is a shared secret for a loopback
+socket, not a channel binding, so a client that sends it (or a password, or the
+vault's key) to ``127.0.0.1:<recorded port>`` could hand it to whatever another user
+bound to a dead backend's port. :func:`prove` is the check the CLI's secret-bearing
+requests make FIRST: it sends a fresh random nonce, unauthenticated, to
+:data:`PROOF_PATH`, which the middleware answers itself with
+``HMAC-SHA256(token, domain + nonce)``. Only a process that holds the token file can
+make that answer, so a stranger's socket cannot, and nothing about the token is
+learnt from a nonce and its proof. Nothing is sent to a listener that fails it. A
+backend of a release without the route fails it too: it is not asked.
+The same account's own processes can read the file, as they can read the browser
+profiles.
 
 A leaf: stdlib at module level, ``starlette`` (already a dependency of FastMCP)
 only inside the factory that needs it, and ``backend_registry`` for the state
@@ -52,6 +58,7 @@ client; the clients (``backend_client``, ``backend_probe``) import it.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import logging
 import os
@@ -60,6 +67,7 @@ import secrets
 import stat
 import sys
 import time
+import urllib.parse
 from typing import TYPE_CHECKING
 
 from stealth_chrome_devtools_mcp.embedded import backend_registry
@@ -69,6 +77,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
 
+    import httpx
     from starlette.middleware import Middleware
     from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -79,6 +88,11 @@ TOKEN_FILE_NAME = "backend.token"  # noqa: S105  PERMANENT(a file NAME, not a se
 #: The one request header, and the scheme the backend accepts in it.
 AUTH_HEADER = "authorization"
 SCHEME = "Bearer"
+
+#: The one unauthenticated request the backend answers: ``GET`` with ``?nonce=<hex>``.
+PROOF_PATH = "/_stealth/backend/proof"
+_PROOF_DOMAIN = b"stealth-backend-proof\0"
+_NONCE = re.compile(r"[0-9a-f]{16,64}")
 
 #: What a 401 from the backend means, in the words every client shows. One
 #: sentence so the CLI, the proxy log and the docs cannot drift apart.
@@ -473,12 +487,20 @@ class BearerTokenMiddleware:
 
     def __init__(self, app: ASGIApp, token: str) -> None:
         self.app = app
+        self._token = token
         self._expected = f"{SCHEME} {token}".encode("ascii")
         self._last_logged = float("-inf")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
             await self.app(scope, receive, send)
+            return
+        if (
+            scope["type"] == "http"
+            and scope["path"] == PROOF_PATH
+            and scope["method"] == "GET"
+        ):
+            await self._prove(scope, send)
             return
         if scope["type"] == "http" and self._allowed(scope):
             await self.app(scope, receive, send)
@@ -488,6 +510,25 @@ class BearerTokenMiddleware:
             await _unauthorized(send)
         else:
             await send({"type": "websocket.close", "code": 1008})
+
+    async def _prove(self, scope: Scope, send: Send) -> None:
+        """Answer :data:`PROOF_PATH`: the proof of the nonce, or a 400 for anything
+        that is not a fresh hex nonce. The only answer given without a token."""
+        query = urllib.parse.parse_qs(scope.get("query_string", b"").decode("latin-1"))
+        nonce = (query.get("nonce") or [""])[0]
+        ok = bool(_NONCE.fullmatch(nonce))
+        body = proof_of(self._token, nonce).encode("ascii") if ok else b"bad nonce"
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200 if ok else 400,
+                "headers": [
+                    (b"content-type", b"text/plain"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
 
     def _allowed(self, scope: Scope) -> bool:
         presented = next(
@@ -506,6 +547,45 @@ class BearerTokenMiddleware:
             scope.get("method", scope["type"]),
             scope.get("path", ""),
         )
+
+
+def proof_of(token: str, nonce: str) -> str:
+    """The answer a backend that holds ``token`` gives to ``nonce``."""
+    key, data = token.encode("ascii"), _PROOF_DOMAIN + nonce.encode("ascii")
+    return hmac.new(key, data, hashlib.sha256).hexdigest()
+
+
+def prove(client: httpx.Client, base_url: str, who: str = "the listener") -> str | None:
+    """``None`` when the listener at ``base_url`` ("scheme://host:port...") holds this
+    user's token, else the sentence saying that ``who`` could not be shown to and that
+    nothing was sent. Run it BEFORE a request that carries the token, a password or a
+    key; ``httpx.HTTPError`` from a refused connection is the caller's to handle (a
+    dead listener is not a stranger)."""
+    why = _unproven(client, base_url)
+    if why is None:
+        return None
+    return (
+        f"{who} could not be shown to be this user's backend ({why}); "
+        "nothing was sent to it"
+    )
+
+
+def _unproven(client: httpx.Client, base_url: str) -> str | None:
+    token = read()
+    if not token:
+        return "this shell has no backend token to check it against"
+    nonce = secrets.token_hex(16)
+    parts = urllib.parse.urlsplit(base_url)
+    url = parts._replace(path=PROOF_PATH, query=f"nonce={nonce}", fragment="")
+    reply = client.get(url.geturl())
+    if reply.status_code != 200:  # noqa: PLR2004  PERMANENT(HTTP OK)
+        return (
+            f"it did not answer the proof request (HTTP {reply.status_code}): not a "
+            "backend of this release, or not this user's"
+        )
+    if not hmac.compare_digest(reply.text.strip(), proof_of(token, nonce)):
+        return "it answered the proof request with a proof that is not this user's"
+    return None
 
 
 async def _unauthorized(send: Send) -> None:

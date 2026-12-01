@@ -33,6 +33,7 @@ from vault_helpers import (
 )
 
 OWN = "2.1.71"
+REAL_REQUEST = cli_login._request  # the autouse fixture below replaces it
 
 
 @pytest.fixture(autouse=True)
@@ -325,7 +326,112 @@ class _Client:
 def client(monkeypatch):
     _Client.seen, _Client.outcome = [], None
     monkeypatch.setattr(httpx, "Client", _Client)
+    # these tests are about the shape of the request: the proof has its own below
+    monkeypatch.setattr(backend_token, "prove", lambda _client, _base, _who="": None)
     return _Client
+
+
+# ------------------------------------------- the listener must prove it is ours (M7)
+
+
+@pytest.fixture
+def strangers_listener(monkeypatch):
+    """A real loopback listener (a thread) that answers everything, as whatever bound a
+    dead backend's port would, and records what reached it. It never learns a token."""
+    import http.server
+    import threading
+
+    got: list[tuple[str, dict, bytes]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _any(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            got.append((self.path, dict(self.headers), body))
+            payload = b'{"unlocked": true, "exists": true, "entries": 1}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            return
+
+    Handler.do_GET = Handler.do_POST = (
+        Handler._any
+    )  # the names http.server dispatches on
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(backend_token, "read", lambda path=None: "T" * 43)
+    monkeypatch.setattr(
+        backend_token, "auth_headers", lambda path=None: {"authorization": "Bearer X"}
+    )
+    yield server.server_port, got
+    server.shutdown()
+    server.server_close()
+
+
+def test_nothing_secret_is_sent_to_a_listener_that_cannot_prove_it_holds_the_token(
+    strangers_listener, monkeypatch
+):
+    """M7: it answers 'unlocked' to anything. The key, the password and the bearer
+    token must not reach it: the proof request is the only thing it ever sees, and it
+    carries a random nonce and no Authorization header."""
+    port, got = strangers_listener
+    answer = cli_login._ask_one(
+        {"port": port, "version": OWN},
+        vault_routes.UNLOCK_PATH,
+        "POST",
+        {"key": "SECRET-KEY", "password": "SECRET-PW"},
+    )
+    assert isinstance(answer, str) and "could not be shown to be this user's" in answer
+    assert "nothing was sent to it" in answer
+    assert [path.split("?")[0] for path, _h, _b in got] == [backend_token.PROOF_PATH]
+    assert all("authorization" not in {k.lower() for k in h} for _p, h, _b in got)
+    assert all(b == b"" for _p, _h, b in got)
+
+
+def test_a_request_to_a_listener_that_cannot_prove_it_is_refused_by_request_too(
+    strangers_listener, monkeypatch
+):
+    port, got = strangers_listener
+    monkeypatch.setattr(cli_login, "_request", REAL_REQUEST)
+    monkeypatch.setattr(
+        singleton, "_probe_backend_status", lambda: ("responsive", port)
+    )
+    with pytest.raises(cli_login._NoBackendError) as caught:
+        cli_login._request("POST", vault_routes.UNLOCK_PATH, {"key": "SECRET-KEY"})
+    assert "nothing was sent to it" in str(caught.value)
+    assert all(b == b"" for _p, _h, b in got)
+
+
+def test_the_proof_is_made_by_the_real_middleware_and_checked_by_the_client(
+    monkeypatch,
+):
+    """The honest side: the middleware answers the nonce with the HMAC of this user's
+    token, unauthenticated; a client holding that token accepts it, one holding
+    another does not, and a bad nonce is a 400."""
+    from starlette.applications import Starlette
+    from starlette.middleware import Middleware
+    from starlette.testclient import TestClient
+
+    token = "t" * 43
+    app = Starlette(
+        middleware=[Middleware(backend_token.BearerTokenMiddleware, token=token)]
+    )
+    with TestClient(app, base_url="http://127.0.0.1:9") as ours:
+        monkeypatch.setattr(backend_token, "read", lambda path=None: token)
+        assert backend_token.prove(ours, "http://127.0.0.1:9") is None
+        monkeypatch.setattr(backend_token, "read", lambda path=None: "u" * 43)
+        assert "not this user's" in backend_token.prove(ours, "http://127.0.0.1:9")
+        monkeypatch.setattr(backend_token, "read", lambda path=None: None)
+        assert "no backend token" in backend_token.prove(ours, "http://127.0.0.1:9")
+        bad = ours.get(backend_token.PROOF_PATH, params={"nonce": "../x"})
+        assert bad.status_code == 400
+        other = ours.get("/anything")
+        assert other.status_code == 401  # everything else still needs the token
 
 
 def test_a_request_to_a_backend_keeps_the_token_and_trust_env_off(client, monkeypatch):
