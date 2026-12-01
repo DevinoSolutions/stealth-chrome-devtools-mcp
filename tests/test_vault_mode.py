@@ -24,6 +24,7 @@ from fakes import FakeBrowserManager, call_tool
 from stealth_chrome_devtools_mcp import cli_login, cli_login_fleet
 from stealth_chrome_devtools_mcp.embedded import (
     backend_registry,
+    backend_token,
     dynamic_hook_ai_interface,
     dynamic_hook_system,
     vault_crypto,
@@ -287,7 +288,7 @@ async def test_the_route_says_which_tool_ran_and_nothing_else():
 
 
 def test_the_status_and_the_unlock_route_have_no_taint_left_in_them(key):
-    assert set(vault_store.status()) == {"exists", "unlocked", "expires_in"}
+    assert set(vault_store.status()) == {"exists", "unlocked", "expires_in", "vault"}
     assert not hasattr(vault_mode, "Tainted")
     assert not hasattr(vault_mode, "unlock_gate")
 
@@ -336,6 +337,9 @@ def _backends(monkeypatch, replies, *, gone=True, pids=None):
             return answer
 
     monkeypatch.setattr(httpx, "Client", Client)
+    # these tests are about what a backend SAYS it ran; whether it is ours to ask is
+    # test_cli_login_fleet's question (the fake listener has no /proof route)
+    monkeypatch.setattr(backend_token, "prove", lambda _client, _base, _who="": None)
     return requests
 
 
