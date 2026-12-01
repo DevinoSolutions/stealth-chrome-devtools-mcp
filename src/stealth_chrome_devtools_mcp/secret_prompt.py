@@ -7,7 +7,11 @@ characters themselves are never written anywhere. Without a terminal it is
 ``KeyboardInterrupt`` and Ctrl+D (or end of input) raises ``EOFError``, as ``getpass``
 does. Pasted text is one ``*`` per character. A key that arrives in two parts (a Windows
 arrow key is ``\\x00`` or ``\\xe0`` and a code; a POSIX one is an escape sequence) is
-dropped whole and never becomes part of the secret.
+dropped whole and never becomes part of the secret. On Windows the byte ``\\xe0`` is
+ALSO the letter "a grave": the code of an arrow key is already waiting when its
+prefix is read (``msvcrt.kbhit``) and a typed one has nothing behind it, so only a
+prefix with a code behind it is a key to drop; otherwise it is the letter and is
+kept.
 """
 
 from __future__ import annotations
@@ -30,11 +34,19 @@ _ESC = "\x1b"
 _ESC_WAIT_S = 0.05
 
 
+def _always() -> bool:
+    return True
+
+
 def collect(
-    prompt: str, next_key: Callable[[], str], write: Callable[[str], None]
+    prompt: str,
+    next_key: Callable[[], str],
+    write: Callable[[str], None],
+    pending: Callable[[], bool] = _always,
 ) -> str:
     """Read keys until Enter, echoing ``*`` per character through *write*. *next_key*
-    returns one character (``""`` is end of input)."""
+    returns one character (``""`` is end of input). *pending* says whether another
+    key is already waiting: a two-part prefix with none behind it is a letter."""
     write(prompt)
     secret: list[str] = []
     try:
@@ -46,8 +58,15 @@ def collect(
                 raise KeyboardInterrupt
             if key in _ENTER:
                 return "".join(secret)
-            if key in _TWO_PART:
+            if key in _TWO_PART and pending():
                 next_key()  # its code: part of the same key press
+            elif (
+                key == "\xe0"
+            ):  # "a grave": a prefix with no code behind it is a letter
+                secret.append(key)
+                write(_ECHO)
+            elif key in _TWO_PART:  # a lone "\x00" is no character
+                continue
             elif key in _ERASE:
                 if secret:
                     secret.pop()
@@ -63,6 +82,12 @@ def _windows_key() -> str:
     import msvcrt
 
     return msvcrt.getwch()
+
+
+def _windows_pending() -> bool:
+    import msvcrt
+
+    return bool(msvcrt.kbhit())
 
 
 def _read_byte(fd: int) -> bytes:
@@ -132,5 +157,5 @@ def read_secret(prompt: str) -> str:
     if not sys.stdin.isatty():
         return getpass.getpass(prompt)
     if sys.platform == "win32":
-        return collect(prompt, _windows_key, _stderr_write)
+        return collect(prompt, _windows_key, _stderr_write, _windows_pending)
     return _read_posix(prompt, _stderr_write)

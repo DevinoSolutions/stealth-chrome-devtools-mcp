@@ -56,6 +56,36 @@ def test_a_two_part_key_is_dropped_whole(prefix, code):
     assert run("ab", prefix, code, "c", "\r") == ("abc", "pw: ***\n")
 
 
+def keyed(keys, waiting):
+    """``collect`` with a fake console: *keys* typed, and ``waiting(n)`` says whether
+    another key is already waiting after *n* were read (``msvcrt.kbhit``)."""
+    it, read = iter(keys), []
+
+    def next_key():
+        read.append(next(it, ""))
+        return read[-1]
+
+    return secret_prompt.collect(
+        "pw: ", next_key, lambda _text: None, lambda: waiting(len(read))
+    )
+
+
+def test_a_typed_a_grave_is_kept_it_is_the_same_byte_as_an_arrow_prefix():
+    """M6: the byte is the letter "a grave" AND the prefix of every arrow key; with
+    nothing waiting behind it, it and the key after it are part of the secret."""
+    assert keyed(["a", "\xe0", "b", "\r"], waiting=lambda n: False) == "a\xe0b"
+    assert keyed(["\xe0", "\r"], waiting=lambda n: False) == "\xe0"
+
+
+def test_an_arrow_key_with_its_code_waiting_is_still_dropped_whole():
+    assert keyed(["a", "\xe0", "H", "b", "\r"], waiting=lambda n: n == 2) == "ab"
+    assert keyed(["a", "\x00", ";", "b", "\r"], waiting=lambda n: n == 2) == "ab"
+
+
+def test_a_lone_nul_prefix_is_never_part_of_the_secret():
+    assert keyed(["a", "\x00", "b", "\r"], waiting=lambda n: False) == "ab"
+
+
 def test_other_control_characters_are_not_part_of_the_secret():
     assert run("a", "\t", "\x1b", "\x01", "b", "\r") == ("ab", "pw: **\n")
 
@@ -112,8 +142,8 @@ def test_without_a_terminal_it_is_getpass_exactly(monkeypatch):
 
 
 def test_on_windows_the_keys_come_from_getwch_and_go_to_stderr(monkeypatch, capsys):
-    keys = iter("ab\x00Hc\b\r")
-    fake = types.SimpleNamespace(getwch=lambda: next(keys))
+    keys = list("ab\x00Hc\b\r")
+    fake = types.SimpleNamespace(getwch=lambda: keys.pop(0), kbhit=lambda: bool(keys))
     monkeypatch.setitem(sys.modules, "msvcrt", fake)
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "stdin", Tty())
