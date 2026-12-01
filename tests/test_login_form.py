@@ -162,6 +162,25 @@ PAGES = {
       <form><input id=real_user type=email autocomplete=username>
       <input id=real_pw type=password autocomplete=current-password>
       <button type=submit>SIGN IN</button></form>""",
+    # a decoy FAR to the right under a root that clips: nothing there can be scrolled to
+    "/trap-far-right": """<style>body{overflow-x:hidden}</style>"""
+    + TRAP_REAL
+    + """<div style="position:absolute;left:5000px;top:10px">"""
+    + TRAPS
+    + "</div>",
+    "/trap-far-below": TRAP_REAL
+    + """<div style="position:absolute;left:10px;top:90000px">"""
+    + TRAPS
+    + "</div>",
+    # a decoy password in the document BEFORE the real one, far right under a clipping root
+    "/trap-far-right-before-real-password": """<style>body{overflow-x:hidden}</style>
+      <div style="position:absolute;left:5000px"><input id=_bcn_password type=password
+      autocomplete=current-password></div>
+      <form><input id=real_user type=email autocomplete=username>
+      <input id=real_pw type=password autocomplete=current-password>
+      <button type=submit>SIGN IN</button></form>""",
+    "/opacity-link": """<a id=ghost href="/signin" style="opacity:0">Sign in</a>
+      <a id=seen href="/other">Cart</a>""",
     "/hostile": """<script>
       HTMLInputElement.prototype.getClientRects = () => [];
       window.getComputedStyle = () => ({display: 'none', visibility: 'hidden'});
@@ -508,6 +527,8 @@ TRAP_PAGES = [
     "/trap-aria-hidden",
     "/trap-tabindex",
     "/trap-covered",
+    "/trap-far-right",
+    "/trap-far-below",
 ]
 
 
@@ -553,3 +574,36 @@ async def test_the_current_password_with_a_visible_submit_comes_first(site, tmp_
     ) as tab:
         password, _ = await login_form.find_field(tab, "password")
         assert await _read(password, "(e) => e.id") == "real_pw"
+
+
+async def test_a_decoy_far_right_under_a_clipping_root_is_not_the_password(
+    site, tmp_path
+):
+    """M3: only a NEGATIVE offset used to count as off-screen, so a decoy at
+    ``left:5000px`` under ``body{overflow-x:hidden}`` passed and, being first, won."""
+    async with _tab_on(site, "/trap-far-right-before-real-password", tmp_path) as tab:
+        password, _ = await login_form.find_field(tab, "password")
+        assert await _read(password, "(e) => e.id") == "real_pw"
+
+
+async def test_a_link_the_page_hides_is_not_one_to_follow(site, tmp_path):
+    """M4: the walker used its own, weaker visibility test: an ``opacity:0`` "Sign in"
+    link was followed. There is one test of what a person could see."""
+    async with _tab_on(site, "/opacity-link", tmp_path) as tab:
+        records = await login_form.link_records(tab)
+    assert [r["text"] for r in records] == ["Cart"]
+
+
+def test_a_sign_in_control_is_an_offer_whatever_its_words_say():
+    """M5: "ログイン" -> /login has words, so the href used to be ignored."""
+
+    def offered(**fields):
+        return login_form.offers_sign_in(
+            [{"text": "", "label": "", "title": "", **fields}]
+        )
+
+    assert offered(text="ログイン", href="https://x.example/login") is True
+    assert offered(text="Mon compte", href="https://x.example/connexion") is True
+    assert offered(text="Sign out", href="https://x.example/logout") is False
+    assert offered(text="ログアウト", href="https://x.example/signout") is False
+    assert offered(text="Cart", href="https://x.example/cart") is False

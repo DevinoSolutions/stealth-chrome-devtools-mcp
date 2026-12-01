@@ -18,7 +18,7 @@ from stealth_chrome_devtools_mcp.embedded import login_cause, vault_store
 SENTENCES = [
     (
         "logged_in",
-        "signed in (a session cookie, and the login page sent us on)",
+        "signed in (a session cookie, and the site's home page offers no sign-in)",
         "signed_in",
     ),
     (
@@ -103,12 +103,12 @@ SENTENCES = [
     ),
     (
         "needs_user",
-        "a cookie was set, but the login page still does not show a signed-in session",
+        "a cookie was set, but the site's home page still offers to sign in; look at it",
         "not_confirmed",
     ),
     (
         "needs_user",
-        "a cookie was set but the login page could not be checked",
+        "the page left the login's hosts, but the site's home page never settled to show a signed-in page; look at it",
         "not_confirmed",
     ),
     (
@@ -273,3 +273,21 @@ def test_the_audit_line_keeps_cause_next_and_detail_and_no_other_key(audit):
     assert row["cause"] == "no_form" and row["next"] == "`stealthy login list`"
     assert len(row["detail"]) == 600
     assert "password" not in row and "leak" not in audit.read_text(encoding="utf-8")
+
+
+def test_a_refusal_never_carries_the_username_or_password_it_was_typed_with():
+    """M2: the sentence and the fix that leave a login are scrubbed like the trace."""
+    from stealth_chrome_devtools_mcp.embedded import login_flow, login_trace
+    from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
+
+    token = login_trace.start("shop")
+    try:
+        login_trace.know(
+            username="alice-the-user", password="Tr0ub4dor&3-x", show_username=False
+        )
+        error = ToolError("the page said alice-the-user Tr0ub4dor&3-x and went away")
+        facts = login_flow._explain(error, "refused")
+    finally:
+        login_trace.end(token)
+    for text in (str(error), *facts.values()):
+        assert "alice-the-user" not in text and "Tr0ub4dor" not in text, text

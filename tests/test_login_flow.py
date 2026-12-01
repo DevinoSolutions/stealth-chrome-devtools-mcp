@@ -165,6 +165,31 @@ def _handler(site):
                 )
             if path == "/two/login":
                 return self._send(200, USERNAME_STEP)
+            if path == "/":
+                # the site's own home page: a signed-in visitor sees an account link
+                # and a way out, anyone else a "Sign in" link
+                if site.signed_in(self):
+                    return self._send(
+                        200,
+                        '<html><body><a href="/account">Account</a> '
+                        '<a href="/sign-out">Sign out</a></body></html>',
+                    )
+                return self._send(
+                    200,
+                    '<html><body><a href="/login">Sign in</a> '
+                    '<a href="/cart">Cart</a></body></html>',
+                )
+            if path == "/sso-login":
+                # shows its form once; with the tracking cookie it redirects anyone
+                if "track=1" in self.headers.get("Cookie", ""):
+                    return self._send(302, "", [("Location", "/landing")])
+                return self._send(200, LOGIN_FORM.format(action="/sso-login", note=""))
+            if path == "/landing":
+                return self._send(
+                    200,
+                    '<html><body><a href="/login">Sign in</a> '
+                    '<a href="/cart">Cart</a></body></html>',
+                )
             if path == "/home":
                 if not site.signed_in(self):
                     return self._send(302, "", [("Location", "/login")])
@@ -202,6 +227,13 @@ def _handler(site):
                         ("Set-Cookie", f"csrf={secrets.token_hex(8)}; Path=/"),
                         ("Location", "/locked-page"),
                     ],
+                )
+            if self.path == "/sso-login":
+                # ANY password: a tracking cookie (no session) and a redirect
+                return self._send(
+                    302,
+                    "",
+                    [("Set-Cookie", "track=1; Path=/"), ("Location", "/landing")],
                 )
             if self.path == "/locked-login":
                 # a form-less page on the same host, and no session cookie
@@ -1004,7 +1036,8 @@ async def test_a_login_returns_a_trace_of_what_it_did_and_saw(site, tmp_path):
     assert trace[-1]["saw"] == {"outcome": "logged_in"}
     # where it was: scheme, host and path, never a query or a fragment
     pages = {step["page"] for step in trace if "page" in step}
-    assert pages <= {site.url("/login"), site.url("/home")}, pages
+    # (the sign-in check loads the site's root too, and says so in the trace)
+    assert pages <= {site.url("/login"), site.url("/home"), site.url("/")}, pages
     # what it saw: the kinds of field and the frame, with its host and the gate
     assert ["username", "password"] in _saw(trace, "form")
     frames = _saw(trace, "frames")[0]
@@ -1140,3 +1173,25 @@ async def test_a_first_page_that_settled_empty_is_loaded_again_without_waiting_i
     waited_ms = again["ms"] - steps["waiting for the login form"]["ms"]
     assert waited_ms < 8000, waited_ms
     assert "settled with no form and no frame" in again["saw"]["reload"]
+
+
+async def test_a_redirect_and_a_cookie_that_leave_the_site_still_offering_sign_in_is_not_logged_in(
+    site, tmp_path
+):
+    """The false positive found on a real site: the sign-in URL sends the browser on
+    and a cookie is set, for reasons other than a session, and the page it lands on
+    still offers "Sign in". ``needs_user``, never ``logged_in``."""
+    unlocked_vault({"work": _entry(site, "/sso-login")})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+    assert result["outcome"] == "needs_user", result
+    assert result["cause"] == "not_confirmed", result
+    assert "still offers to sign in" in result["detail"], result
+
+
+async def test_a_real_sign_in_is_confirmed_on_the_sites_home_page(site, tmp_path):
+    unlocked_vault({"work": _entry(site)})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+    assert result["outcome"] == "logged_in", result
+    assert "home page offers no sign-in" in result["detail"], result

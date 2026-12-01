@@ -151,6 +151,24 @@ const why = (el) => {
     const [dx, dy] = fixed ? [0, 0] : [scrollX, scrollY];
     if (right + dx <= 0 || bottom + dy <= 0) return 'offscreen';
     if (fixed && (left >= innerWidth || top >= innerHeight)) return 'offscreen';
+    // The positive direction (a decoy at left:5000px): past the end of the page, or
+    // past the window when the page's root clips what lies there (overflow hidden/clip
+    // on html or body is a root clip: nothing past the window can be scrolled to).
+    if (!fixed) {
+        const root = document.documentElement;
+        const clips = (v) => v === 'hidden' || v === 'clip';
+        const rootX = clips(getComputedStyle(root).overflowX)
+            || clips(getComputedStyle(document.body).overflowX);
+        const rootY = clips(getComputedStyle(root).overflowY)
+            || clips(getComputedStyle(document.body).overflowY);
+        if (left + dx >= Math.max(root.scrollWidth, innerWidth)
+            || top + dy >= Math.max(root.scrollHeight, innerHeight)) {
+            return 'offscreen';
+        }
+        if ((rootX && left >= innerWidth) || (rootY && top >= innerHeight)) {
+            return 'offscreen';
+        }
+    }
     const [x, y] = [(left + right) / 2, (top + bottom) / 2];
     if (x >= 0 && y >= 0 && x < innerWidth && y < innerHeight) {
         const hit = document.elementFromPoint(x, y);
@@ -292,7 +310,7 @@ _REACH_JS = """
 const reach = Array.from(document.querySelectorAll(
     'a[href], button, [role=button], [role=link], '
     + 'input[type=submit], input[type=button]'
-)).filter(visible).slice(0, 200);
+)).filter((el) => why(el) === '').slice(0, 200);
 const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
 const textOf = (el) => clean(el.innerText || el.value);
 """
@@ -731,14 +749,21 @@ def offers_sign_in(records: list[dict[str, object]]) -> bool:
     in. Wider than :func:`rank_links` on purpose, which leaves out "sign in with
     Google" (not a way to the form) and counts "Account" (a way, for a signed-in
     page too): here a "sign in" in ANY wording, with any target, is an offer; only
-    a sign-out control is not. An icon with no words counts by where it leads."""
-    for record in records:
-        words = " ".join(
-            str(record.get(field) or "") for field in ("text", "label", "title")
+    a sign-out control is not. A control counts by where it leads too, whatever
+    its words say ("ログイン" -> /login), unless the page has a sign-out control
+    (a signed-in page: its "Switch Accounts" -> /ap/signin is not a way in)."""
+    rows = [
+        (
+            " ".join(str(r.get(f) or "") for f in ("text", "label", "title")),
+            str(r.get("href") or ""),
         )
+        for r in records
+    ]
+    signed_in = any(_SIGNING_OUT.search(f"{words} {href}") for words, href in rows)
+    for words, href in rows:
         if _SIGN_IN.search(words) and not _SIGNING_OUT.search(words):
             return True
-        if not words.strip() and _HREF_SIGN_IN.search(str(record.get("href") or "")):
+        if not signed_in and _HREF_SIGN_IN.search(href):
             return True
     return False
 
