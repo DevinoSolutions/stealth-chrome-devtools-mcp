@@ -924,7 +924,6 @@ def after_sign_in(web, monkeypatch):
     monkeypatch.setattr(login_evidence, "session_marks", marks)
     monkeypatch.setattr(login_discover, "SETTLE_S", 0.0)
     monkeypatch.setattr(login_discover, "CONFIRM_WAIT_S", 0.1)
-    monkeypatch.setattr(login_flow, "_CONFIRM_WAIT_S", 0.1)
 
     async def verdict(home, pages, redirects=None):
         site = web({SIGN_IN: FORM_PAGE, **pages}, redirects)
@@ -944,12 +943,52 @@ async def test_a_walked_form_is_confirmed_on_the_home_page_not_the_form_url(
     assert site.visits == [HOME]  # the sign-in URL, which shows its form, is not asked
 
 
-async def test_the_form_url_says_needs_user_for_the_same_signed_in_site(after_sign_in):
-    """The contrast, and the live false negative: an entry with a login URL is still
-    confirmed by revisiting it, and that page shows its form again."""
-    site, answer = await after_sign_in(None, {HOME: SIGNED_IN_HOME})
-    assert answer[0] == "needs_user"
-    assert site.visits == [SIGN_IN]
+ROOT = "https://www.amazon.ca/"
+
+
+async def test_an_entry_with_a_login_url_is_confirmed_on_its_hosts_root_too(
+    after_sign_in,
+):
+    """ONE rule for every kind of entry (T-22231): the form's own URL is no judge
+    (it shows its form again for a person who is signed in), so the root of the host
+    the page landed on is asked, exactly as for a walked entry."""
+    site, answer = await after_sign_in(None, {ROOT: SIGNED_IN_HOME})
+    assert answer[0] == "logged_in", answer
+    assert site.visits == [ROOT]  # not the sign-in URL
+
+
+async def test_a_login_url_redirected_with_a_cookie_but_still_offering_sign_in_is_not_logged_in(
+    after_sign_in,
+):
+    """The false positive found on a real site: the sign-in URL sends the browser on
+    and a cookie is set (sites do both for reasons other than a session), and the
+    landing page still shows its "Sign in" header link."""
+    site, answer = await after_sign_in(None, {ROOT: SIGNED_OUT_HOME})
+    assert answer[0] == "needs_user", answer
+    assert "still offers to sign in" in answer[1]
+    assert site.visits == [ROOT]
+
+
+async def test_leaving_the_login_hosts_is_a_reason_to_ask_not_proof(web, monkeypatch):
+    """The old shortcut (a page on another host is logged_in) is gone: the login
+    host's own root is asked, and a sign-in offer there is needs_user."""
+    monkeypatch.setattr(login_discover, "SETTLE_S", 0.0)
+    monkeypatch.setattr(login_discover, "CONFIRM_WAIT_S", 0.1)
+    site = web({ROOT: SIGNED_OUT_HOME, "https://app.other.example/": {}})
+    site.url = "https://app.other.example/"
+    baseline = login_flow._Baseline([SIGN_IN], frozenset(), SIGN_IN, False, None)
+    answer = await login_flow._verdict(
+        None, HOSTS, "https://app.other.example/", baseline
+    )
+    assert answer[0] == "needs_user", answer
+    assert answer[1].startswith("the page left the login's hosts, but")
+    assert site.visits == [ROOT]
+    site = web({ROOT: SIGNED_IN_HOME, "https://app.other.example/": {}})
+    site.url = "https://app.other.example/"
+    answer = await login_flow._verdict(
+        None, HOSTS, "https://app.other.example/", baseline
+    )
+    assert answer[0] == "logged_in", answer
 
 
 async def test_a_home_page_that_still_offers_to_sign_in_is_needs_user(after_sign_in):
@@ -1056,13 +1095,20 @@ async def test_the_walk_that_found_the_form_names_where_it_started(web):
         (link("Déconnexion"), False),
         (link("Account & Lists"), False),
         (link("Your Orders"), False),
-        (link("Switch Accounts", "https://www.amazon.ca/ap/signin?switch=1"), False),
         (link("Sign up"), False),
         (link("", "https://example.com/home"), False),
     ],
 )
 def test_offers_sign_in(record, offers):
     assert login_form.offers_sign_in([record]) is offers
+
+
+def test_a_switch_accounts_link_to_sign_in_is_an_offer_only_on_a_page_with_no_sign_out():
+    """M5 widened the href rule (a control counts by where it leads); the live amazon.ca
+    case stays: on a page that has a sign-out control the page is signed in."""
+    switch = link("Switch Accounts", "https://www.amazon.ca/ap/signin?switch=1")
+    assert login_form.offers_sign_in([switch]) is True
+    assert login_form.offers_sign_in([switch, link("Sign Out")]) is False
 
 
 def test_nothing_to_press_offers_nothing():

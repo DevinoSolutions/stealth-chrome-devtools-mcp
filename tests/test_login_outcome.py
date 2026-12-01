@@ -67,7 +67,7 @@ def script(monkeypatch, readings, marks=NO_MARKS, confirm=None):
     async def session_marks(_tab, _urls):
         return marks
 
-    async def confirm_(_tab, _hosts, _login_url):
+    async def confirm_(_tab, _hosts, _home, _lead=""):
         visits.append(1)
         return confirm or ("logged_in", "signed in")
 
@@ -99,10 +99,12 @@ async def test_a_changed_cookie_counts(monkeypatch):
     assert (await outcome(before_marks=SESSION))[0] == "logged_in"
 
 
-async def test_leaving_the_login_hosts_is_evidence_with_no_revisit(monkeypatch):
+async def test_leaving_the_login_hosts_is_asked_about_never_taken_as_proof(
+    monkeypatch,
+):
     visits = script(monkeypatch, [(NO_FORM, ELSEWHERE, NEW)])
     assert (await outcome())[0] == "logged_in"
-    assert visits == []
+    assert visits == [1]  # the same confirmation as for a cookie
 
 
 async def test_a_new_form_less_page_with_no_cookie_is_needs_user(monkeypatch):
@@ -126,62 +128,10 @@ async def test_a_locked_page_that_sets_a_cookie_is_not_logged_in(monkeypatch):
         monkeypatch,
         [(NO_FORM, LOCKED, NEW)],
         marks=CSRF,
-        confirm=("needs_user", "a cookie was set, but the login page still shows"),
+        confirm=("needs_user", "a cookie was set, but the home page still shows"),
     )
     result = await outcome()
     assert result[0] == "needs_user"
-
-
-# ------------------------------------------------------------- the revisit
-
-
-class RevisitTab:
-    """The tab :func:`login_flow._confirm` navigates: answers ``Page.navigate``."""
-
-    def __init__(self, error=""):
-        self.error = error
-        self.navigated = []
-
-    async def send(self, command):
-        self.navigated.append(next(command)["params"]["url"])
-        command.close()
-        return ("frame", "loader", self.error or None)
-
-
-def revisit(monkeypatch, state, url):
-    async def wait_for(_tab, _seconds, ready, _hosts=None):
-        assert ready(state, url) in (True, False)
-        return state, url
-
-    monkeypatch.setattr(login_flow, "_wait_for", wait_for)
-
-
-async def test_the_revisit_that_is_sent_on_is_logged_in(monkeypatch):
-    revisit(monkeypatch, NO_FORM, HOME)
-    tab = RevisitTab()
-    result = await login_flow._confirm(tab, HOSTS, LOGIN_URL)
-    assert result[0] == "logged_in"
-    assert tab.navigated == [LOGIN_URL]
-
-
-async def test_the_revisit_that_shows_the_form_again_is_needs_user(monkeypatch):
-    revisit(monkeypatch, {**NO_FORM, "username": True, "password": True}, LOGIN_URL)
-    assert (await login_flow._confirm(RevisitTab(), HOSTS, LOGIN_URL))[0] == (
-        "needs_user"
-    )
-
-
-async def test_the_revisit_that_stays_put_without_a_form_is_needs_user(monkeypatch):
-    revisit(monkeypatch, NO_FORM, LOGIN_URL)
-    assert (await login_flow._confirm(RevisitTab(), HOSTS, LOGIN_URL))[0] == (
-        "needs_user"
-    )
-
-
-async def test_a_revisit_that_cannot_load_is_needs_user(monkeypatch):
-    assert (
-        await login_flow._confirm(RevisitTab(error="net::ERR_X"), HOSTS, LOGIN_URL)
-    )[0] == "needs_user"
 
 
 # ------------------------------------------------------------- rejected

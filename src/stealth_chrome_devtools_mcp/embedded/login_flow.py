@@ -116,8 +116,6 @@ _STABLE_POLLS = 2
 #: still in flight and signs in seconds later.
 _REJECT_POLLS = 3
 _REJECT_SETTLE_S = 2.0
-#: How long the login page has, once a session cookie appeared, to stop offering a form.
-_CONFIRM_WAIT_S = 4.0
 
 _GENERIC_ORIGIN_REFUSAL = (
     "the page is not on a host this login may be used on; nothing was typed"
@@ -162,6 +160,10 @@ _FORM_HOST: contextvars.ContextVar[str] = contextvars.ContextVar(
 )
 
 
+#: The longest sentence (or command) that leaves a login, after its secrets are taken
+#: out (:func:`login_trace.scrub`).
+_SAID_CAP = 1500
+
 #: The label of the login being run, for the one command a person is told to type
 #: (:func:`_framed_elsewhere`); empty outside a run.
 _LABEL: contextvars.ContextVar[str] = contextvars.ContextVar("login_label", default="")
@@ -195,6 +197,8 @@ async def run(
         outcome = str(result["outcome"])
         login_trace.finish(outcome)
         login_cause.attach(result, label)
+        for key in ("detail", "next"):  # nothing a page chose leaves unscrubbed
+            result[key] = login_trace.scrub(result[key], _SAID_CAP)
         facts = {key: str(result[key]) for key in ("cause", "next", "detail")}
         result.setdefault("trace", login_trace.snapshot())
         return result
@@ -214,7 +218,7 @@ def _explain(error: ToolError, outcome: str) -> dict[str, str]:
     """End a refusal's message with its fix and the trace as one line (when a step was
     taken); the cause, fix and sentence the audit line keeps."""
     login_trace.finish(outcome)
-    say, label = str(error), _LABEL.get()
+    say, label = login_trace.scrub(str(error), _SAID_CAP), _LABEL.get()
     cause = login_cause.of(outcome, say)
     facts = {"cause": cause, "next": login_cause.fix(cause, label, say), "detail": say}
     say += login_cause.tail(cause, label, say)
@@ -930,62 +934,58 @@ async def _verdict(
     """The page settled with no login form: ``logged_in`` only on evidence, and
     ``needs_user`` whenever the evidence is ambiguous.
 
-    * the page left the login's hosts: signed in (the spec's rule);
-    * otherwise a cookie for the login hosts must be new or changed since before
-      Enter AND the login page must then no longer offer its form
-      (:func:`_confirm`). A cookie alone proves nothing: sites set one on every
-      response (a CSRF token, a load balancer), a "locked" page included."""
-    if _left(url, hosts):
-        return "logged_in", "signed in (the page left the login's hosts)"
-    now = await login_evidence.session_marks(
-        tab, login_evidence.urls_for(hosts, url) or baseline.urls
-    )
-    if not login_evidence.gained(baseline.marks, now):
-        return (
-            "needs_user",
-            "the page changed after the password but gave no sign of a session (no "
-            "cookie was set and it did not leave the login's hosts); look at it",
+    ONE rule for every kind of entry (:func:`_confirm`): the site's own home page,
+    opened afresh, must stay on the entry's hosts, settle, and show no form and no
+    "sign in". A cookie alone proves nothing (sites set one on every response, a
+    "locked" page included), and neither does being sent to another page or host
+    (a sign-in URL is redirected for reasons other than a session). What comes first
+    is only a reason to ask: a cookie for the login hosts that is new or changed
+    since before Enter, or the page leaving them (their cookies are not ours to
+    read)."""
+    left = _left(url, hosts)
+    if not left:
+        now = await login_evidence.session_marks(
+            tab, login_evidence.urls_for(hosts, url) or baseline.urls
         )
-    if baseline.home is not None:  # found by walking: its form URL is no judge
-        return await _confirm_home(tab, hosts, baseline.home)
-    return await _confirm(tab, hosts, baseline.login_url)
+        if not login_evidence.gained(baseline.marks, now):
+            return (
+                "needs_user",
+                "the page changed after the password but gave no sign of a session "
+                "(no cookie was set and it did not leave the login's hosts); look "
+                "at it",
+            )
+    # a walked entry asks the page the walk started from; else the root of the host
+    # the page is on, or of the login's own host when it left them
+    home = baseline.home or _root(baseline.login_url if left else url)
+    return await _confirm(
+        tab,
+        hosts,
+        home,
+        "the page left the login's hosts" if left else "a cookie was set",
+    )
 
 
-async def _confirm_home(tab: Tab, hosts: list[str], home: str) -> tuple[str, str]:
-    """:func:`_confirm` for a form that was FOUND by walking from ``home``: a sign-in
-    link carries one-time parameters, so revisiting it shows a form (or an error) even
-    when the sign-in took. The page the walk started from is asked instead
-    (:func:`login_discover.signed_in`); anything but a clear answer is
-    ``needs_user``."""
+def _root(url: str) -> str:
+    """``scheme://host[:port]/`` of ``url`` (no credentials, path or query)."""
+    parts = urllib.parse.urlsplit(url)
+    port = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme}://{parts.hostname}{port}/"
+
+
+async def _confirm(
+    tab: Tab, hosts: list[str], home: str, lead: str = "a cookie was set"
+) -> tuple[str, str]:
+    """Was the sign-in taken? Ask ``home`` (:func:`login_discover.signed_in`): it must
+    be on the entry's hosts, settle, and show neither a form nor a "sign in". Anything
+    but that clear answer is ``needs_user`` with the reason, never a guessed
+    ``logged_in``."""
     why = await login_discover.signed_in(_ops(tab, hosts), home)
     if why is not None:
-        return "needs_user", f"a cookie was set, but {why}; look at it"
+        return "needs_user", f"{lead}, but {why}; look at it"
     return (
         "logged_in",
-        "signed in (a session cookie, and the home page offers no sign-in)",
+        "signed in (a session cookie, and the site's home page offers no sign-in)"
+        if lead == "a cookie was set"
+        else "signed in (the page left the login's hosts, and the site's home page "
+        "offers no sign-in)",
     )
-
-
-async def _confirm(tab: Tab, hosts: list[str], login_url: str) -> tuple[str, str]:
-    """A cookie appeared: visit the login page again. A site that took the sign-in
-    sends the person on; one that shows its form again did not (or cannot be told,
-    and then the answer is ``needs_user``, never a guessed ``logged_in``)."""
-    _at("visiting the login page again to confirm")
-    if await _navigate(tab, login_url):
-        return "needs_user", "a cookie was set but the login page could not be checked"
-    state, url = await _wait_for(
-        tab,
-        _CONFIRM_WAIT_S,
-        lambda s, u: _has_form(s, u) or _moved_on(u, hosts, login_url),
-        hosts,
-    )
-    if _has_form(state, url) or not _moved_on(url, hosts, login_url):
-        frames = await login_form.frame_count(tab)
-        return (
-            "needs_user",
-            "a cookie was set, but the login page still does not show a signed-in "
-            "session (it offers its form, or stays put"
-            + (f"; {frames} frame(s) on it show no form yet" if frames else "")
-            + "); look at it",
-        )
-    return "logged_in", "signed in (a session cookie, and the login page sent us on)"

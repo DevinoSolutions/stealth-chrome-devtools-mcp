@@ -83,6 +83,7 @@ _RULES: tuple[tuple[str, str | None, str | None], ...] = (
     ("typing_failed", None, "went away before it could be typed into"),
     ("no_password_step", None, "did not ask for a password"),
     ("not_confirmed", None, "a cookie was set"),
+    ("not_confirmed", None, "the page left the login's hosts, but"),
     ("not_confirmed", None, "gave no sign of a session"),
     ("not_confirmed", None, "went back to its first step"),
     ("not_confirmed", None, "gave no clear answer"),
