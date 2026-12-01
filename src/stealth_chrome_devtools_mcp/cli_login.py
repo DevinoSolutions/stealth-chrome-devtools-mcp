@@ -426,9 +426,7 @@ def _request(method: str, path: str, body: object = None) -> tuple[int, dict]:
         with httpx.Client(trust_env=False, timeout=10.0) as client:
             who = f"the listener on port {port}"
             if refused := backend_token.prove(client, base, who):  # before ANY secret
-                raise _NoBackendError(
-                    refused, hint="`stealthy restart` starts your own"
-                )
+                raise _NoBackendError(refused, hint="`stealthy restart` starts yours")
             reply = client.request(
                 method, url.geturl(), json=body, headers=backend_token.auth_headers()
             )
@@ -838,6 +836,8 @@ def _cmd_unlock(args: argparse.Namespace) -> int:
         vault_crypto.open_sealed(key, document)
     except vault_crypto.VaultError as exc:
         raise _RefusedError(vault_crypto.refusal(exc)) from None
+    # a backend that started while the passphrase was typed: checked again, at the send
+    _refuse_while_resident(_backend_problems(), "nothing was unlocked")
     reports = cli_login_fleet.hand_key(key, args.duration)
     if not reports:
         raise _NoBackendError(

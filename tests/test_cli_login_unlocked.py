@@ -73,6 +73,7 @@ class Fleet:
         self.status: dict[int, dict] = {}  # port -> a scripted status answer
         self.add_reply: tuple[int, dict] | None = None  # scripted answer to an add
         self.before_add = None  # called just before an add is sent
+        self.lost_reply = None  # "wrote": the add lands, the answer is lost
         monkeypatch.setattr(
             cli_login, "_census", lambda: ([dict(e) for e in self.entries], [])
         )
@@ -89,6 +90,12 @@ class Fleet:
                 self.before_add()
             if self.add_reply:
                 return cli_login._Answer(entry["port"], entry, _Reply(*self.add_reply))
+            if self.lost_reply:  # a timeout: the backend may or may not have written
+                if self.lost_reply == "wrote":
+                    self.client.request(method, path, json=body, headers=AUTH)
+                return (
+                    f"the backend on port {entry['port']} did not answer (ReadTimeout)"
+                )
         reply = self.client.request(method, path, json=body, headers=AUTH)
         return cli_login._Answer(entry["port"], entry, reply)
 
@@ -356,6 +363,45 @@ def test_a_label_derived_from_the_site_that_is_taken_without_a_terminal_is_refus
     )  # fmt: skip
     assert code == 1  # the old path, which refuses it: a route is never used here
     assert "already exists" in term.err
+
+
+def test_a_backend_holding_another_vault_file_is_not_the_way_in(term, fleet):
+    """L10: a CLI and a backend with different home directories use different vault
+    files, and a login added through the backend would land in the wrong one."""
+    unlocked_vault()
+    fleet.status[1] = {
+        "exists": True,
+        "unlocked": True,
+        "expires_in": None,
+        "vault": "feedfacefeedface",
+    }
+    code = add(term, hidden=[PASSPHRASE, PASSWORD, PASSWORD])  # the old order
+    assert code == 0, term.err
+    assert fleet.adds() == []  # nothing was sent to it
+    assert asked_passphrase(term)
+    assert decrypted()["shop"]["password"] == PASSWORD
+
+
+def test_an_add_whose_answer_was_lost_after_the_write_is_reported_as_added(term, fleet):
+    """L10: a 5 s timeout after the backend wrote was DECLINED, and the passphrase
+    path then ran into the login it had just been given."""
+    unlocked_vault()
+    fleet.lost_reply = "wrote"
+    code = add(term)
+    assert code == 0, term.err
+    assert not asked_passphrase(term)
+    assert "asking for the passphrase" not in term.out
+    assert decrypted()["shop"]["password"] == PASSWORD
+    assert fleet.adds() == [1]
+
+
+def test_an_add_that_never_landed_is_still_the_passphrase_prompt(term, fleet):
+    unlocked_vault()
+    fleet.lost_reply = "lost"
+    code = add(term, hidden=[PASSWORD, PASSWORD, PASSPHRASE])
+    assert code == 0, term.err
+    assert "did not answer" in term.out and "asking for the passphrase" in term.out
+    assert decrypted()["shop"]["password"] == PASSWORD
 
 
 def test_an_unlock_that_ends_between_the_status_and_the_add_falls_back_to_the_prompt(

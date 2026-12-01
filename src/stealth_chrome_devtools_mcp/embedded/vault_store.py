@@ -41,6 +41,7 @@ temporary directory.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -166,7 +167,7 @@ def _validate_password_entry(label: str, entry: Entry) -> None:
     if entry.get("login_url") is None:
         _validate_site_entry(label, entry)
         return
-    host = _login_url_host(entry.get("login_url"))
+    host = login_url_host(entry.get("login_url"))
     if host is None:
         raise _fail(
             label,
@@ -214,7 +215,7 @@ def problem(field: str, value: str) -> str | None:
     the CLI asks again at once, not after the secrets were typed."""
     if field == "label" and not _LABEL_RE.fullmatch(value):
         return "a label is 1-63 characters of a-z, 0-9 and '-', not starting with '-'"
-    if field == "login_url" and _login_url_host(value) is None:
+    if field == "login_url" and login_url_host(value) is None:
         return "the sign-in page must be an https:// URL without credentials"
     if field == "target":  # a bare `add`'s one question: read as its first word is
         try:
@@ -227,7 +228,7 @@ def problem(field: str, value: str) -> str | None:
     return None
 
 
-def _login_url_host(url: object) -> str | None:
+def login_url_host(url: object) -> str | None:
     """The lower-case host of an acceptable login URL, else ``None``."""
     if not isinstance(url, str):
         return None
@@ -288,9 +289,25 @@ def lock() -> None:
     secret_registry.clear()
 
 
+def vault_id() -> str | None:
+    """Which vault file this is: 16 hex characters of the digest of its key-derivation
+    salt (public, and kept by every rewrite), or ``None`` without a readable file. A
+    CLI and a backend with different home directories read different files, and this is
+    how they tell."""
+    try:
+        kdf = vault_crypto.read_file(VAULT_PATH).get("kdf")
+    except vault_crypto.VaultError:
+        return None
+    salt = kdf.get("salt") if isinstance(kdf, dict) else None
+    if not isinstance(salt, str):
+        return None
+    return hashlib.sha256(str(salt).encode("utf-8")).hexdigest()[:16]
+
+
 def status() -> dict[str, object]:
-    """``{"exists", "unlocked", "expires_in"}``; locks first if the unlock expired.
-    ``exists`` is vault mode's own question (:func:`vault_mode.vault_exists`)."""
+    """``{"exists", "unlocked", "expires_in", "vault"}``; locks first if the unlock
+    expired. ``exists`` is vault mode's own question (:func:`vault_mode.vault_exists`),
+    ``vault`` is :func:`vault_id`."""
     _expire()
     with _lock:
         unlocked = _key is not None
@@ -303,6 +320,7 @@ def status() -> dict[str, object]:
         "exists": vault_mode.vault_exists(),
         "unlocked": unlocked,
         "expires_in": expires_in,
+        "vault": vault_id(),
     }
 
 
@@ -469,7 +487,8 @@ def add_entry(label: str, entry: Entry) -> int:
         count = len(entries)
 
     _rewrite(append, "the vault file kept changing; nothing was added")
-    audit(label, "-", ADD_CALLER, "added")
+    where = f"site {entry['site']}; hosts {', '.join(vault_site.hosts_of(entry))}"
+    audit(label, "-", ADD_CALLER, "added", facts={"detail": where})
     return count
 
 

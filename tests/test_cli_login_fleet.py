@@ -191,6 +191,20 @@ def test_the_census_gate_still_stops_unlock_when_a_backend_ran_caller_python(
     assert posts(sent) == []
 
 
+def test_the_census_is_checked_again_after_the_passphrase_before_the_key_goes_out(
+    term, monkeypatch
+):
+    """L1: the first check is made before the prompt; a backend that ran caller Python
+    (or appeared) while the passphrase was typed must stop the key just the same."""
+    make_vault({"work": password_entry()})
+    sent = fake_fleet(monkeypatch, {1: FakeBackend(OWN)})
+    answers = iter([[], ["a backend that ran caller Python"]])
+    monkeypatch.setattr(cli_login, "_backend_problems", lambda: next(answers))
+    assert unlock(term) == 1
+    assert "nothing was unlocked" in term.err
+    assert posts(sent) == []
+
+
 # ------------------------------------------------------------------ the re-key
 
 
@@ -405,6 +419,26 @@ def test_a_request_to_a_listener_that_cannot_prove_it_is_refused_by_request_too(
         cli_login._request("POST", vault_routes.UNLOCK_PATH, {"key": "SECRET-KEY"})
     assert "nothing was sent to it" in str(caught.value)
     assert all(b == b"" for _p, _h, b in got)
+
+
+def test_try_proves_the_backend_again_just_before_it_sends_the_token(
+    strangers_listener, monkeypatch
+):
+    """L1: the census entry was proven when it was asked, but the tool calls and the
+    trace polling carry the bearer token later: they are guarded at the send too."""
+    import argparse
+
+    from stealth_chrome_devtools_mcp import cli_login_try
+
+    port, got = strangers_listener
+    monkeypatch.setattr(cli_login, "_require_terminal", lambda _verb: None)
+    monkeypatch.setattr(
+        cli_login_fleet, "unlocked_backend", lambda: {"port": port, "version": OWN}
+    )
+    with pytest.raises(cli_login._RefusedError) as caught:
+        cli_login_try.cmd_try(argparse.Namespace(label="work", share=False))
+    assert "nothing was sent to it" in str(caught.value)
+    assert [path.split("?")[0] for path, _h, _b in got] == [backend_token.PROOF_PATH]
 
 
 def test_the_proof_is_made_by_the_real_middleware_and_checked_by_the_client(

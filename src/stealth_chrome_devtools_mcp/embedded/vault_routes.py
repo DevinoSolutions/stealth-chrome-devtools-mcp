@@ -51,6 +51,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     secret_registry,
     vault_crypto,
     vault_mode,
+    vault_site,
     vault_store,
 )
 
@@ -134,6 +135,11 @@ def _parse_add(body: object) -> tuple[str, dict[str, object]] | str:
         vault_store.validate({label: new})
     except ValueError:
         return "the entry is not valid"
+    if (host := vault_store.login_url_host(new.get("login_url"))) and not (
+        vault_site.site_problem(new["site"]) is None
+        and vault_site.host_in_site(host, str(new["site"]).removeprefix("www."))
+    ):
+        return "the site must be the sign-in page's host, or a parent of it you own"
     return label, new
 
 
@@ -162,7 +168,6 @@ async def _add(request: Request) -> Response:
     if isinstance(parsed, str):
         return _bad_request(parsed)
     label, entry = parsed
-    secret_registry.register(str(entry["password"]))  # masked from here on, whatever
     try:
         count = vault_store.add_entry(label, entry)
     except ValueError:  # not reached for what _parse_add let through; never a 500
@@ -176,6 +181,7 @@ async def _add(request: Request) -> Response:
     ) as refusal:
         reason, why = _add_refusal(refusal)
         return JSONResponse({"error": why, "reason": reason}, status_code=409)
+    secret_registry.register(str(entry["password"]))  # only a login that was kept
     return JSONResponse({"added": True, "entries": count})
 
 

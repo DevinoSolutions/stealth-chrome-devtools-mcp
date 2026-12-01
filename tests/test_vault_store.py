@@ -265,19 +265,34 @@ def test_status_before_and_after():
         "exists": False,
         "unlocked": False,
         "expires_in": None,
+        "vault": None,
     }
     key = make_vault()
+    mine = vault_store.vault_id()
+    assert mine is not None and len(mine) == 16
     assert vault_store.status() == {
         "exists": True,
         "unlocked": False,
         "expires_in": None,
+        "vault": mine,
     }
     vault_store.unlock(key, None)
     assert vault_store.status() == {
         "exists": True,
         "unlocked": True,
         "expires_in": None,
+        "vault": mine,
     }
+
+
+def test_a_vault_keeps_its_id_through_a_rewrite_and_another_vault_has_another():
+    key = make_vault({"a": password_entry()})
+    first = vault_store.vault_id()
+    vault_store.unlock(key, None)
+    vault_store.add_entry("b", {**password_entry(), "frozen": None})
+    assert vault_store.vault_id() == first
+    make_vault({"a": password_entry()})  # a new file: a new salt
+    assert vault_store.vault_id() != first
 
 
 def test_status_reports_the_time_left(monkeypatch):

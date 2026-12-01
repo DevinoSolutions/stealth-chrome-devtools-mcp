@@ -334,6 +334,9 @@ def cmd_try(args: argparse.Namespace) -> int:
     port = int(backend["port"])  # type: ignore[call-overload]
     url = singleton._backend_http_url(port)
     trace_url = url.split("/mcp")[0] + vault_routes.TRACE_PATH
+    with httpx.Client(trust_env=False, timeout=5.0) as probe:  # again, at the send
+        if refused := backend_token.prove(probe, url, f"the backend on port {port}"):
+            raise _RefusedError(refused, hint="`stealthy restart` starts your own")
 
     async def call(name: str, arguments: dict[str, object]) -> object:
         return await backend_client.call_tool(
