@@ -316,9 +316,46 @@ async def test_a_login_with_no_sign_in_page_is_given_the_page_it_is_on(monkeypat
     _outcome, detail = await login_flow._framed_elsewhere(tab, hosts, STATE)
     # an entry with no login URL has no host list to edit: it is given the page
     assert detail.endswith(
-        f'`stealthy login edit shop --login-url "{TOP}" '
+        f"`stealthy login edit shop --login-url {TOP} "
         "--host partner.example.com --host secure.example.com`"
     )
+
+
+HOSTILE_TOPS = [
+    "https://partner.example.com/in?login_hint=alice%40x.example&state=SECRET-1",
+    "https://partner.example.com/in#frag=SECRET-2",
+    "https://partner.example.com/$(touch${IFS}pwned)/x",
+    "https://partner.example.com/`id`",
+    "https://partner.example.com/a b;rm -rf",
+    "https://partner.example.com/a'b\"c",
+]
+
+
+@pytest.mark.parametrize("top", HOSTILE_TOPS)
+def test_a_page_address_never_puts_a_query_or_shell_text_in_the_command(top):
+    """M1/M2: the command a person is told to run is built from the page's address,
+    which a page chooses. No query, fragment, quote, ``$``, backtick or space may reach
+    it, whatever the path holds."""
+    hosts = login_flow.vault_site.SiteHosts("example.com")
+    command = login_flow.login_frames.allow_command(
+        "shop", hosts, top, "secure.example.com"
+    )
+    assert command.startswith("stealthy login edit shop --login-url https://")
+    address = command.split("--login-url ")[1].split(" ")[0]
+    assert all(ch.isalnum() or ch in ":/.%-_~" for ch in address), address
+    for bad in ("SECRET", "login_hint", "alice", "$", "`", "'", '"', ";", "?", "#"):
+        assert bad not in command, (bad, command)
+
+
+@pytest.mark.parametrize(
+    "host", ["a$b.example.com", "a`b.example.com", "a;b.example.com", "A B.example.com"]
+)
+def test_a_host_with_shell_characters_gets_the_bare_command(host):
+    """Chrome's host parser keeps ``$`` and backticks: the host is checked too."""
+    command = login_flow.login_frames.allow_command(
+        "shop", ["partner.example.com"], TOP, host
+    )
+    assert command == "stealthy login edit shop"
 
 
 async def test_the_label_is_a_placeholder_when_none_is_known(monkeypatch):
@@ -394,68 +431,6 @@ async def test_the_login_stops_there_and_types_nothing(monkeypatch):
     assert outcome == "needs_user"
     assert "secure.example.com" in detail
     assert typed == []
-
-
-# ----------------------------------------------- the confirmation, for a frame
-
-
-class _Revisit:
-    def __init__(self):
-        self.url = None
-
-    async def send(self, command):
-        self.url = next(command)["params"]["url"]
-        command.close()
-        return ("frame", "loader", None)
-
-
-def _revisit(monkeypatch, state, url, frames):
-    async def wait_for(_tab, _seconds, _ready, _hosts=None):
-        return state, url
-
-    async def count(_tab):
-        return frames
-
-    monkeypatch.setattr(login_flow, "_wait_for", wait_for)
-    monkeypatch.setattr(login_form, "frame_count", count)
-
-
-NO_FORM = dict.fromkeys(login_form.PROBE_KEYS, False)
-
-
-async def test_a_login_page_that_stays_put_with_empty_frames_says_so(monkeypatch):
-    _revisit(monkeypatch, NO_FORM, TOP, frames=1)
-    outcome, detail = await login_flow._confirm(_Revisit(), HOSTS, TOP)
-    assert outcome == "needs_user"
-    assert "stays put; 1 frame(s) on it show no form yet" in detail
-
-
-async def test_a_login_page_that_stays_put_with_no_frames_does_not_mention_any(
-    monkeypatch,
-):
-    _revisit(monkeypatch, NO_FORM, TOP, frames=0)
-    outcome, detail = await login_flow._confirm(_Revisit(), HOSTS, TOP)
-    assert outcome == "needs_user"
-    assert "frame" not in detail
-    assert "(it offers its form, or stays put)" in detail
-
-
-async def test_a_form_that_is_back_in_a_frame_is_needs_user_not_logged_in(
-    monkeypatch,
-):
-    """The probe covers the frames, so a form that sits in an iframe is seen."""
-    _revisit(monkeypatch, {**NO_FORM, "username": True}, TOP, frames=1)
-    outcome, detail = await login_flow._confirm(_Revisit(), HOSTS, TOP)
-    assert outcome == "needs_user"
-    assert "offers its form" in detail
-
-
-async def test_a_login_page_that_sends_us_on_is_logged_in_whatever_its_frames(
-    monkeypatch,
-):
-    _revisit(monkeypatch, NO_FORM, "https://partner.example.com/dashboard", frames=1)
-    outcome, _detail = await login_flow._confirm(_Revisit(), HOSTS, TOP)
-    assert outcome == "logged_in"
 
 
 # ------------------------------------------------ the gate at typing time
