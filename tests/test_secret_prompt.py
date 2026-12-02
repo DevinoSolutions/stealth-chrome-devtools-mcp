@@ -450,3 +450,49 @@ def test_the_console_records_have_the_layout_the_win32_calls_write():
         "state": 12,
     }
     assert record.event.offset == 4
+
+
+def test_an_alt_numpad_character_arrives_on_the_alt_release_and_is_kept(console):
+    """2.8: Alt+0233 types e-acute as ONE record, the key-UP of Alt (VK_MENU) with the
+    character on it. A rule that drops every release lost it."""
+    alt_numpad = [(True, 1, 0x12, ""), (False, 1, 0x12, "\u00e9")]
+    console(_typed("a") + alt_numpad + _typed("b") + ENTER)
+    assert secret_prompt.read_secret("pw: ") == "a\u00e9b"
+
+
+def test_an_ordinary_alt_release_adds_nothing(console):
+    alt = [(True, 1, 0x12, ""), (False, 1, 0x12, "")]
+    nul = [(False, 1, 0x12, "\x00")]
+    released_other = [(False, 1, 0x41, "z")]  # any other release is still no key
+    console(_typed("a") + alt + nul + released_other + _typed("b") + ENTER)
+    assert secret_prompt.read_secret("pw: ") == "ab"
+
+
+def test_the_console_mode_has_virtual_terminal_input_cleared_and_is_restored(
+    monkeypatch,
+):
+    """2.8: with ENABLE_VIRTUAL_TERMINAL_INPUT (0x200) already on, an arrow arrives as
+    ``ESC [ A`` and ``[A`` was in the secret. The mode set while typing has it off too,
+    and the mode the console had is the one given back."""
+    import ctypes
+
+    original = 0x0007 | 0x0200 | 0x0080 | 0x0040  # line/echo/ctrl-c, VT input, others
+    modes = [original]
+
+    def get_mode(_handle, mode):
+        mode._obj.value = modes[-1]
+        return 1
+
+    def set_mode(_handle, mode):
+        modes.append(mode)
+        return 1
+
+    kernel32 = types.SimpleNamespace(GetConsoleMode=get_mode, SetConsoleMode=set_mode)
+    monkeypatch.setattr(
+        ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False
+    )
+    with secret_prompt._raw_console(5):
+        raw = modes[-1]
+        assert raw == 0x0080 | 0x0040  # nothing but the bits that were not ours
+        assert not raw & 0x0200 and not raw & 0x0007
+    assert modes[-1] == original

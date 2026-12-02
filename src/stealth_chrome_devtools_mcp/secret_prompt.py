@@ -98,18 +98,20 @@ def collect(
         write("\n")
 
 
-_VK_BACK, _VK_RETURN = 0x08, 0x0D
+_VK_BACK, _VK_RETURN, _VK_MENU = 0x08, 0x0D, 0x12
 _KEY_EVENT = 0x0001  # INPUT_RECORD.EventType of a keyboard record
 _HIGH_SURROGATE, _LOW_SURROGATE = range(0xD800, 0xDC00), range(0xDC00, 0xE000)
 _NO_ECHO_LINE_OR_CTRL_C = 0x0007  # ENABLE_PROCESSED_INPUT | LINE_INPUT | ECHO_INPUT
+_VIRTUAL_TERMINAL_INPUT = 0x0200  # ENABLE_VIRTUAL_TERMINAL_INPUT: arrows as ESC [ A
 
 
 def console_keys(read: Callable[[], Record | None]) -> Callable[[], str]:
     """``next_key`` over console input records (*read*: one record, ``None`` at the end
     of input). Only a key PRESS that types a character is a key; a release, an arrow,
     a modifier and a record that is no key are dropped, so no prefix has to be guessed
-    at. A held key repeats its character; a character outside the BMP arrives as two
-    UTF-16 halves and is one character here."""
+    at; the one release that counts is Alt's own with a character on it (Alt+Numpad
+    delivers the character it composes there). A held key repeats its character; a
+    character outside the BMP arrives as two UTF-16 halves and is one character here."""
     queue: collections.deque[str] = collections.deque()
     high = ""
 
@@ -121,7 +123,10 @@ def console_keys(read: Callable[[], Record | None]) -> Callable[[], str]:
                 return ""
             down, repeat, virtual, char = record
             char = char or {_VK_RETURN: "\r", _VK_BACK: "\b"}.get(virtual, "")
-            if not down or not char or char == "\x00":
+            composed = (
+                virtual == _VK_MENU
+            )  # Alt+Numpad: the character is on the release
+            if not (down or composed) or not char or char == "\x00":
                 continue
             if ord(char) in _HIGH_SURROGATE:
                 high = char
@@ -156,15 +161,17 @@ def _console_handle() -> int | None:
 
 @contextlib.contextmanager
 def _raw_console(handle: int) -> Iterator[None]:
-    """The console without line input, echo or Ctrl+C processing while the secret is
-    typed (Ctrl+C is then a key), restored after."""
+    """The console without line input, echo, Ctrl+C processing or virtual-terminal input
+    (an arrow would arrive as the characters ``ESC [ A``) while the secret is typed
+    (Ctrl+C is then a key), restored after."""
     import ctypes
     from ctypes import wintypes
 
     kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
     saved = wintypes.DWORD()
     kernel32.GetConsoleMode(handle, ctypes.byref(saved))
-    kernel32.SetConsoleMode(handle, saved.value & ~_NO_ECHO_LINE_OR_CTRL_C)
+    raw = saved.value & ~(_NO_ECHO_LINE_OR_CTRL_C | _VIRTUAL_TERMINAL_INPUT)
+    kernel32.SetConsoleMode(handle, raw)
     try:
         yield
     finally:
