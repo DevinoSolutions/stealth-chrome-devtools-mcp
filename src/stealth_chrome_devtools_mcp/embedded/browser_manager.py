@@ -88,9 +88,8 @@ class BrowserManager:
         # count is 1 again and only the peak still says "you raced" (F-834).
         self._spawns_in_flight = 0
         self._spawn_peak_in_flight = 0
-        # Strong refs to fire-and-forget background tasks so the event loop can't
-        # garbage-collect them mid-run; the done-callback discards each entry and
-        # surfaces any failure instead of letting it vanish (RUF006).
+        # Strong refs to fire-and-forget tasks so the loop cannot collect them mid-run;
+        # the done-callback drops each and surfaces any failure (RUF006).
         self._background_tasks: set[asyncio.Task] = set()
         # F-935: ``armer(tab, instance_id)``: per-tab state kept outside this class.
         self._tab_armers = tuple(tab_armers)
@@ -104,9 +103,10 @@ class BrowserManager:
         return exited
 
     async def _arm_tracked_tab(self, instance_id: str, tab: Tab) -> None:
-        """Give a tracked tab or popup (F-1012) what the spawn tab got (F-935): its
-        overrides and armers. Logged, never raised; the navigation is the caller's."""
+        """Arm a tracked tab or popup as the spawn tab was (F-935); never raises."""
         data = await self.get_instance(instance_id)
+        if data and tab_open.is_internal(data.get("browser"), tab.target.target_id):
+            return  # the sealed login tab is the backend's own: never armed
         try:
             if data and data.get("options") is not None:
                 await self._apply_tab_overrides(tab, data["options"])
