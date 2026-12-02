@@ -555,6 +555,7 @@ REDIRECTORS = [
     ("a host with no scheme", "/r/?u=attacker.medium.com"),
     ("built from a parameter", "/go?sub=attacker"),
     ("a parameter in the fragment", "/go#attacker"),
+    ("a named parameter in the fragment", "/go#sub=attacker"),
     ("a label encoded twice", "/go?sub=%2561ttacker"),
 ]
 
@@ -638,19 +639,30 @@ def test_a_host_the_person_named_with_host_is_always_allowed():
 
 
 @pytest.mark.parametrize(
-    ("carried", "named"),
+    ("url", "named"),
     [
-        ("/?ref=myaccount#", False),
-        ("/?ref=notaccount.example.org#", False),
-        ("/?sub=account#", True),
-        ("/go/account/x?#", True),
-        ("/?next=/account#", True),
-        ("/a-account?#", False),
-        (None, True),  # words that cannot be read are not trusted
+        ("https://x.example/go?ref=myaccount", False),
+        ("https://x.example/go?ref=notaccount.example.org", False),
+        ("https://x.example/go?sub=account", True),
+        ("https://x.example/go#sub=account", True),
+        ("https://x.example/go?next=/account", True),
+        ("https://x.example/go?a=1&sub=%2561ccount", True),
+        ("https://x.example/go?account", True),  # a piece with no "=" is a value
+        ("https://x.example/go?x=a-account", False),
+        # the key and the path are the site's own words, not a value
+        ("https://x.example/go?account=1", False),
+        ("https://x.example/account/signin", False),
+        ("https://x.example/go/account/x", False),
     ],
 )
-def test_a_host_is_named_by_a_whole_label_not_by_a_substring(carried, named):
-    assert vault_site._names(carried, "account.example.com", "example.com") is named
+def test_a_host_is_named_by_a_whole_label_in_a_parameter_value_only(url, named):
+    values = vault_site._values(url)
+    assert vault_site._names(values, "account.example.com", "example.com") is named
+
+
+def test_words_that_cannot_be_decoded_name_every_host():
+    assert vault_site._names(None, "account.example.com", "example.com") is True
+    assert vault_site._values("https://x.example/?a=%" + "25" * 7 + "41") is None
 
 
 @pytest.mark.parametrize(
@@ -699,3 +711,33 @@ async def test_an_sso_start_that_carries_the_idp_is_refused_and_says_how_to_allo
     committed(_navigated("https://login.example.com/start"))
     assert "login.example.com" not in hosts
     await _says_how_to_allow(hosts, "login.example.com")
+
+
+@pytest.mark.parametrize(
+    ("start", "target"),
+    [
+        ("/login", "login.medium.com"),
+        ("/accounts/signin", "accounts.medium.com"),
+        ("/login?next=/me", "accounts.medium.com"),
+    ],
+)
+async def test_an_ordinary_sign_in_redirect_whose_path_says_the_label_is_admitted(
+    start, target
+):
+    """N1 follow-up: ``/login`` -> ``login.<site>`` is the commonest sign-in redirect;
+    only a parameter VALUE names a host, never the path or a key."""
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested(f"https://medium.com{start}"))
+    requested(_requested(f"https://{target}/signin", redirected=True))
+    committed(_navigated(f"https://{target}/signin"))
+    assert target in hosts
+
+
+async def test_a_parameter_value_that_names_the_label_is_still_refused():
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://medium.com/go?sub=attacker"))
+    requested(_requested("https://attacker.medium.com/", redirected=True))
+    committed(_navigated("https://attacker.medium.com/"))
+    assert "attacker.medium.com" not in hosts

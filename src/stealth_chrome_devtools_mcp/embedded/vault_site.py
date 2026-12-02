@@ -112,21 +112,44 @@ def _https_host(url: str) -> str | None:
 _DECODE_ROUNDS = 5
 
 
-def _carried(url: str) -> str | None:
-    """What a request's own words are: its path, query and fragment, lower-cased and
-    percent-decoded until they stop changing (``%252e`` is ``%2e`` is ``.``), or
-    ``None`` when they are still changing after :data:`_DECODE_ROUNDS` rounds."""
-    try:
-        parts = urllib.parse.urlsplit(url)
-    except ValueError:
-        return None
-    text = f"{parts.path}?{parts.query}#{parts.fragment}".lower()
+def _decoded(text: str) -> str | None:
+    """*text* lower-cased and percent-decoded until it stops changing (``%252e`` is
+    ``%2e`` is ``.``), or ``None`` when it is still changing after
+    :data:`_DECODE_ROUNDS` rounds."""
+    text = text.lower()
     for _ in range(_DECODE_ROUNDS):
         decoded = urllib.parse.unquote(text)
         if decoded == text:
             return text
         text = decoded
     return text if urllib.parse.unquote(text) == text else None
+
+
+def _carried(url: str) -> str | None:
+    """What a request's own words are: its path, query and fragment, decoded
+    (:func:`_decoded`), or ``None`` when they cannot be."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    return _decoded(f"{parts.path}?{parts.query}#{parts.fragment}")
+
+
+def _values(url: str) -> str | None:
+    """The parameter VALUES of a request's query and fragment, decoded one by one and
+    joined by a space (a piece with no ``=`` is a value); ``None`` when one cannot be
+    decoded. Keys and path segments are not here: they are the site's own words."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    found: list[str] = []
+    for piece in re.split(r"[&;]", f"{parts.query}&{parts.fragment}"):
+        value = _decoded(piece.partition("=")[2] if "=" in piece else piece)
+        if value is None:
+            return None
+        found.append(value)
+    return " ".join(found)
 
 
 def _word(word: str) -> re.Pattern[str]:
@@ -141,13 +164,17 @@ def _url_shaped(carried: str | None, site: str) -> bool:
     return carried is None or "://" in carried or bool(_word(site).search(carried))
 
 
-def _names(carried: str | None, host: str, site: str) -> bool:
-    """Whether a request's own words name *host*, a subdomain of *site*, by any label
-    left of the site (``/go?sub=attacker`` names ``attacker.medium.com``)."""
-    if carried is None:
+def _names(values: str | None, host: str, site: str) -> bool:
+    """Whether a request's parameter values (:func:`_values`) name *host*, a subdomain
+    of *site*, by any label left of the site (``/go?sub=attacker`` names
+    ``attacker.medium.com``). Only values: ``/login`` -> ``login.site.com`` and
+    ``/accounts/signin`` -> ``accounts.site.com`` are the ordinary sign-in redirects of
+    the web and are admitted. ACCEPTED RESIDUAL RISK: a redirector that builds the host
+    from a PATH segment (``/go/attacker`` -> ``attacker.site.com``) is not seen here."""
+    if values is None:
         return True
     labels = host.removesuffix("." + site).split(".")
-    return any(_word(label).search(carried) for label in labels)
+    return any(_word(label).search(values) for label in labels)
 
 
 class SiteHosts(list[str]):
@@ -168,6 +195,7 @@ class SiteHosts(list[str]):
         # the chain under way: what each request carried, where the last one was, and
         # the subdomains a server redirect from the gate cleanly reached
         self._carried: list[str | None] = []
+        self._valued: list[str | None] = []
         self._last: str | None = None
         self._reached: set[str] = set()
 
@@ -214,6 +242,7 @@ class SiteHosts(list[str]):
         if starting:
             self._left = False
             self._carried.clear()
+            self._valued.clear()
             self._reached.clear()
             self._last = None
         host = _https_host(url)
@@ -221,13 +250,14 @@ class SiteHosts(list[str]):
             self._left = True
         elif host not in self:
             trusted = self._last in self or self._last in self._reached
-            named = any(_names(words, host, self.site) for words in self._carried)
+            named = any(_names(words, host, self.site) for words in self._valued)
             shaped = any(_url_shaped(words, self.site) for words in self._carried)
             if starting or not trusted or named or shaped:
                 self._left = True
             else:
                 self._reached.add(host)
         self._carried.append(_carried(url))
+        self._valued.append(_values(url))
         self._last = host
 
     def land(self, url: str, *, committed: bool = False) -> None:
