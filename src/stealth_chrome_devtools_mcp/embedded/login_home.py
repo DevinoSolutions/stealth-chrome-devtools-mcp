@@ -26,6 +26,7 @@ import urllib.parse
 from typing import TYPE_CHECKING
 
 from stealth_chrome_devtools_mcp.embedded import login_form
+from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.embedded.login_frames import origin_allowed
 
 if TYPE_CHECKING:
@@ -81,7 +82,10 @@ async def seen(tab: Tab, hosts: list[str], url: str) -> str:
         return ""
     try:
         records = await login_form.link_records(tab)
-    except Exception:  # noqa: BLE001  PERMANENT(a hint must never cost the answer it decorates)
+    except Exception as error:  # noqa: BLE001  PERMANENT(a hint must never cost the answer it decorates)
+        debug_logger.log_warning(
+            "login_home", "seen", f"no hint page: {type(error).__name__}"
+        )
         return ""
     return clean(url) if login_form.has_sign_out(records) else ""
 

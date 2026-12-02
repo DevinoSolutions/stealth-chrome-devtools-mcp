@@ -227,3 +227,23 @@ def test_add_refuses_a_home_url_outside_the_site_before_asking_for_anything(term
     assert code == 2
     assert "home_url" in term.err
     assert "shop" not in decrypted()
+
+
+async def test_a_page_that_cannot_be_read_for_the_hint_costs_only_the_hint(monkeypatch):
+    """The hint decorates an answer, so a read that fails says so in the log and gives
+    no suggested page; it never raises into the login."""
+    from stealth_chrome_devtools_mcp.embedded import login_form
+
+    async def broken(_tab):
+        raise RuntimeError("the page went away")
+
+    monkeypatch.setattr(login_form, "link_records", broken)
+    assert (
+        await login_home.seen(object(), ["a.example.com"], "https://a.example.com/")
+        == ""
+    )
+    # and a page off the entry's hosts is never read at all
+    assert (
+        await login_home.seen(object(), ["a.example.com"], "https://b.example.com/")
+        == ""
+    )
