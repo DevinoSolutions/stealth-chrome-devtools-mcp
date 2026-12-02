@@ -214,6 +214,21 @@ def test_a_body_past_the_cap_is_not_a_proof_even_when_it_starts_with_one(listene
     assert refusal is not None and "nothing was sent to it" in refusal
 
 
+def test_a_backend_that_read_the_token_before_a_rotation_leaves_the_current_proof(
+    tmp_path, real_secrets
+):
+    """NF3: A rotated the token and made its proof. B read the OLD token just before, and
+    asks for a proof tagged for it, so the file looks stale to B. B must not replace it:
+    every backend would then fail the proof until one was restarted."""
+    token_file = tmp_path / bt.TOKEN_FILE_NAME
+    bt.ensure(token_file)
+    current = bt.ensure_proof(token_file)
+    stored = (tmp_path / bt.PROOF_FILE_NAME).read_text(encoding="ascii")
+    served = bt.ensure_proof(token_file, token="o" * 43)  # the token B read before
+    assert (tmp_path / bt.PROOF_FILE_NAME).read_text(encoding="ascii") == stored
+    assert served == current == bt.read_proof(token_file)
+
+
 # ------------------------------------------------ what is read from a listener (N4)
 
 
