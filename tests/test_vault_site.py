@@ -7,6 +7,8 @@ through it.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from stealth_chrome_devtools_mcp.embedded import login_evidence, login_flow, vault_site
@@ -668,7 +670,7 @@ def test_a_reserved_sign_in_label_or_a_short_one_is_never_a_name(label):
     assert vault_site._names(values, f"{label}.example.com", "example.com") is False
     short = vault_site._values("https://x.example/?size=m")
     assert vault_site._names(short, "m.example.com", "example.com") is False
-    assert vault_site._names("abc", "abc.example.com", "example.com") is True
+    assert vault_site._names({"abc"}, "abc.example.com", "example.com") is True
 
 
 def test_words_that_cannot_be_decoded_name_every_host():
@@ -796,3 +798,73 @@ async def test_a_parameter_value_that_names_the_label_is_still_refused():
     requested(_requested("https://attacker.medium.com/", redirected=True))
     committed(_navigated("https://attacker.medium.com/"))
     assert "attacker.medium.com" not in hosts
+
+
+# ------------------------------------------------ what a chain costs (NF4)
+
+#: Generous: the work is a few microseconds a hop; the old one took seconds.
+BUDGET_S = 0.5
+
+
+async def test_a_two_megabyte_request_is_refused_and_not_read():
+    """NF4: the checks run in the browser's event handler. A request longer than the cap
+    is URL-shaped, whatever it holds, and its text is not looked at."""
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    started = time.perf_counter()
+    requested(_requested("https://medium.com/r/?x=" + "a" * 2_000_000))
+    requested(_requested("https://sso.medium.com/", redirected=True))
+    committed(_navigated("https://sso.medium.com/"))
+    assert time.perf_counter() - started < BUDGET_S
+    assert "sso.medium.com" not in hosts
+
+
+async def test_a_chain_of_twenty_long_requests_through_deep_subdomains_is_quick():
+    """NF4: 19 hops through 40-label subdomains cost seconds, for each hop read every
+    request before it again."""
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    filler = "/x?v=" + "ab-" * 33_000
+    labels = ".".join(f"d{j:02d}" for j in range(40))
+    started = time.perf_counter()
+    requested(_requested("https://medium.com/login" + filler))
+    for i in range(19):
+        requested(
+            _requested(f"https://{labels}.s{i}.medium.com/p{filler}", redirected=True)
+        )
+    committed(_navigated(f"https://{labels}.s18.medium.com/"))
+    assert time.perf_counter() - started < BUDGET_S
+    assert f"{labels}.s18.medium.com" not in hosts
+
+
+async def test_a_chain_of_short_requests_is_quick_and_a_clean_one_still_joins():
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    started = time.perf_counter()
+    requested(_requested("https://medium.com/login?next=/me"))
+    for i in range(18):
+        requested(_requested(f"https://s{i}.medium.com/hop?n={i}", redirected=True))
+    committed(_navigated("https://s17.medium.com/hop"))
+    assert time.perf_counter() - started < BUDGET_S
+    assert "s17.medium.com" in hosts
+
+
+async def test_a_chain_past_the_redirect_cap_joins_nothing():
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://medium.com/login"))
+    for i in range(21):
+        requested(_requested(f"https://s{i}.medium.com/hop", redirected=True))
+    committed(_navigated("https://s20.medium.com/hop"))
+    assert "s20.medium.com" not in hosts
+
+
+def test_a_request_with_many_addresses_or_too_many_words_is_url_shaped_or_named():
+    many = "/r/?" + "&".join(f"u{i}=https://example.com/" for i in range(20))
+    assert vault_site._url_shaped(many, "example.com", GATE) is True
+    wordy = "https://x.example/?v=" + "-".join(f"w{i}" for i in range(400)).replace(
+        "-", "&a="
+    )
+    assert vault_site._values(wordy) is None
+    deep = "a." * 200 + "example.com"
+    assert vault_site._url_shaped(deep, "example.com", GATE) is True
