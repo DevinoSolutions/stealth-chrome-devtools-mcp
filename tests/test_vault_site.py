@@ -868,3 +868,24 @@ def test_a_request_with_many_addresses_or_too_many_words_is_url_shaped_or_named(
     assert vault_site._values(wordy) is None
     deep = "a." * 200 + "example.com"
     assert vault_site._url_shaped(deep, "example.com", GATE) is True
+
+
+@pytest.mark.parametrize("stop", ["%E3%80%82", "%EF%BC%8E", "%EF%BD%A1"])
+async def test_a_unicode_full_stop_in_a_redirects_address_is_read_as_a_dot(stop):
+    """A browser maps U+3002, U+FF0E and U+FF61 to ``.`` in a host. ``login`` is a
+    reserved label, so the spelling ``login<stop>medium.com`` was no name and no address
+    here, and the redirect to ``login.medium.com`` was admitted."""
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested(f"https://medium.com/r/?u=login{stop}medium.com"))
+    requested(_requested("https://login.medium.com/", redirected=True))
+    committed(_navigated("https://login.medium.com/"))
+    assert "login.medium.com" not in hosts
+
+
+def test_the_unicode_full_stops_are_dots_after_decoding():
+    stops = chr(0x3002) + chr(0xFF0E) + chr(0xFF61)
+    assert vault_site._decoded("a" + stops + "b") == "a..." + "b"
+    assert vault_site._decoded("a%E3%80%82b%252e") == "a.b."
+    carried = vault_site._carried("https://x.test/r/?u=login%EF%BC%8Emedium.com")
+    assert carried is not None and "login.medium.com" in carried
