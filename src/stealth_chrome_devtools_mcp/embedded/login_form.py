@@ -794,20 +794,29 @@ def offers_sign_in(records: list[dict[str, object]]) -> bool:
     a sign-out control is not. A control counts by where it leads too, whatever
     its words say ("ログイン" -> /login), unless the page has a sign-out control
     (a signed-in page: its "Switch Accounts" -> /ap/signin is not a way in)."""
-    rows = [
-        (
-            " ".join(str(r.get(f) or "") for f in ("text", "label", "title")),
-            str(r.get("href") or ""),
-        )
-        for r in records
-    ]
-    signed_in = any(_SIGNING_OUT.search(f"{words} {href}") for words, href in rows)
+    rows = _rows(records)
+    signed_in = has_sign_out(records)
     for words, href in rows:
         if _SIGN_IN.search(words) and not _SIGNING_OUT.search(words):
             return True
         if not signed_in and _HREF_SIGN_IN.search(href):
             return True
     return False
+
+
+def _rows(records: list[dict[str, object]]) -> list[tuple[str, str]]:
+    return [
+        (
+            " ".join(str(r.get(f) or "") for f in ("text", "label", "title")),
+            str(r.get("href") or ""),
+        )
+        for r in records
+    ]
+
+
+def has_sign_out(records: list[dict[str, object]]) -> bool:
+    """Whether any control of the page signs out: the mark of a signed-in page."""
+    return any(_SIGNING_OUT.search(f"{words} {href}") for words, href in _rows(records))
 
 
 def rank_links(

@@ -1,0 +1,98 @@
+"""The page that shows the account: a login's optional ``home_url`` (T-22231).
+
+After a sign-in the sealed login asks ONE question (``login_flow._confirm``): does the
+site's own page now show a signed-in session, with no form and no "sign in" on it? It
+asks the root of the host by default. Some sites never show the session there
+(partner.newegg.com's home does not; sellerportal.newegg.com does), and the safe answer
+for such a site is ``needs_user`` every time.
+
+An entry may name the page instead (``home_url``, validated by
+``vault_store.home_url_problem``: https, on the login's own site, no credentials, query
+or fragment). It changes WHICH page is asked and nothing else: the same rule (settle,
+no usable form, no sign-in offer), the same hosts, and the page is only read. It is
+never typed into and never added to the hosts a password may be typed on; the only
+thing it adds is that its own host may be LOADED during that one read-only question.
+
+When the answer is still "not confirmed", :func:`advice` tells the person the command
+that names the page, with the page this run saw showing a sign-out control when there
+was one. No page text, no query string, no value of the page.
+
+A leaf: no secret, no page content.
+"""
+
+from __future__ import annotations
+
+import urllib.parse
+from typing import TYPE_CHECKING
+
+from stealth_chrome_devtools_mcp.embedded import login_form
+from stealth_chrome_devtools_mcp.embedded.login_frames import origin_allowed
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from nodriver import Tab
+
+#: Said in place of a page when none was seen signing out.
+PLACEHOLDER = "<that page>"
+
+
+def page(entry: dict[str, object]) -> str | None:
+    """The entry's own ``home_url``, or ``None`` (a password entry that names none)."""
+    value = entry.get("home_url")
+    return value if isinstance(value, str) and value else None
+
+
+def root(url: str) -> str:
+    """``scheme://host[:port]/`` of ``url`` (no credentials, path or query)."""
+    parts = urllib.parse.urlsplit(url)
+    port = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme}://{parts.hostname}{port}/"
+
+
+def clean(url: str) -> str:
+    """``url`` as it may be said aloud: scheme, host, port and path; never a query, a
+    fragment or credentials."""
+    parts = urllib.parse.urlsplit(url)
+    port = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme}://{parts.hostname}{port}{parts.path}"
+
+
+def gate(hosts: list[str], home: str) -> Callable[[str], bool]:
+    """The test of where the confirmation may load: the entry's hosts and the host of
+    the page it asks. For every page but a ``home_url`` that host is one of the entry's
+    already, so this adds nothing; for a ``home_url`` on a sibling subdomain it lets
+    that one page be read, and nothing else is widened."""
+    own = urllib.parse.urlsplit(home).hostname
+
+    def allowed(url: str) -> bool:
+        return origin_allowed(url, hosts) or (
+            own is not None and origin_allowed(url, [own])
+        )
+
+    return allowed
+
+
+async def seen(tab: Tab, hosts: list[str], url: str) -> str:
+    """The address of the page the tab is on (``url``) when it is on the entry's hosts
+    and shows a sign-out control, else ``""``: a page that could be the entry's
+    ``home_url``."""
+    if not origin_allowed(url, hosts):
+        return ""
+    try:
+        records = await login_form.link_records(tab)
+    except Exception:  # noqa: BLE001  PERMANENT(a hint must never cost the answer it decorates)
+        return ""
+    return clean(url) if login_form.has_sign_out(records) else ""
+
+
+def advice(detail: str, label: str, home: str, suggested: str) -> str:
+    """``detail`` with what to do when the sign-in may well have worked and the page
+    asked did not show it. The command is plain text (no backticks): the answer's own
+    ``next`` stays the one that watches the login."""
+    return (
+        f"{detail}. The sign-in may have worked, but {clean(home)} did not show it. "
+        "If you land elsewhere when signed in, tell the vault which page shows your "
+        f"account: stealthy login edit {label or 'LABEL'} --home-url "
+        f"{suggested or PLACEHOLDER}"
+    )

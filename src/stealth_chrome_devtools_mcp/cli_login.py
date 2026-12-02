@@ -170,6 +170,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         help="a host the password may be typed on (repeat; default: the login "
         "URL's host)",
     )
+    add.add_argument("--home-url", help=cli_login_site.HOME_URL_HELP)
     add.add_argument("--user", help="the username (asked for when omitted)")
     add.add_argument(
         "--show-username",
@@ -197,6 +198,9 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     edit.add_argument("label", nargs="?")
     edit.add_argument("--site")
     edit.add_argument("--login-url")
+    edit.add_argument(
+        "--home-url", help=cli_login_site.HOME_URL_HELP + '; "" clears it'
+    )
     edit.add_argument(
         "--host",
         action="append",
@@ -742,6 +746,7 @@ def _row(label: str, entry: dict[str, object], usernames: bool) -> str:
         detail = f"hosts {','.join(names)}" if names else "any page of the site"
         if usernames:
             detail += f"  user {entry.get('username')}"
+        detail += f"  home {entry['home_url']}" if entry.get("home_url") else ""
     state = (
         cli_style.warn(f"FROZEN {entry['frozen']}")
         if entry.get("frozen")
@@ -768,23 +773,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     if entry is None:
         raise _RefusedError(f"there is no login {args.label!r}")
     provider = entry.get("kind") == "provider"
-    only_password = {
-        "--login-url": args.login_url,
-        "--host": args.host,
-        "--user": args.user,
-        "--show-username": args.show_username,
-        "--password": args.password or None,
-        "--password-stdin": args.password_stdin or None,
-    }
-    only_provider = {"--via": args.via, "--allow-consent": args.allow_consent}
-    wrong = only_provider if not provider else only_password
-    stray = [flag for flag, given in wrong.items() if given is not None]
-    if stray:
-        raise _RefusedError(
-            f"{', '.join(stray)} do not apply to a "
-            f"{'provider' if provider else 'password'} login",
-            code=2,
-        )
+    cli_login_site.refuse_stray_edit_flags(args, provider)
     changes = {
         "site": args.site,
         "login_url": args.login_url,
@@ -799,6 +788,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     )
     if args.login_url and "hosts" not in entry:  # a site-only login given a page
         entry["hosts"] = [urllib.parse.urlsplit(args.login_url).hostname]
+    cli_login_site.apply_home_url(args, entry)
     if args.password or args.password_stdin:
         entry["password"] = _password(args)
     if not provider:

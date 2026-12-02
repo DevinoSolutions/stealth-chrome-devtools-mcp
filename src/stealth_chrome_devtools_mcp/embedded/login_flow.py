@@ -58,6 +58,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_form,
     login_frames,
     login_freeze,
+    login_home,
     login_seal,
     login_settle,
     login_trace,
@@ -620,14 +621,14 @@ async def _navigate(tab: Tab, url: str) -> str | None:
     return None
 
 
-def _ops(tab: Tab, hosts: list[str]) -> login_discover.Ops:
+def _ops(tab: Tab, hosts: list[str], home: str = "") -> login_discover.Ops:
     """The tab, navigation, URL read, host gate and landing note the walk of
     :mod:`login_discover` uses (looked up at call time, so each stays one function)."""
     return login_discover.Ops(
         tab,
         lambda url: _navigate(tab, url),
         lambda: _main(tab),
-        lambda url: origin_allowed(url, hosts),
+        login_home.gate(hosts, home),
         lambda url: _land(hosts, url),
         _at,
     )
@@ -715,6 +716,7 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
     if not isinstance(found, login_discover.Found):
         return found
     state, _url, form_url, home = found
+    home = login_home.page(entry) or home  # a home_url wins: it is only ever read
     if state["otp"] and not (state["username"] or state["password"]):
         return _TOTP
     await login_frames.observe(tab, hosts, origin_allowed)
@@ -965,32 +967,29 @@ async def _verdict(
             )
     # a walked entry asks the page the walk started from; else the root of the host
     # the page is on, or of the login's own host when it left them
-    home = baseline.home or _root(baseline.login_url if left else url)
-    return await _confirm(
-        tab,
-        hosts,
-        home,
-        "the page left the login's hosts" if left else "a cookie was set",
-    )
-
-
-def _root(url: str) -> str:
-    """``scheme://host[:port]/`` of ``url`` (no credentials, path or query)."""
-    parts = urllib.parse.urlsplit(url)
-    port = f":{parts.port}" if parts.port else ""
-    return f"{parts.scheme}://{parts.hostname}{port}/"
+    home = baseline.home or login_home.root(baseline.login_url if left else url)
+    seen = "" if left else await login_home.seen(tab, hosts, url)
+    lead = "the page left the login's hosts" if left else "a cookie was set"
+    return await _confirm(tab, hosts, home, lead, seen)
 
 
 async def _confirm(
-    tab: Tab, hosts: list[str], home: str, lead: str = "a cookie was set"
+    tab: Tab,
+    hosts: list[str],
+    home: str,
+    lead: str = "a cookie was set",
+    seen: str = "",
 ) -> tuple[str, str]:
     """Was the sign-in taken? Ask ``home`` (:func:`login_discover.signed_in`): it must
     be on the entry's hosts, settle, and show neither a form nor a "sign in". Anything
     but that clear answer is ``needs_user`` with the reason, never a guessed
-    ``logged_in``."""
-    why = await login_discover.signed_in(_ops(tab, hosts), home)
+    ``logged_in``; it also names the command that points the entry at the page that
+    does show the account (:func:`login_home.advice`, ``seen`` a page this run saw
+    signing out)."""
+    why = await login_discover.signed_in(_ops(tab, hosts, home), home)
     if why is not None:
-        return "needs_user", f"{lead}, but {why}; look at it"
+        detail = f"{lead}, but {why}; look at it"
+        return "needs_user", login_home.advice(detail, _LABEL.get(), home, seen)
     return (
         "logged_in",
         "signed in (a session cookie, and the site's home page offers no sign-in)"

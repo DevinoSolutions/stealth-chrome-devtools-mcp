@@ -67,7 +67,7 @@ def script(monkeypatch, readings, marks=NO_MARKS, confirm=None):
     async def session_marks(_tab, _urls):
         return marks
 
-    async def confirm_(_tab, _hosts, _home, _lead=""):
+    async def confirm_(_tab, _hosts, _home, _lead="", _seen=""):
         visits.append(1)
         return confirm or ("logged_in", "signed in")
 
