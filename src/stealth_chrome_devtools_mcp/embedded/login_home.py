@@ -35,7 +35,7 @@ if TYPE_CHECKING:
     from nodriver import Tab
 
 #: Said in place of a page when none was seen signing out.
-PLACEHOLDER = "<that page>"
+PLACEHOLDER = "<a page that shows you are signed in>"
 
 
 def page(entry: dict[str, object]) -> str | None:

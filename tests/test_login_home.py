@@ -142,7 +142,9 @@ def test_the_hint_names_the_edit_command_and_the_page_seen_signing_out():
 
 def test_the_hint_says_what_to_give_when_no_page_was_seen_signing_out():
     said = login_home.advice("x", "newegg", "https://partner.newegg.com/", "")
-    assert said.endswith("stealthy login edit newegg --home-url <that page>")
+    assert said.endswith(
+        "stealthy login edit newegg --home-url <a page that shows you are signed in>"
+    )
 
 
 def test_a_hinted_answer_is_still_not_confirmed_and_still_says_to_watch_it():
@@ -156,6 +158,27 @@ def test_a_hinted_answer_is_still_not_confirmed_and_still_says_to_watch_it():
     login_cause.attach(result, "newegg")
     assert result["cause"] == "not_confirmed"
     assert result["next"] == "`stealthy login try newegg --watch`"
+
+
+def test_login_why_prints_the_hint_the_audit_row_holds():
+    """``login why`` reads the audit row only, so the hint reaches it through the
+    detail the row stores; it is printed as said."""
+    from stealth_chrome_devtools_mcp import cli_login_why
+
+    detail = login_home.advice(
+        "a cookie was set, but x; look at it", "newegg", "https://a.example.com/", ""
+    )
+    row = {
+        "label": "newegg",
+        "outcome": "needs_user",
+        "cause": "not_confirmed",
+        "detail": detail,
+    }
+    said = "".join(cli_login_why.render(row))
+    assert (
+        "stealthy login edit newegg --home-url <a page that shows you are signed in>"
+        in said
+    )
 
 
 # ------------------------------------------------------------------------- CLI
