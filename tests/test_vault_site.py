@@ -301,10 +301,14 @@ class _Tab:
     """A tab that only records its handlers and the commands sent."""
 
     def __init__(self):
-        self.handlers, self.sent = [], []
+        from types import SimpleNamespace
 
-    def add_handler(self, _event_type, callback):
+        self.handlers, self.sent, self.by_type = [], [], {}
+        self.target = SimpleNamespace(target_id="TOP")
+
+    def add_handler(self, event_type, callback):
         self.handlers.append(callback)
+        self.by_type[event_type.__name__] = callback
 
     async def send(self, command):
         self.sent.append(command)
@@ -324,7 +328,7 @@ async def test_a_subdomain_reached_through_an_off_site_hop_between_two_polls_is_
     hosts = vault_site.SiteHosts("amazon.ca")
     tab = _Tab()
     await hosts.watch(tab)
-    (committed,) = tab.handlers
+    committed = tab.by_type["FrameNavigated"]
     for url in (
         "https://www.amazon.ca/",
         "https://attacker.example/",
@@ -340,7 +344,7 @@ async def test_a_subdomain_the_site_sends_the_browser_to_still_joins_when_watche
     hosts = vault_site.SiteHosts("amazon.ca")
     tab = _Tab()
     await hosts.watch(tab)
-    (committed,) = tab.handlers
+    committed = tab.by_type["FrameNavigated"]
     committed(_navigated("https://www.amazon.ca/"))
     committed(_navigated("https://accounts.amazon.ca/ap/signin"))
     committed(_navigated("https://ads.example/", top=False))  # a child frame: ignored
@@ -353,3 +357,92 @@ async def test_a_poll_alone_lands_nothing_once_the_gate_is_watched():
     await hosts.watch(_Tab())
     hosts.land("https://accounts.amazon.ca/ap/signin")
     assert "accounts.amazon.ca" not in hosts
+
+
+def _requested(url, *, redirected=False, frame="TOP", kind="DOCUMENT"):
+    """A ``Network.requestWillBeSent`` for ``url``; ``redirected`` when it is a hop
+    (the previous request got a 3xx and this is where it pointed)."""
+    from types import SimpleNamespace
+
+    from nodriver import cdp
+
+    return SimpleNamespace(
+        request=SimpleNamespace(url=url),
+        redirect_response=SimpleNamespace(status=302) if redirected else None,
+        type_=getattr(cdp.network.ResourceType, kind),
+        frame_id=frame,
+    )
+
+
+async def _watched():
+    hosts = vault_site.SiteHosts("medium.com")
+    tab = _Tab()
+    await hosts.watch(tab)
+    return hosts, tab.by_type["FrameNavigated"], tab.by_type["RequestWillBeSent"], tab
+
+
+async def test_watching_also_asks_the_browser_for_the_requests_of_the_top_document():
+    _hosts, _committed, _requested_handler, tab = await _watched()
+    assert len(tab.sent) == 2  # Page.enable and Network.enable
+    assert set(tab.by_type) == {"FrameNavigated", "RequestWillBeSent"}
+
+
+async def test_a_subdomain_reached_through_a_redirect_hop_off_the_site_is_refused():
+    """L4 (N4): ``medium.com`` -> ``/r/?url=evil.example`` -> 302 -> ``evil.example`` ->
+    302 -> ``attacker.medium.com``. Only the last page commits, and it is on the site,
+    so ``Page.frameNavigated`` alone saw gate -> subdomain. The hops say otherwise."""
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://medium.com/r/?url=https://evil.example/"))
+    requested(_requested("https://evil.example/", redirected=True))
+    requested(_requested("https://attacker.medium.com/", redirected=True))
+    committed(_navigated("https://attacker.medium.com/"))
+    assert "attacker.medium.com" not in hosts
+    assert list(hosts) == ["medium.com", "www.medium.com"]
+
+
+async def test_the_chain_that_left_the_site_stays_ended_for_the_pages_after_it():
+    """The page it ended on is not on the gate, so nothing reached from it joins either,
+    until a navigation lands on the gate again."""
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://evil.example/"))
+    committed(_navigated("https://evil.example/"))
+    requested(_requested("https://accounts.medium.com/", redirected=False))
+    committed(_navigated("https://accounts.medium.com/"))
+    assert "accounts.medium.com" not in hosts
+    committed(_navigated("https://www.medium.com/"))  # back on the gate
+    requested(_requested("https://accounts.medium.com/signin"))
+    committed(_navigated("https://accounts.medium.com/signin"))
+    assert "accounts.medium.com" in hosts
+
+
+async def test_a_chain_of_hops_that_stays_on_the_site_still_joins_the_subdomain():
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://medium.com/go"))
+    requested(_requested("https://sso.medium.com/", redirected=True))
+    requested(_requested("https://accounts.medium.com/signin", redirected=True))
+    committed(_navigated("https://accounts.medium.com/signin"))
+    assert "accounts.medium.com" in hosts
+
+
+async def test_a_plain_http_hop_ends_the_chain_too():
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://medium.com/go"))
+    requested(_requested("http://medium.com/downgraded", redirected=True))
+    requested(_requested("https://accounts.medium.com/", redirected=True))
+    committed(_navigated("https://accounts.medium.com/"))
+    assert "accounts.medium.com" not in hosts
+
+
+async def test_requests_that_are_not_the_top_documents_are_not_hops():
+    """An ad's script or a child frame's page is not the navigation of the top frame."""
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://ads.example/x.js", kind="SCRIPT"))
+    requested(_requested("https://ads.example/frame", frame="CHILD"))
+    requested(_requested("https://accounts.medium.com/signin"))
+    committed(_navigated("https://accounts.medium.com/signin"))
+    assert "accounts.medium.com" in hosts

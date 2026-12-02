@@ -15,7 +15,11 @@ backend to decide where a password may go.
   (a server redirect, or the page's own navigation), and the host is the site or a
   subdomain of it on a dot boundary. In a login that is read from the browser's own
   committed navigations (:meth:`SiteHosts.watch`, ``Page.frameNavigated``), every one
-  in order: a page that was off the gate between two polls still ends the chain.
+  in order: a page that was off the gate between two polls still ends the chain. So
+  does a redirect hop that never commits (``Network.requestWillBeSent`` for the top
+  document, with its ``redirectResponse``): ``medium.com`` -> ``/r/?url=evil.example``
+  -> 302 -> ``attacker.medium.com`` passes through a host that is not the site, and the
+  subdomain it ends on does not join.
   A link's target, scraped from a page, never adds
   one: ``attacker.medium.com`` is a subdomain of ``medium.com`` that someone else owns.
   ``evilamazon.ca`` and ``amazon.ca.evil.com`` are never the site.
@@ -115,6 +119,7 @@ class SiteHosts(list[str]):
         self.site = site
         self._from_gate = True
         self._committed = False
+        self._left = False  # a hop of the navigation under way was off the site
 
     async def watch(self, tab: Tab) -> None:
         """Take every committed navigation of ``tab``'s top frame, in order, as the
@@ -129,9 +134,31 @@ class SiteHosts(list[str]):
             if event.frame.parent_id is None:
                 self.land(str(event.frame.url or ""), committed=True)
 
+        def requested(
+            event: cdp.network.RequestWillBeSent, _connection: object = None
+        ) -> None:
+            document = event.type_ == cdp.network.ResourceType.DOCUMENT
+            if document and str(event.frame_id) == str(tab.target.target_id):
+                self.hop(
+                    str(event.request.url), starting=event.redirect_response is None
+                )
+
         tab.add_handler(cdp.page.FrameNavigated, committed)
+        tab.add_handler(cdp.network.RequestWillBeSent, requested)
         await tab.send(cdp.page.enable())
+        await tab.send(cdp.network.enable())
         self._committed = True
+
+    def hop(self, url: str, *, starting: bool) -> None:
+        """One request of the top document's navigation, a redirect hop included
+        (``starting``: the first of a chain). A hop that is neither on the gate nor on
+        the site (an open redirector's target, a page that is not https) ends the
+        chain: nothing the chain commits to joins the gate."""
+        if starting:
+            self._left = False
+        host = _https_host(url)
+        if host is None or not (host in self or host_in_site(host, self.site)):
+            self._left = True
 
     def land(self, url: str, *, committed: bool = False) -> None:
         """Say where the sealed tab's TOP frame now is. Its host joins the gate when
@@ -145,11 +172,17 @@ class SiteHosts(list[str]):
         scheme = urllib.parse.urlsplit(url).scheme
         if scheme not in ("http", "https"):
             return
+        left, self._left = self._left and committed, False
         host = _https_host(url)
         if host is not None and host in self:
             self._from_gate = True
             return
-        if host is not None and self._from_gate and host_in_site(host, self.site):
+        if (
+            host is not None
+            and self._from_gate
+            and not left
+            and host_in_site(host, self.site)
+        ):
             self.append(host)
             return
         self._from_gate = False
