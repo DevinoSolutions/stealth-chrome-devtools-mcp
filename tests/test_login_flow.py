@@ -117,6 +117,11 @@ class Site:
         self.posts: list[dict[str, str]] = []
         self.sessions: set[str] = set()
         self.server = None
+        #: what the home page shows a signed-in visitor (a test may swap it)
+        self.home_html = (
+            '<html><body><a href="/account">Account</a> '
+            '<a href="/sign-out">Sign out</a></body></html>'
+        )
 
     def url(self, path, host="127.0.0.1"):
         return f"http://{host}:{self.server.server_port}{path}"
@@ -199,11 +204,7 @@ def _handler(site):
                 # the site's own home page: a signed-in visitor sees an account link
                 # and a way out, anyone else a "Sign in" link
                 if site.signed_in(self):
-                    return self._send(
-                        200,
-                        '<html><body><a href="/account">Account</a> '
-                        '<a href="/sign-out">Sign out</a></body></html>',
-                    )
+                    return self._send(200, site.home_html)
                 return self._send(
                     200,
                     '<html><body><a href="/login">Sign in</a> '
@@ -434,6 +435,38 @@ async def test_the_sealed_tab_ignores_the_sites_own_service_worker(site, tmp_pat
         result = await _run(iid)
         assert result["outcome"] == "logged_in", (result, site.posts)
     assert site.posts == [{"path": "/login", "username": USER, "password": RIGHT}]
+
+
+async def test_a_signed_in_home_with_a_switch_accounts_link_and_a_sign_out_is_logged_in(
+    site, tmp_path
+):
+    """Review M5, the amazon.ca case: once signed in the home page still carries a
+    "Switch Accounts" link to /ap/signin. A page with a sign-out control is a signed-in
+    page, so that link is no offer to sign in."""
+    site.home_html = (
+        '<html><body><a href="/ap/signin?switch=1">Switch Accounts</a> '
+        '<a href="/sign-out">Sign out</a></body></html>'
+    )
+    unlocked_vault({"work": _entry(site)})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+        assert result["outcome"] == "logged_in", result
+
+
+async def test_a_signed_in_home_that_shows_only_a_japanese_login_link_is_needs_user(
+    site, tmp_path
+):
+    """Review M5, the other side: "ログイン" -> /login has words, and no sign-out
+    control anywhere, so the home page still offers to sign in. The site took the
+    password (the cookie is set) but the page does not confirm it: needs_user, never
+    logged_in, and the entry is not frozen."""
+    site.home_html = '<html><body><a href="/login">ログイン</a></body></html>'
+    unlocked_vault({"work": _entry(site)})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+        assert result["outcome"] == "needs_user", result
+        assert result["cause"] == "not_confirmed", result
+    assert not vault_store.entry("work").get("frozen")
 
 
 async def test_a_dropped_key_is_needs_user_and_never_a_wrong_submit_or_a_freeze(
