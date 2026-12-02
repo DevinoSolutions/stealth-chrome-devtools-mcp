@@ -7,21 +7,37 @@ characters themselves are never written anywhere. Without a terminal it is
 ``KeyboardInterrupt`` and Ctrl+D (or end of input) raises ``EOFError``, as ``getpass``
 does. Pasted text is one ``*`` per character. A key that arrives in two parts (a Windows
 arrow key is ``\\x00`` or ``\\xe0`` and a code; a POSIX one is an escape sequence) is
-dropped whole and never becomes part of the secret. On Windows the byte ``\\xe0`` is
-ALSO the letter "a grave": the code of an arrow key is already waiting when its
-prefix is read (``msvcrt.kbhit``) and a typed one has nothing behind it, so only a
-prefix with a code behind it is a key to drop; otherwise it is the letter and is
-kept.
+dropped whole and never becomes part of the secret.
+
+On Windows, at a real console, the keys are the console's own input events
+(``ReadConsoleInputW``): a key press carries the character it types, or none (an
+arrow, Shift, a function key), so a key with none is dropped and a letter is never
+mistaken for the first half of a key, however fast it is typed or pasted. Only when
+stdin is not a console (a pipe, a pseudo-terminal) are the C runtime's ``msvcrt``
+reads used, where the byte ``\\xe0`` is ALSO the letter "a grave": the code
+of an arrow key is already waiting when its prefix is read (``msvcrt.kbhit``) and a
+typed one has nothing behind it, so only a prefix with a code behind it is a key to
+drop; otherwise it is the letter and is kept (a letter followed by a key that is
+already waiting is the one case that guess gets wrong, which is why a console does
+not use it).
 """
 
 from __future__ import annotations
 
+import collections
+import contextlib
+import functools
 import getpass
 import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
+
+    #: One console input record: ``(key_down, repeat, virtual_key, character)``;
+    #: ``character`` is ``""`` for a key that types nothing and for a record that is
+    #: not a key (a mouse move, a focus change).
+    Record = tuple[bool, int, int, str]
 
 #: Windows sends these first for a function or arrow key; the next key is its code.
 _TWO_PART = ("\x00", "\xe0")
@@ -36,6 +52,10 @@ _ESC_WAIT_S = 0.05
 
 def _always() -> bool:
     return True
+
+
+def _never() -> bool:
+    return False
 
 
 def collect(
@@ -76,6 +96,133 @@ def collect(
                 write(_ECHO)
     finally:
         write("\n")
+
+
+_VK_BACK, _VK_RETURN = 0x08, 0x0D
+_KEY_EVENT = 0x0001  # INPUT_RECORD.EventType of a keyboard record
+_HIGH_SURROGATE, _LOW_SURROGATE = range(0xD800, 0xDC00), range(0xDC00, 0xE000)
+_NO_ECHO_LINE_OR_CTRL_C = 0x0007  # ENABLE_PROCESSED_INPUT | LINE_INPUT | ECHO_INPUT
+
+
+def console_keys(read: Callable[[], Record | None]) -> Callable[[], str]:
+    """``next_key`` over console input records (*read*: one record, ``None`` at the end
+    of input). Only a key PRESS that types a character is a key; a release, an arrow,
+    a modifier and a record that is no key are dropped, so no prefix has to be guessed
+    at. A held key repeats its character; a character outside the BMP arrives as two
+    UTF-16 halves and is one character here."""
+    queue: collections.deque[str] = collections.deque()
+    high = ""
+
+    def next_key() -> str:
+        nonlocal high
+        while not queue:
+            record = read()
+            if record is None:
+                return ""
+            down, repeat, virtual, char = record
+            char = char or {_VK_RETURN: "\r", _VK_BACK: "\b"}.get(virtual, "")
+            if not down or not char or char == "\x00":
+                continue
+            if ord(char) in _HIGH_SURROGATE:
+                high = char
+                continue
+            if ord(char) in _LOW_SURROGATE and high:
+                pair = (high + char).encode("utf-16-le", "surrogatepass")
+                char = pair.decode("utf-16-le", "replace")
+            high = ""
+            queue.extend(char * max(repeat, 1))
+        return queue.popleft()
+
+    return next_key
+
+
+def _console_handle() -> int | None:
+    """stdin's handle when stdin is a Windows console, else ``None`` (a pipe, a
+    pseudo-terminal, a stdin that has no descriptor)."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())  # type: ignore[attr-defined]
+    except (AttributeError, OSError, ValueError):
+        return None
+    mode = wintypes.DWORD()
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+        return None
+    return int(handle)
+
+
+@contextlib.contextmanager
+def _raw_console(handle: int) -> Iterator[None]:
+    """The console without line input, echo or Ctrl+C processing while the secret is
+    typed (Ctrl+C is then a key), restored after."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    saved = wintypes.DWORD()
+    kernel32.GetConsoleMode(handle, ctypes.byref(saved))
+    kernel32.SetConsoleMode(handle, saved.value & ~_NO_ECHO_LINE_OR_CTRL_C)
+    try:
+        yield
+    finally:
+        kernel32.SetConsoleMode(handle, saved.value)
+
+
+@functools.cache
+def _record_types() -> tuple[type, type]:
+    """``(KEY_EVENT_RECORD, INPUT_RECORD)`` as ctypes structures (built on first use, so
+    a CLI that never asks for a secret never imports ``ctypes``)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class KeyEvent(ctypes.Structure):
+        _fields_ = (
+            ("down", wintypes.BOOL),
+            ("repeat", wintypes.WORD),
+            ("virtual_key", wintypes.WORD),
+            ("scan", wintypes.WORD),
+            ("char", wintypes.WCHAR),
+            ("state", wintypes.DWORD),
+        )
+
+    class Event(ctypes.Union):  # the largest record (a mouse event) is 16 bytes
+        _fields_ = (("key", KeyEvent), ("pad", ctypes.c_byte * 16))
+
+    class InputRecord(ctypes.Structure):
+        _fields_ = (("kind", wintypes.WORD), ("event", Event))
+
+    return KeyEvent, InputRecord
+
+
+def _read_record(handle: int) -> Record | None:
+    """One ``INPUT_RECORD`` from the console, as a :data:`Record`; ``None`` when the
+    read fails (the console is gone)."""
+    import ctypes
+    from ctypes import wintypes
+
+    _key_event, input_record = _record_types()
+    record, count = input_record(), wintypes.DWORD()
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    if not kernel32.ReadConsoleInputW(
+        handle, ctypes.byref(record), 1, ctypes.byref(count)
+    ):
+        return None
+    if record.kind != _KEY_EVENT:  # a mouse move, a focus change: nothing to type
+        return (False, 0, 0, "")
+    key = record.event.key
+    return (bool(key.down), int(key.repeat), int(key.virtual_key), str(key.char))
+
+
+def _read_windows(prompt: str) -> str:
+    handle = _console_handle()
+    if handle is None:  # not a console: the C runtime's reads, with their guess
+        return collect(prompt, _windows_key, _stderr_write, _windows_pending)
+    with _raw_console(handle):
+        keys = console_keys(lambda: _read_record(handle))
+        return collect(prompt, keys, _stderr_write, _never)
 
 
 def _windows_key() -> str:
@@ -157,5 +304,5 @@ def read_secret(prompt: str) -> str:
     if not sys.stdin.isatty():
         return getpass.getpass(prompt)
     if sys.platform == "win32":
-        return collect(prompt, _windows_key, _stderr_write, _windows_pending)
+        return _read_windows(prompt)
     return _read_posix(prompt, _stderr_write)
