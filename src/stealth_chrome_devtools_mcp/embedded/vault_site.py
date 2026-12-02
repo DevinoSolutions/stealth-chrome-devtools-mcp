@@ -158,23 +158,69 @@ def _word(word: str) -> re.Pattern[str]:
     return re.compile(rf"(?<![a-z0-9-]){re.escape(word)}(?![a-z0-9-])")
 
 
-def _url_shaped(carried: str | None, site: str) -> bool:
-    """Whether a request's own words hold an address: a ``://``, or a host name of the
-    site (the site itself or a name under it). A request that cannot be read is."""
-    return carried is None or "://" in carried or bool(_word(site).search(carried))
+def _url_shaped(carried: str | None, site: str, gate: list[str]) -> bool:
+    """Whether a request's own words hold an address that is not already the gate's: a
+    ``://`` whose host is not a gate host (or cannot be read), or a name under the site
+    that is not a gate host (``attacker.medium.com``). A bare site name (``a@site.com``,
+    a ``return_to`` to the site's own page) is no address of anyone else's, and a
+    request that cannot be read is one."""
+    if carried is None:
+        return True
+    for part in carried.split("://")[1:]:
+        authority = re.split(r"[/?#&;\s]", part, maxsplit=1)[0]
+        if "\\" in authority:  # a browser reads it as "/": the host is not the parse's
+            return True
+        try:
+            host = urllib.parse.urlsplit("//" + authority).hostname
+        except ValueError:
+            return True
+        if host is None or host not in gate:
+            return True
+    name = re.compile(
+        rf"(?<![a-z0-9-])((?:[a-z0-9-]+\.)*){re.escape(site)}(?![a-z0-9-])"
+    )
+    return any(found[1] + site not in gate for found in name.finditer(carried))
+
+
+#: Sign-in labels a platform reserves: an account service names its own login pages
+#: ``login``, ``accounts``, ``auth``, ``sso`` and the like, and its users cannot
+#: register them as their own subdomain, so a request that carries one
+#: (``/login?mode=login``) is not handing out a host someone else owns, and a redirect
+#: to it is the ordinary sign-in of the web. A name under three characters is a letter
+#: or a number (``m.``, ``id.``) that any parameter value happens to hold.
+_SIGN_IN_LABELS = frozenset(
+    {
+        "login",
+        "signin",
+        "accounts",
+        "account",
+        "auth",
+        "id",
+        "sso",
+        "secure",
+        "my",
+        "www",
+    }
+)
+_MIN_LABEL = 3
 
 
 def _names(values: str | None, host: str, site: str) -> bool:
     """Whether a request's parameter values (:func:`_values`) name *host*, a subdomain
-    of *site*, by any label left of the site (``/go?sub=attacker`` names
-    ``attacker.medium.com``). Only values: ``/login`` -> ``login.site.com`` and
+    of *site*, by a label left of the site (``/go?sub=attacker`` names
+    ``attacker.medium.com``), whole-word and not one of :data:`_SIGN_IN_LABELS` or
+    shorter than :data:`_MIN_LABEL`. Only values: ``/login`` -> ``login.site.com`` and
     ``/accounts/signin`` -> ``accounts.site.com`` are the ordinary sign-in redirects of
     the web and are admitted. ACCEPTED RESIDUAL RISK: a redirector that builds the host
     from a PATH segment (``/go/attacker`` -> ``attacker.site.com``) is not seen here."""
     if values is None:
         return True
     labels = host.removesuffix("." + site).split(".")
-    return any(_word(label).search(values) for label in labels)
+    return any(
+        _word(label).search(values)
+        for label in labels
+        if len(label) >= _MIN_LABEL and label not in _SIGN_IN_LABELS
+    )
 
 
 class SiteHosts(list[str]):
@@ -251,7 +297,7 @@ class SiteHosts(list[str]):
         elif host not in self:
             trusted = self._last in self or self._last in self._reached
             named = any(_names(words, host, self.site) for words in self._valued)
-            shaped = any(_url_shaped(words, self.site) for words in self._carried)
+            shaped = any(_url_shaped(words, self.site, self) for words in self._carried)
             if starting or not trusted or named or shaped:
                 self._left = True
             else:
