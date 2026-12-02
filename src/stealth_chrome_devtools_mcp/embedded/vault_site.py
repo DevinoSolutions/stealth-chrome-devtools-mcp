@@ -132,17 +132,25 @@ _ADDRESS_CAP = 8  # "://" in one request
 _HOST_CAP = 253  # characters of a host name
 
 
+#: The full stops a browser reads as ``.`` in a host name (IDNA mapping): U+3002
+#: ideographic, U+FF0E fullwidth and U+FF61 halfwidth ideographic. The label walks here
+#: split on ASCII ``.`` only, so ``login%E3%80%82medium.com`` must become
+#: ``login.medium.com`` before they look.
+_DOTS = {0x3002: ".", 0xFF0E: ".", 0xFF61: "."}
+
+
 def _decoded(text: str) -> str | None:
     """*text* lower-cased and percent-decoded until it stops changing (``%252e`` is
-    ``%2e`` is ``.``), or ``None`` when it is still changing after
-    :data:`_DECODE_ROUNDS` rounds."""
-    text = text.lower()
+    ``%2e`` is ``.``), with the Unicode full stops read as ``.`` (:data:`_DOTS`) after
+    each round, or ``None`` when it is still changing after :data:`_DECODE_ROUNDS`
+    rounds."""
+    text = text.lower().translate(_DOTS)
     for _ in range(_DECODE_ROUNDS):
-        decoded = urllib.parse.unquote(text)
+        decoded = urllib.parse.unquote(text).translate(_DOTS)
         if decoded == text:
             return text
         text = decoded
-    return text if urllib.parse.unquote(text) == text else None
+    return text if urllib.parse.unquote(text).translate(_DOTS) == text else None
 
 
 def _carried(url: str) -> str | None:
