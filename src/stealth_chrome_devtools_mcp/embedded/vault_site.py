@@ -120,6 +120,8 @@ class SiteHosts(list[str]):
         self._from_gate = True
         self._committed = False
         self._left = False  # a hop of the navigation under way was off the site
+        # the queries of the hops of this chain so far, as written and decoded once
+        self._asked: list[str] = []
 
     async def watch(self, tab: Tab) -> None:
         """Take every committed navigation of ``tab``'s top frame, in order, as the
@@ -153,12 +155,23 @@ class SiteHosts(list[str]):
         """One request of the top document's navigation, a redirect hop included
         (``starting``: the first of a chain). A hop that is neither on the gate nor on
         the site (an open redirector's target, a page that is not https) ends the
-        chain: nothing the chain commits to joins the gate."""
+        chain: nothing the chain commits to joins the gate. So does a hop to a host that
+        an earlier hop's query string NAMES (an on-site open redirector:
+        ``/r/?url=https://attacker.medium.com``), whichever way it is written."""
         if starting:
             self._left = False
+            self._asked.clear()
         host = _https_host(url)
-        if host is None or not (host in self or host_in_site(host, self.site)):
+        off_site = host is None or not (host in self or host_in_site(host, self.site))
+        named = (
+            host is not None
+            and host not in self
+            and any(host in asked for asked in self._asked)
+        )
+        if off_site or named:
             self._left = True
+        query = urllib.parse.urlsplit(url).query
+        self._asked += [query.lower(), urllib.parse.unquote(query).lower()]
 
     def land(self, url: str, *, committed: bool = False) -> None:
         """Say where the sealed tab's TOP frame now is. Its host joins the gate when
