@@ -733,7 +733,7 @@ def ensure_server_running(port: int = DEFAULT_PORT) -> int | None:
     # lock-step — no polling server.json for a value the thread hasn't
     # written yet (SSA1.3 rejected alternative #2).
     port = _select_backend_port(port)
-
+    backend_probe.import_on_this_thread()  # T-22955: before the thread exists
     threading.Thread(
         target=_start_backend_holding_lock, args=(port,), daemon=True
     ).start()

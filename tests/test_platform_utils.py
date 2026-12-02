@@ -92,6 +92,17 @@ class TestRequiredSandboxArgs:
         args = get_required_sandbox_args()
         assert "--disable-dev-shm-usage" in args and "--no-sandbox" in args
 
+    def test_container_never_forces_single_process(self, monkeypatch):
+        # T-22955: the stealth filter strips `--single-process` as detectable,
+        # but the required args are appended AFTER that filter, so no caller
+        # could remove it. In a container (Chrome 158) it made the launch fail
+        # 3 times in 4; the same args without it started 4 times in 4.
+        monkeypatch.setattr(platform_utils, "is_running_as_root", lambda: True)
+        monkeypatch.setattr(platform_utils, "is_running_in_container", lambda: True)
+        assert "--single-process" not in get_required_sandbox_args()
+        combined, _ = merge_browser_args([])
+        assert "--single-process" not in combined
+
 
 class TestMergeBrowserArgs:
     def test_strips_stealth_flags_but_keeps_benign(self, monkeypatch):

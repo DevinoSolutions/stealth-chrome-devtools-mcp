@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### A container cold start no longer deadlocks on `mcp`, and containers stop forcing `--single-process` (T-22955)
+
+- **Import deadlock.** `ensure_server_running` starts the cold-start thread, whose readiness probe imports `mcp.types` lazily, while the calling thread goes on to import `mcp.server.stdio` for the proxy. On Python 3.13 in a container (mcp 1.30.0) the two imports died with `_DeadlockError` in 3 of 3 cold starts, and the client got no browser tools: F-949's class. `backend_probe.import_on_this_thread()` now finishes that import on the caller's thread before the thread starts. The proxy imports `mcp.types` before it serves anyway, so the handshake pays nothing extra and the probe's import stays lazy.
+- **`--single-process` in containers.** `get_required_sandbox_args` added it whenever it detected a container, after the stealth filter that strips the same flag as detectable, so no caller could remove it. In a container with Chrome 158 it made the launch fail 3 times in 4 ("Failed to connect to browser"); the same args without it started 4 times in 4. It is no longer added.
+- Tested: `tests/test_singleton_fast_handshake.py` pins the import-before-thread order and `tests/test_platform_utils.py` pins that no container arg set carries `--single-process`; both fail on 2.1.70.
+
 ## 2.1.70
 
 ### The login vault's key needs this OS account as well as the passphrase (T-22092)

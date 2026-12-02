@@ -93,6 +93,10 @@ def get_required_sandbox_args() -> list[str]:
     if is_running_as_root():
         args.extend(["--no-sandbox", "--disable-setuid-sandbox"])
 
+    # No `--single-process` here (T-22955): `_stealth_blocked_args` strips it as a
+    # detectable process architecture, and in a container it broke the launch
+    # itself - Chrome 158 started 1 time in 4 with it ("Failed to connect to
+    # browser"), 4 in 4 with the same args minus that one flag.
     if is_running_in_container():
         args.extend(
             [
@@ -100,7 +104,6 @@ def get_required_sandbox_args() -> list[str]:
                 "--disable-setuid-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
-                "--single-process",
             ]
         )
 
