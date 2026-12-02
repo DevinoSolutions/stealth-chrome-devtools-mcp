@@ -141,6 +141,13 @@ def mark_internal(browser: Browser, tab: Tab) -> None:
     _state(browser).internal.add(str(tab.target.target_id))
 
 
+def is_internal(browser: Browser | None, target_id: str) -> bool:
+    """Whether *target_id* is a tab the backend opened for itself
+    (:func:`mark_internal`): the sealed login tab. Nothing a caller arms (overrides,
+    hooks, interception, header changes) may reach one, so arming asks this first."""
+    return browser is not None and str(target_id) in _state(browser).internal
+
+
 async def bypass_service_workers(tab: Tab) -> None:
     """Make *tab* ignore every service worker (``Network.setBypassServiceWorker``).
 
