@@ -667,13 +667,34 @@ _NO_PROOF = (
 #: than this (plus one byte, to see it is over) is ever read from it.
 _PROOF_BODY_CAP = 256
 
+#: Said when the reply carries a ``Content-Encoding``. A proof is 64 plain characters
+#: and is asked for unencoded, so no honest backend compresses it; a listener that does
+#: is sending a body that grows in memory as it is decoded, and it is not read at all.
+_ENCODED = (
+    "it answered the proof request with an encoded body (a Content-Encoding header), "
+    "which a proof, 64 plain hex characters, never is; anything that does so is not "
+    "this user's backend"
+)
 
-def _read_capped(reply: httpx.Response) -> bytes:
+
+def _encoded(reply: httpx.Response) -> bool:
+    """Whether the reply says its body is encoded in any way but ``identity``."""
+    names = reply.headers.get("content-encoding", "").split(",")
+    return any(name.strip().lower() not in ("", "identity") for name in names)
+
+
+def _read_capped(reply: httpx.Response) -> bytes | None:
+    """The reply's body as the wire carries it (never decoded), or ``None`` when it is
+    longer than the cap: by its ``Content-Length``, before a byte of it is read, or by
+    reading it, which stops one byte past the cap."""
+    declared = reply.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > _PROOF_BODY_CAP:
+        return None
     body = b""
-    for chunk in reply.iter_bytes():
+    for chunk in reply.iter_raw():
         body += chunk
         if len(body) > _PROOF_BODY_CAP:
-            return body[: _PROOF_BODY_CAP + 1]
+            return None
     return body
 
 
@@ -689,14 +710,20 @@ def _unproven(client: httpx.Client, base_url: str) -> str | None:
     parts = urllib.parse.urlsplit(base_url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
     url = parts._replace(path=PROOF_PATH, query=f"nonce={nonce}", fragment="")
-    with client.stream("GET", url.geturl()) as reply:
+    # Asked for unencoded: httpx would otherwise send ``Accept-Encoding: gzip, deflate``
+    # and inflate each chunk in full before the cap could be looked at.
+    with client.stream(
+        "GET", url.geturl(), headers={"Accept-Encoding": "identity"}
+    ) as reply:
         if reply.status_code != 200:  # noqa: PLR2004  PERMANENT(HTTP OK)
             return _NO_PROOF.format(status=reply.status_code)
+        if _encoded(reply):
+            return _ENCODED
         body = _read_capped(reply)
     # Bytes against bytes: ``compare_digest`` raises ``TypeError`` on a ``str`` with a
     # non-ASCII character, and a listener that is not ours writes what it likes. A body
     # past the cap is not a proof (a real one is 64 hex characters), whatever it holds.
-    if len(body) > _PROOF_BODY_CAP or not hmac.compare_digest(
+    if body is None or not hmac.compare_digest(
         body.strip(), proof_of(secret, port, nonce).encode("ascii")
     ):
         return (
