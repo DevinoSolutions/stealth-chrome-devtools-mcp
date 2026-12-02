@@ -308,6 +308,18 @@ def _foreign_owner(path: Path, who: str) -> str:
     )
 
 
+def _current_proof(path: Path, tag: str | None) -> str | None:
+    """The secret in the proof file ``path`` when it is made for the token file's
+    CURRENT token, else ``None``. A caller that holds a token read before a rotation
+    asks for a proof tagged for that old token, finds this one "stale" by its own tag,
+    and must not replace it: every backend that answers with it would then fail the
+    proof until one is restarted. Only a proof (``tag``) has such a file."""
+    if tag is None:
+        return None
+    current = _read_file(path.with_name(TOKEN_FILE_NAME))
+    return _read_file(path, _tag_of(current)) if current else None
+
+
 def _create(path: Path, tag: str | None = None) -> tuple[str, bool]:
     """Write a new secret: scratch file made owner-only FIRST, secret second, hard
     link into place so the final name is never half-written. ``(secret, True)`` when
@@ -328,6 +340,8 @@ def _create(path: Path, tag: str | None = None) -> tuple[str, bool]:
             # replaced instead of trusted; the answer is then whatever is in
             # the file now, so a second repairer converges on the last writer.
             winner = _read_file(path, tag)
+            if winner is None and (current := _current_proof(path, tag)) is not None:
+                return current, False  # not ours to replace: it is the current token's
             if winner is None:
                 scratch.replace(path)
                 winner = _read_file(path, tag) or token
