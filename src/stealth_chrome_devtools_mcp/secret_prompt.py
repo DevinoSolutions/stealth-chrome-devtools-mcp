@@ -160,10 +160,12 @@ def _console_handle() -> int | None:
 
 
 @contextlib.contextmanager
-def _raw_console(handle: int) -> Iterator[None]:
+def _raw_console(handle: int) -> Iterator[bool]:
     """The console without line input, echo, Ctrl+C processing or virtual-terminal input
     (an arrow would arrive as the characters ``ESC [ A``) while the secret is typed
-    (Ctrl+C is then a key), restored after."""
+    (Ctrl+C is then a key), restored after. Yields whether the console took the mode:
+    when it would not, nothing was changed, and the caller must not read a secret from
+    it as if it had (virtual-terminal input would still be on)."""
     import ctypes
     from ctypes import wintypes
 
@@ -171,9 +173,11 @@ def _raw_console(handle: int) -> Iterator[None]:
     saved = wintypes.DWORD()
     kernel32.GetConsoleMode(handle, ctypes.byref(saved))
     raw = saved.value & ~(_NO_ECHO_LINE_OR_CTRL_C | _VIRTUAL_TERMINAL_INPUT)
-    kernel32.SetConsoleMode(handle, raw)
+    if not kernel32.SetConsoleMode(handle, raw):
+        yield False
+        return
     try:
-        yield
+        yield True
     finally:
         kernel32.SetConsoleMode(handle, saved.value)
 
@@ -225,11 +229,14 @@ def _read_record(handle: int) -> Record | None:
 
 def _read_windows(prompt: str) -> str:
     handle = _console_handle()
-    if handle is None:  # not a console: the C runtime's reads, with their guess
-        return collect(prompt, _windows_key, _stderr_write, _windows_pending)
-    with _raw_console(handle):
-        keys = console_keys(lambda: _read_record(handle))
-        return collect(prompt, keys, _stderr_write, _never)
+    if handle is not None:
+        with _raw_console(handle) as raw:
+            if raw:
+                keys = console_keys(lambda: _read_record(handle))
+                return collect(prompt, keys, _stderr_write, _never)
+    # not a console, or one that would not go raw: the C runtime's reads, with their
+    # guess (a console's own records are not read with virtual-terminal input on)
+    return collect(prompt, _windows_key, _stderr_write, _windows_pending)
 
 
 def _windows_key() -> str:

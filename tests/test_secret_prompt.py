@@ -355,7 +355,7 @@ def console(monkeypatch):
         def raw(handle):
             fake.events.append(("raw", handle))
             try:
-                yield
+                yield True
             finally:
                 fake.events.append(("restored", handle))
 
@@ -496,3 +496,62 @@ def test_the_console_mode_has_virtual_terminal_input_cleared_and_is_restored(
         assert raw == 0x0080 | 0x0040  # nothing but the bits that were not ours
         assert not raw & 0x0200 and not raw & 0x0007
     assert modes[-1] == original
+
+
+def _fake_kernel32(monkeypatch, *, set_mode_ok):
+    """A kernel32 whose ``SetConsoleMode`` succeeds or fails; the modes it was given."""
+    import ctypes
+
+    modes = [0x0007 | 0x0200 | 0x0080]
+
+    def get_mode(_handle, mode):
+        mode._obj.value = modes[0]
+        return 1
+
+    def set_mode(_handle, mode):
+        modes.append(mode)
+        return 1 if set_mode_ok else 0
+
+    kernel32 = types.SimpleNamespace(GetConsoleMode=get_mode, SetConsoleMode=set_mode)
+    monkeypatch.setattr(
+        ctypes, "windll", types.SimpleNamespace(kernel32=kernel32), raising=False
+    )
+    return modes
+
+
+def test_a_console_that_will_not_go_raw_says_so_and_changes_nothing(monkeypatch):
+    """N6: ``SetConsoleMode`` is checked. It was not, so a refusal left virtual-terminal
+    input on and an arrow key became ``[A`` in the secret."""
+    modes = _fake_kernel32(monkeypatch, set_mode_ok=False)
+    with secret_prompt._raw_console(5) as raw:
+        assert raw is False
+    assert modes == [
+        0x0007 | 0x0200 | 0x0080,
+        0x0080,
+    ]  # asked once, nothing to give back
+
+
+def test_a_console_that_will_not_go_raw_is_not_read_as_records(monkeypatch):
+    """N6: the secret is read through the C runtime, as from a pipe, and never from the
+    console's records, whose arrow keys would be characters while virtual-terminal
+    input is on."""
+    _fake_kernel32(monkeypatch, set_mode_ok=False)
+    keys = list("ab\x00Hc\r")
+    crt = types.SimpleNamespace(getwch=lambda: keys.pop(0), kbhit=lambda: bool(keys))
+    monkeypatch.setitem(sys.modules, "msvcrt", crt)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "stdin", Tty())
+    monkeypatch.setattr(secret_prompt, "_console_handle", lambda: 5, raising=False)
+
+    def not_read(_handle):
+        raise AssertionError("the console's records were read, and it is not raw")
+
+    monkeypatch.setattr(secret_prompt, "_read_record", not_read, raising=False)
+    assert secret_prompt.read_secret("pw: ") == "abc"
+
+
+def test_a_console_that_goes_raw_gives_the_mode_back(monkeypatch):
+    modes = _fake_kernel32(monkeypatch, set_mode_ok=True)
+    with secret_prompt._raw_console(5) as raw:
+        assert raw is True
+    assert modes == [0x0007 | 0x0200 | 0x0080, 0x0080, 0x0007 | 0x0200 | 0x0080]
