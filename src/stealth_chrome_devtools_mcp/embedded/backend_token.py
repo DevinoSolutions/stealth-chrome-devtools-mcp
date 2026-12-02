@@ -41,19 +41,19 @@ header and the backend answers 401, which is the true, diagnosable outcome
 loopback socket, not a channel binding, and the probes, the heartbeat and the stdio
 proxy send it to a recorded port before anything has shown who answers there. So the
 proof is NOT made with it: a second secret, ``<state dir>/backend.proof`` (owner-only,
-made when the token is and replaced with it), keys :func:`prove`, and it is never sent
-anywhere. The CLI's secret-bearing requests make the check FIRST: a fresh random
-nonce, unauthenticated, to :data:`PROOF_PATH`, which the middleware answers itself
-with ``HMAC-SHA256(proof secret, domain + port + 0 + nonce)``. The port is the one
-the answering socket is bound to (the ASGI ``server`` of the scope, never the ``Host``
-header) and the one the client dialled, so a proof relayed from a real backend by a
-listener on another port does not verify. Only a process that holds the proof file can
-make the answer; a bearer token learnt from a probe is no help, and nothing about the
-secret is learnt from a nonce and its proof. Nothing is sent to a listener that fails
-it. A backend of an older preview has no proof file and no route: it fails the check
-too, and the refusal says so and names ``stealthy restart``.
-The same account's own processes can read the file, as they can read the browser
-profiles.
+made when the token is and replaced with it, and tagged with a hash of the token it was
+made for, so a secret that outlived its token is stale to both sides), keys
+:func:`prove`, and it is never sent anywhere. The CLI's secret-bearing requests make the
+check FIRST: a fresh random nonce, unauthenticated, to :data:`PROOF_PATH`, which the
+middleware answers itself with ``HMAC-SHA256(proof secret, domain + port + 0 + nonce)``.
+The port is the one the answering socket is bound to (the ASGI ``server`` of the scope,
+never the ``Host`` header) and the one the client dialled, so a proof relayed from a
+real backend by a listener on another port does not verify. Only a process that holds
+the proof file can make the answer; a bearer token learnt from a probe is no help, and
+nothing about the secret is learnt from a nonce and its proof. Nothing is sent to a
+listener that fails it. A backend of an older preview has no proof file and no route: it
+fails the check too, and the refusal says so and names ``stealthy restart``. The same
+account's own processes can read the file, as they can read the browser profiles.
 
 A leaf: stdlib at module level, ``starlette`` (already a dependency of FastMCP)
 only inside the factory that needs it, and ``backend_registry`` for the state
@@ -120,6 +120,12 @@ UNAUTHORIZED_BODY = b'{"error":"unauthorized"}'
 _TOKEN_BYTES = 32
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 
+#: The proof file holds ``<secret>.<tag>``: the tag is the first 8 hex characters of
+#: SHA-256 of the token it was made WITH, so a secret that outlived its token (a
+#: backend that read the old file as another rotated the token) is told from a
+#: current one, and so is the old format, which has no tag.
+_PROOF_RE = re.compile(r"([A-Za-z0-9_-]{43})\.([0-9a-f]{8})")
+
 #: At most one refusal is logged per this many seconds: a local process hammering
 #: the port must not turn the backend's log into the thing it is flooded through.
 _LOG_EVERY_SECONDS = 60.0
@@ -174,14 +180,27 @@ def ensure(path: Path | None = None) -> str:
 
 def ensure_proof(path: Path | None = None) -> str:
     """The proof secret (server side), created if it is not there yet, owner-only, in
-    the file next to the token's. Raises ``ToolError`` as :func:`ensure` does."""
-    path = proof_path(path)
+    the file next to the token's. Raises ``ToolError`` as :func:`ensure` does.
+
+    The file is good only if its tag is the current token's. A mismatch reads the
+    token and the file once more (another backend may be rotating them at this
+    moment); one that still does not match, or a file with no tag (an older
+    preview's), is stale and is replaced."""
+    token_file = path or token_path()
+    path = proof_path(token_file)
     _refuse_a_foreign_file(path)
-    existing = _read_file(path)
-    if existing is not None:
-        _owner_only(path)
-        return existing
-    return _create(path)[0]
+    for _attempt in range(2):
+        tag = _tag_of(ensure(token_file))
+        existing = _read_file(path, tag)
+        if existing is not None:
+            _owner_only(path)
+            return existing
+    path.unlink(missing_ok=True)
+    return _create(path, tag)[0]
+
+
+def _tag_of(token: str) -> str:
+    return hashlib.sha256(token.encode("ascii")).hexdigest()[:8]
 
 
 def read(path: Path | None = None) -> str | None:
@@ -190,9 +209,11 @@ def read(path: Path | None = None) -> str | None:
 
 
 def read_proof(path: Path | None = None) -> str | None:
-    """The proof secret a client checks an answer with, or ``None``. Never raises.
-    It is read to compute a check and is never sent."""
-    return _read_file(proof_path(path))
+    """The proof secret a client checks an answer with, or ``None`` (no file, a file
+    of an older preview, or one made for another token). Never raises. It is read to
+    compute a check and is never sent."""
+    token = read(path)
+    return _read_file(proof_path(path), _tag_of(token)) if token else None
 
 
 def is_our_refusal(headers: Mapping[str, str], body: bytes) -> bool:
@@ -213,12 +234,17 @@ def auth_headers(path: Path | None = None) -> dict[str, str]:
     return {AUTH_HEADER: f"{SCHEME} {token}"} if token else {}
 
 
-def _read_file(path: Path) -> str | None:
+def _read_file(path: Path, tag: str | None = None) -> str | None:
+    """The secret in ``path``: a bare token, or with ``tag`` the secret of a
+    ``<secret>.<tag>`` proof file whose tag is that one. ``None`` otherwise."""
     try:
         text = path.read_text(encoding="ascii").strip()
     except (OSError, ValueError):
         return None
-    return text if _TOKEN_RE.fullmatch(text) else None
+    if tag is None:
+        return text if _TOKEN_RE.fullmatch(text) else None
+    found = _PROOF_RE.fullmatch(text)
+    return found[1] if found and found[2] == tag else None
 
 
 def _refuse_a_foreign_file(path: Path) -> None:
@@ -270,17 +296,18 @@ def _foreign_owner(path: Path, who: str) -> str:
     )
 
 
-def _create(path: Path) -> tuple[str, bool]:
+def _create(path: Path, tag: str | None = None) -> tuple[str, bool]:
     """Write a new secret: scratch file made owner-only FIRST, secret second, hard
     link into place so the final name is never half-written. ``(secret, True)`` when
-    this call made the file, ``(the winner's secret, False)`` when another did."""
+    this call made the file, ``(the winner's secret, False)`` when another did. A
+    ``tag`` makes it a proof file (``<secret>.<tag>``, see :data:`_PROOF_RE`)."""
     token = secrets.token_urlsafe(_TOKEN_BYTES)
     scratch = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         descriptor = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w", encoding="ascii") as handle:
             _owner_only(scratch)  # before the secret is in the file
-            handle.write(token)
+            handle.write(token if tag is None else f"{token}.{tag}")
         try:
             os.link(scratch, path)
         except FileExistsError:
@@ -288,10 +315,10 @@ def _create(path: Path) -> tuple[str, bool]:
             # file that is NOT a token (empty, truncated, hand-edited) is
             # replaced instead of trusted; the answer is then whatever is in
             # the file now, so a second repairer converges on the last writer.
-            winner = _read_file(path)
+            winner = _read_file(path, tag)
             if winner is None:
                 scratch.replace(path)
-                winner = _read_file(path) or token
+                winner = _read_file(path, tag) or token
             return winner, winner == token
         else:
             return token, True
@@ -662,7 +689,9 @@ def _unproven(client: httpx.Client, base_url: str) -> str | None:
     ):
         return (
             "it answered the proof request with a proof that is not this user's, or "
-            f"one made on another port than {port}"
+            f"one made on another port than {port}: a backend started before an "
+            "update, or by one that rotated the token since, answers so too and "
+            "`stealthy restart` replaces it; anything else is not this user's backend"
         )
     return None
 
