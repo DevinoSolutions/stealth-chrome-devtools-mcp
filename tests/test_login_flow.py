@@ -528,7 +528,10 @@ async def test_the_hint_has_a_placeholder_when_no_page_was_seen_signing_out(
     async with _browser(tmp_path) as iid:
         result = await _run(iid)
         assert result["outcome"] == "needs_user", result
-        assert "stealthy login edit work --home-url <that page>" in result["detail"]
+        assert (
+            "stealthy login edit work --home-url <a page that shows you are signed in>"
+            in result["detail"]
+        )
 
 
 async def test_a_dropped_key_is_needs_user_and_never_a_wrong_submit_or_a_freeze(
