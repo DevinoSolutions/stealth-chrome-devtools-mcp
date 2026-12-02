@@ -110,6 +110,14 @@ def _https_host(url: str) -> str | None:
 
 
 _DECODE_ROUNDS = 5
+#: The most a request is read for. These checks run inside the browser's event handler,
+#: once for each hop of a chain a page can make as long as it likes, so what they cost
+#: is bounded and what exceeds a bound is refused (it is URL-shaped, or a name).
+_URL_CAP = 4096  # characters of a request URL
+_HOP_CAP = 20  # requests of one chain (Chrome follows no more redirects than this)
+_TOKEN_CAP = 256  # distinct words in a chain's parameter values
+_ADDRESS_CAP = 8  # "://" in one request
+_HOST_CAP = 253  # characters of a host name
 
 
 def _decoded(text: str) -> str | None:
@@ -135,21 +143,24 @@ def _carried(url: str) -> str | None:
     return _decoded(f"{parts.path}?{parts.query}#{parts.fragment}")
 
 
-def _values(url: str) -> str | None:
-    """The parameter VALUES of a request's query and fragment, decoded one by one and
-    joined by a space (a piece with no ``=`` is a value); ``None`` when one cannot be
-    decoded. Keys and path segments are not here: they are the site's own words."""
+def _values(url: str) -> set[str] | None:
+    """The words of the parameter VALUES of a request's query and fragment (a piece
+    with no ``=`` is a value), each decoded and cut into runs of ``a-z0-9-``; ``None``
+    when a value cannot be decoded or there are more than :data:`_TOKEN_CAP` words. Keys
+    and path segments are not here: they are the site's own words."""
     try:
         parts = urllib.parse.urlsplit(url)
     except ValueError:
         return None
-    found: list[str] = []
+    found: set[str] = set()
     for piece in re.split(r"[&;]", f"{parts.query}&{parts.fragment}"):
         value = _decoded(piece.partition("=")[2] if "=" in piece else piece)
         if value is None:
             return None
-        found.append(value)
-    return " ".join(found)
+        found.update(re.findall(r"[a-z0-9-]+", value))
+        if len(found) > _TOKEN_CAP:
+            return None
+    return found
 
 
 def _word(word: str) -> re.Pattern[str]:
@@ -163,10 +174,14 @@ def _url_shaped(carried: str | None, site: str, gate: list[str]) -> bool:
     ``://`` whose host is not a gate host (or cannot be read), or a name under the site
     that is not a gate host (``attacker.medium.com``). A bare site name (``a@site.com``,
     a ``return_to`` to the site's own page) is no address of anyone else's, and a
-    request that cannot be read is one."""
-    if carried is None:
+    request that cannot be read, is longer than :data:`_URL_CAP` or holds more than
+    :data:`_ADDRESS_CAP` addresses is one."""
+    if carried is None or len(carried) > _URL_CAP:
         return True
-    for part in carried.split("://")[1:]:
+    parts = carried.split("://")
+    if len(parts) > _ADDRESS_CAP:
+        return True
+    for part in parts[1:]:
         authority = re.split(r"[/?#&;\s]", part, maxsplit=1)[0]
         if "\\" in authority:  # a browser reads it as "/": the host is not the parse's
             return True
@@ -176,10 +191,29 @@ def _url_shaped(carried: str | None, site: str, gate: list[str]) -> bool:
             return True
         if host is None or host not in gate:
             return True
-    name = re.compile(
-        rf"(?<![a-z0-9-])((?:[a-z0-9-]+\.)*){re.escape(site)}(?![a-z0-9-])"
+    name = re.compile(rf"(?<![a-z0-9-]){re.escape(site)}(?![a-z0-9-])")
+    return any(
+        _host_before(carried, found.start()) + site not in gate
+        for found in name.finditer(carried)
     )
-    return any(found[1] + site not in gate for found in name.finditer(carried))
+
+
+_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
+
+
+def _host_before(text: str, end: int) -> str:
+    """The dotted labels that stand just left of ``text[end:]`` (``attacker.`` of
+    ``attacker.site.com``), or a string no host is made of when there are more than a
+    host name can hold. Walked back by hand: a pattern for it backtracks."""
+    start = end
+    while start > 0 and text[start - 1] == "." and end - start <= _HOST_CAP:
+        label = start - 1
+        while label > 0 and text[label - 1] in _LABEL_CHARS:
+            label -= 1
+        if label == start - 1:  # an empty label: ``..``
+            break
+        start = label
+    return text[start:end] if end - start <= _HOST_CAP else "."
 
 
 #: Sign-in labels a platform reserves: an account service names its own login pages
@@ -205,10 +239,10 @@ _SIGN_IN_LABELS = frozenset(
 _MIN_LABEL = 3
 
 
-def _names(values: str | None, host: str, site: str) -> bool:
+def _names(values: set[str] | None, host: str, site: str) -> bool:
     """Whether a request's parameter values (:func:`_values`) name *host*, a subdomain
     of *site*, by a label left of the site (``/go?sub=attacker`` names
-    ``attacker.medium.com``), whole-word and not one of :data:`_SIGN_IN_LABELS` or
+    ``attacker.medium.com``), as a whole word and not one of :data:`_SIGN_IN_LABELS` or
     shorter than :data:`_MIN_LABEL`. Only values: ``/login`` -> ``login.site.com`` and
     ``/accounts/signin`` -> ``accounts.site.com`` are the ordinary sign-in redirects of
     the web and are admitted. ACCEPTED RESIDUAL RISK: a redirector that builds the host
@@ -217,7 +251,7 @@ def _names(values: str | None, host: str, site: str) -> bool:
         return True
     labels = host.removesuffix("." + site).split(".")
     return any(
-        _word(label).search(values)
+        label in values
         for label in labels
         if len(label) >= _MIN_LABEL and label not in _SIGN_IN_LABELS
     )
@@ -240,8 +274,9 @@ class SiteHosts(list[str]):
         self._left = False  # a hop of the navigation under way was off the site
         # the chain under way: what each request carried, where the last one was, and
         # the subdomains a server redirect from the gate cleanly reached
-        self._carried: list[str | None] = []
-        self._valued: list[str | None] = []
+        self._shaped = False  # a request of the chain held another's address
+        self._words: set[str] = set()  # the words of its parameter values
+        self._hops = 0
         self._last: str | None = None
         self._reached: set[str] = set()
 
@@ -286,25 +321,46 @@ class SiteHosts(list[str]):
         :func:`_names`), and only a subdomain reached joins at :meth:`land`; a chain the
         page started never reaches one."""
         if starting:
-            self._left = False
-            self._carried.clear()
-            self._valued.clear()
+            self._left = self._shaped = False
+            self._words.clear()
             self._reached.clear()
-            self._last = None
+            self._hops, self._last = 0, None
+        elif self._left:  # nothing this chain commits to joins: nothing to work out
+            return
+        self._hops += 1
         host = _https_host(url)
-        if host is None or not (host in self or host_in_site(host, self.site)):
+        if (
+            self._hops > _HOP_CAP
+            or host is None
+            or not (host in self or host_in_site(host, self.site))
+        ):
             self._left = True
-        elif host not in self:
-            trusted = self._last in self or self._last in self._reached
-            named = any(_names(words, host, self.site) for words in self._valued)
-            shaped = any(_url_shaped(words, self.site, self) for words in self._carried)
-            if starting or not trusted or named or shaped:
-                self._left = True
-            else:
-                self._reached.add(host)
-        self._carried.append(_carried(url))
-        self._valued.append(_values(url))
+            return
+        if host not in self and (
+            starting
+            or not (self._last in self or self._last in self._reached)
+            or self._shaped
+            or _names(self._words, host, self.site)
+        ):
+            self._left = True
+            return
+        if host not in self:
+            self._reached.add(host)
+        self._fold(url)
         self._last = host
+
+    def _fold(self, url: str) -> None:
+        """Take what one request carries into what the chain has carried so far: once,
+        as a verdict and a few words, never as text to be read again."""
+        if len(url) > _URL_CAP:
+            self._shaped = True
+            return
+        words = _values(url)
+        if words is None or len(self._words | words) > _TOKEN_CAP:
+            self._shaped = True
+            return
+        self._words |= words
+        self._shaped = self._shaped or _url_shaped(_carried(url), self.site, self)
 
     def land(self, url: str, *, committed: bool = False) -> None:
         """Say where the sealed tab's TOP frame now is. Its host joins the gate when
