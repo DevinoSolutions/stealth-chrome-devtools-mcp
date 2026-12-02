@@ -154,14 +154,17 @@ const why = (el) => {
     if (fixed && (left >= innerWidth || top >= innerHeight)) return 'offscreen';
     // The positive direction (a decoy at left:5000px): past the end of the page, or
     // past the window when the page's root clips what lies there (overflow hidden/clip
-    // on html or body is a root clip: nothing past the window can be scrolled to).
+    // on html is a root clip: nothing past the window can be scrolled to; on body it is
+    // one only when html's own overflow is visible, which is when body's goes to the
+    // viewport, else html scrolls and body clips only itself).
     if (!fixed) {
         const root = document.documentElement;
         const clips = (v) => v === 'hidden' || v === 'clip';
-        const rootX = clips(getComputedStyle(root).overflowX)
-            || clips(getComputedStyle(document.body).overflowX);
-        const rootY = clips(getComputedStyle(root).overflowY)
-            || clips(getComputedStyle(document.body).overflowY);
+        const [html, body] = [getComputedStyle(root), getComputedStyle(document.body)];
+        const rootX = clips(html.overflowX)
+            || (html.overflowX === 'visible' && clips(body.overflowX));
+        const rootY = clips(html.overflowY)
+            || (html.overflowY === 'visible' && clips(body.overflowY));
         if (left + dx >= Math.max(root.scrollWidth, innerWidth)
             || top + dy >= Math.max(root.scrollHeight, innerHeight)) {
             return 'offscreen';
