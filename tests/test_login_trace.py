@@ -20,6 +20,7 @@ import pytest
 from stealth_chrome_devtools_mcp import cli
 from stealth_chrome_devtools_mcp.embedded import (
     debug_port_guard,
+    login_cause,
     login_flow,
     login_seal,
     login_trace,
@@ -320,7 +321,7 @@ def scripted(monkeypatch):
             login_trace.note(form=["username", "password"])
             if raises is not None:
                 raise raises
-            return outcome, detail
+            return outcome, detail() if callable(detail) else detail
 
         monkeypatch.setattr(login_flow, "_sealed_login", sealed)
 
@@ -367,8 +368,9 @@ async def test_a_needs_user_names_its_cause_and_its_command(scripted):
     assert result["cause"] == "not_confirmed"
     assert result["next"] == "`stealthy login try work --watch`"
     assert result["detail"].endswith("; next: `stealthy login try work --watch`")
-    # a command the sentence already names is kept, and nothing is added after it
-    script("needs_user", "no form; run `stealthy login edit work --host x`")
+    # a command the PRODUCT built into the sentence is kept, nothing added after it
+    own = "stealthy login edit work --host x"
+    script("needs_user", lambda: f"no form; run {login_cause.command(own)}")
     again = await run()
     assert again["detail"] == "no form; run `stealthy login edit work --host x`"
     assert again["next"] == "`stealthy login edit work --host x`"

@@ -14,12 +14,18 @@ table (:data:`_RULES`, first match wins), not from a second set of flags beside 
 fix still tells the person where to look (``stealthy login why LABEL``). The rules are
 pinned in ``tests/test_login_cause.py`` against the sentences the real flows produce.
 
-A leaf: no import of the login modules, no secret, no page text.
+The command is carried, never read back out of text. A command is written with
+:func:`command`, which records it against the running login (:func:`login_trace.own`);
+:func:`command_in` finds only those. A sentence a page chose (a title, a label) can
+hold backticks and a ``stealthy ...`` of its own, but it was never recorded, so it can
+never become a ``next`` a person or an agent runs (N3).
+
+No secret and no page text; it imports only :mod:`login_trace`.
 """
 
 from __future__ import annotations
 
-import re
+from stealth_chrome_devtools_mcp.embedded import login_trace
 
 #: cause -> what happened, in a plain sentence (``stealthy login why`` prints it).
 CAUSES: dict[str, str] = {
@@ -95,7 +101,12 @@ _RULES: tuple[tuple[str, str | None, str | None], ...] = (
     ("browser_not_ready", "refused", "DevTools"),
 )
 
-_COMMAND = re.compile(r"`(stealthy [^`]+)`")
+
+def command(text: str) -> str:
+    """``text`` (a ``stealthy ...`` command the PRODUCT builds) in backticks, recorded
+    as the product's own so :func:`command_in` finds it in a detail."""
+    login_trace.own(text)
+    return f"`{text}`"
 
 
 def of(outcome: str, detail: str) -> str:
@@ -107,9 +118,11 @@ def of(outcome: str, detail: str) -> str:
 
 
 def command_in(detail: str) -> str:
-    """The first ``stealthy ...`` command the detail already names, in backticks."""
-    found = _COMMAND.search(detail)
-    return f"`{found.group(1)}`" if found else ""
+    """The first command the product built (:func:`command`) that ``detail`` names,
+    in backticks; never one a page's own words spell out."""
+    found = [(detail.find(f"`{one}`"), one) for one in login_trace.owned()]
+    found = [(at, one) for at, one in found if at >= 0]
+    return f"`{min(found)[1]}`" if found else ""
 
 
 def fix(cause: str, label: str, detail: str = "") -> str:

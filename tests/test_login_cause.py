@@ -12,7 +12,7 @@ import json
 import pytest
 
 from stealth_chrome_devtools_mcp import cli_login_why
-from stealth_chrome_devtools_mcp.embedded import login_cause, vault_store
+from stealth_chrome_devtools_mcp.embedded import login_cause, login_trace, vault_store
 
 # (outcome, detail the flow says, the cause it must have)
 SENTENCES = [
@@ -139,9 +139,18 @@ def test_every_answer_but_a_sign_in_ends_with_a_command(outcome, detail, cause):
 
 
 def test_a_command_the_detail_already_names_is_kept_not_replaced():
-    detail = "the form is in a frame on a.example; a person can allow it with `stealthy login edit shop --host b.example --host a.example`"
-    result = {"outcome": "needs_user", "detail": detail}
-    login_cause.attach(result, "shop")
+    token = login_trace.start("shop")
+    try:
+        own = login_cause.command(
+            "stealthy login edit shop --host b.example --host a.example"
+        )
+        detail = (
+            f"the form is in a frame on a.example; a person can allow it with {own}"
+        )
+        result = {"outcome": "needs_user", "detail": detail}
+        login_cause.attach(result, "shop")
+    finally:
+        login_trace.end(token)
     assert result["detail"] == detail
     assert (
         result["next"] == "`stealthy login edit shop --host b.example --host a.example`"

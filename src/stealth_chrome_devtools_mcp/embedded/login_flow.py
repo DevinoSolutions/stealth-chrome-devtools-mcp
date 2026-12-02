@@ -123,7 +123,7 @@ _GENERIC_ORIGIN_REFUSAL = (
 )
 FROZEN_REFUSAL = (
     "this login was rejected earlier and is frozen so it is not retried into an "
-    "account lockout; a person must run `stealthy login edit {label}`"
+    "account lockout; a person must run {command}"
 )
 
 
@@ -237,8 +237,8 @@ async def _run(
         entry = vault_store.entry(label)
     except KeyError:
         raise ToolError(
-            f"there is no stored login named {label!r}; `stealthy login list` "
-            "shows the stored ones"
+            f"there is no stored login named {label!r}; "
+            f"{login_cause.command('stealthy login list')} shows the stored ones"
         ) from None
     login_trace.know(
         username=entry.get("username"),
@@ -250,7 +250,8 @@ async def _run(
     if entry["kind"] == "provider":
         return await _provider(browser_manager, instance_id, label, caller, entry)
     if entry.get("frozen"):
-        raise ToolError(FROZEN_REFUSAL.format(label=label))
+        command = login_cause.command(f"stealthy login edit {label}")
+        raise ToolError(FROZEN_REFUSAL.format(command=command))
     data = await browser_manager.get_instance(instance_id)
     if not data:
         raise instance_not_found(instance_id)
@@ -636,7 +637,7 @@ def _ops(tab: Tab, hosts: list[str], home: str = "") -> login_discover.Ops:
 
 def _edit(flags: str) -> str:
     """The command a person runs to change this login."""
-    return f"`stealthy login edit {_LABEL.get() or 'LABEL'} {flags}`"
+    return login_cause.command(f"stealthy login edit {_LABEL.get() or 'LABEL'} {flags}")
 
 
 def _no_form_found(site: str, why: str) -> tuple[str, str]:
