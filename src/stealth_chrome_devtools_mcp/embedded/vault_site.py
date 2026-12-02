@@ -16,17 +16,29 @@ backend to decide where a password may go.
   from the browser's own requests and committed navigations (:meth:`SiteHosts.watch`),
   one more thing is required of a subdomain: the SERVER sent the browser there, by a
   3xx (a ``Network.requestWillBeSent`` for the top document with its
-  ``redirectResponse``) from a gate host, and nothing the redirecting request carries
-  looks like an address (:func:`_url_shaped`) or names the subdomain (:func:`_names`).
-  A page's own navigation (a link, a script, a meta refresh) never adds a subdomain,
-  nor does a redirect that left the site on the way: ``attacker.medium.com`` is a
-  subdomain of ``medium.com`` that someone else owns, and an open redirector ON the
-  site (``/r/?url=...``, ``/out/https://...``, ``/go?sub=attacker``) will send the
-  browser to it however the target is spelled. A host that is refused is typed on only
-  when a person allows it (``stealthy login edit LABEL --host HOST``), which the
-  refusal says.
-  A link's target, scraped from a page, never adds
-  one. ``evilamazon.ca`` and ``amazon.ca.evil.com`` are never the site.
+  ``redirectResponse``) from a gate host, and nothing the redirecting requests carry
+  holds an address that is not the gate's (:func:`_url_shaped`) or a parameter value
+  that names the subdomain (:func:`_names`). A page's own navigation (a link, a script,
+  a meta refresh) never adds a subdomain, nor does a redirect that left the site on the
+  way. A link's target, scraped from a page, never adds one. ``evilamazon.ca`` and
+  ``amazon.ca.evil.com`` are never the site.
+
+  **What that rule is and is not.** ``attacker.medium.com`` is a subdomain of
+  ``medium.com`` that someone else may own, and an open redirector ON the site can send
+  the browser to it. The rule is a filter on what it can read, not a proof: it sees a
+  request's URL after percent-decoding it (up to five rounds), looks in it for an
+  address and, in the parameter VALUES only, for the subdomain's label, and refuses what
+  it cannot read or what is longer than its caps. Reserved sign-in labels
+  (:data:`_SIGN_IN_LABELS`) and labels under three characters are never a name. It does
+  NOT see, and so accepts as risk: ``%u`` encoding, base64 and other encodings of the
+  target, an opaque id (a link shortener, a click tracker), backslash-u escapes, IDN
+  labels, a POST body, a target the server keeps in the session, a host built from a
+  PATH segment (``/go/attacker``), or a redirector on a subdomain already on the gate.
+  **A site whose subdomains users own** (a blogging or hosting platform) should not be
+  left to this rule: pin its hosts with ``stealthy login edit LABEL --login-url URL
+  --host HOST ...``, and the entry keeps the exact-host rule instead. A host that is
+  refused is typed on only when a person allows it (``stealthy login edit LABEL --host
+  HOST``), which the refusal says.
 
 **Why some sites are refused.** Every name directly under a *public suffix* (``co.uk``,
 ``github.io``) belongs to a different owner, so a site that IS one would let a
@@ -243,10 +255,14 @@ def _names(values: set[str] | None, host: str, site: str) -> bool:
     """Whether a request's parameter values (:func:`_values`) name *host*, a subdomain
     of *site*, by a label left of the site (``/go?sub=attacker`` names
     ``attacker.medium.com``), as a whole word and not one of :data:`_SIGN_IN_LABELS` or
-    shorter than :data:`_MIN_LABEL`. Only values: ``/login`` -> ``login.site.com`` and
-    ``/accounts/signin`` -> ``accounts.site.com`` are the ordinary sign-in redirects of
-    the web and are admitted. ACCEPTED RESIDUAL RISK: a redirector that builds the host
-    from a PATH segment (``/go/attacker`` -> ``attacker.site.com``) is not seen here."""
+    shorter than :data:`_MIN_LABEL`. It sees only what percent-decoding of a
+    parameter VALUE shows: the module doc lists what it cannot (``%u`` or base64
+    encodings, opaque ids, backslash-u escapes, IDN labels, POST bodies, session-kept
+    targets, a host built from a PATH segment such as ``/go/attacker``, a redirector
+    on an admitted subdomain), and the ``--host`` pin that covers a site with
+    user-owned subdomains. ``/login`` -> ``login.site.com`` and ``/accounts/signin``
+    -> ``accounts.site.com`` are the ordinary sign-in redirects of the web and are
+    admitted."""
     if values is None:
         return True
     labels = host.removesuffix("." + site).split(".")
