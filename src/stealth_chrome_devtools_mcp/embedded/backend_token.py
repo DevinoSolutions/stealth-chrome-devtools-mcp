@@ -174,28 +174,40 @@ def ensure(path: Path | None = None) -> str:
         return existing
     token, mine = _create(path)
     if mine:  # a new token takes a new proof secret with it: one rotation
-        proof_path(path).unlink(missing_ok=True)
+        _drop_a_stale_proof(path, token)
     return token
 
 
-def ensure_proof(path: Path | None = None) -> str:
+def _drop_a_stale_proof(token_file: Path, token: str) -> None:
+    """Remove the proof file unless it is already made for ``token``: another backend
+    that adopted the new token may have made its proof between our creating the token
+    and this call, and that one is the current proof, not a stale one."""
+    proof = proof_path(token_file)
+    if _read_file(proof, _tag_of(token)) is None:
+        proof.unlink(missing_ok=True)
+
+
+def ensure_proof(path: Path | None = None, token: str | None = None) -> str:
     """The proof secret (server side), created if it is not there yet, owner-only, in
     the file next to the token's. Raises ``ToolError`` as :func:`ensure` does.
 
-    The file is good only if its tag is the current token's. A mismatch reads the
-    token and the file once more (another backend may be rotating them at this
-    moment); one that still does not match, or a file with no tag (an older
-    preview's), is stale and is replaced."""
+    The file is good only if its tag is the token's: the ``token`` given (the one the
+    caller enforces) or, with none, the current one. A mismatch reads the file once
+    more (and the token, when none was given: another backend may be rotating them at
+    this moment); one that still does not match, or a file with no tag (an older
+    preview's), is stale. It is replaced by :func:`_create`, never removed first: a
+    removal could take the file another backend made in the meantime, and that
+    backend's secret would then be in no file. The one that loses the creation race
+    reads the winner's secret instead."""
     token_file = path or token_path()
     path = proof_path(token_file)
     _refuse_a_foreign_file(path)
     for _attempt in range(2):
-        tag = _tag_of(ensure(token_file))
+        tag = _tag_of(token or ensure(token_file))
         existing = _read_file(path, tag)
         if existing is not None:
             _owner_only(path)
             return existing
-    path.unlink(missing_ok=True)
     return _create(path, tag)[0]
 
 
@@ -717,4 +729,7 @@ def middleware() -> Middleware:
     token file if it is not there yet (:func:`ensure`) and raises if it cannot."""
     from starlette.middleware import Middleware
 
-    return Middleware(BearerTokenMiddleware, token=ensure(), proof=ensure_proof())
+    token = ensure()  # the proof is made for THIS token, the one enforced below
+    return Middleware(
+        BearerTokenMiddleware, token=token, proof=ensure_proof(token=token)
+    )
