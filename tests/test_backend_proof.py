@@ -1,0 +1,309 @@
+"""The proof that a listener is our backend (T-22231, review N1 + N2).
+
+The proof was keyed with the bearer token, which the probes, the heartbeat and the
+stdio proxy send to a recorded port before anything shows who answers there, and it
+bound neither the port nor the listener, so a squatter on a dead port could relay
+``/proof`` to a live backend. Now a SEPARATE proof secret keys it (owner-only, next to
+the token, replaced with it, never sent), and the answer is made for the port the
+answering socket is bound to, which the client checks against the port it dialled.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import http.server
+import threading
+
+import httpx
+import pytest
+
+from stealth_chrome_devtools_mcp.embedded import backend_probe, backend_registry
+from stealth_chrome_devtools_mcp.embedded import backend_token as bt
+
+TOKEN, SECRET = "t" * 43, "s" * 43
+
+
+def _real_backend(proof=SECRET):
+    async def app(scope, receive, send):  # the app behind the middleware: never reached
+        raise AssertionError("the proof route is answered by the middleware")
+
+    return bt.BearerTokenMiddleware(app, token=TOKEN, proof=proof)
+
+
+def _answer_of(middleware, query: str, *, bound_port: int, headers=()):
+    """What ``middleware`` says to ``GET /proof?<query>`` on a socket bound to
+    ``bound_port``, as a ``(status, body)``."""
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": bt.PROOF_PATH,
+        "query_string": query.encode("ascii"),
+        "headers": list(headers),
+        "server": ("127.0.0.1", bound_port),
+    }
+    sent: list[dict] = []
+
+    async def receive():
+        return {"type": "http.request"}
+
+    async def send(message):
+        sent.append(message)
+
+    asyncio.run(middleware(scope, receive, send))
+    return sent[0]["status"], sent[1]["body"].decode("ascii")
+
+
+class Listener:
+    """A real loopback listener (a thread) that answers ``/proof`` with ``answer`` and
+    records every request it was sent, raw."""
+
+    def __init__(self, answer):
+        outer = self
+        self.seen: list[tuple[str, dict[str, str]]] = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # the name http.server dispatches on
+                outer.seen.append((self.path, dict(self.headers)))
+                status, body = answer(self.path, outer.port)
+                payload = body.encode("ascii")
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                return
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_port
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@pytest.fixture
+def listeners():
+    made: list[Listener] = []
+
+    def make(answer):
+        made.append(Listener(answer))
+        return made[-1]
+
+    yield make
+    for one in made:
+        one.close()
+
+
+@pytest.fixture(autouse=True)
+def _secrets(monkeypatch):
+    monkeypatch.setattr(bt, "read", lambda path=None: TOKEN)
+    monkeypatch.setattr(bt, "read_proof", lambda path=None: SECRET)
+
+
+def _prove(url: str) -> str | None:
+    with httpx.Client(trust_env=False, timeout=5.0) as client:
+        return bt.prove(client, url, "the listener")
+
+
+def test_a_backend_that_holds_the_proof_secret_is_proven_on_its_own_port(listeners):
+    honest = listeners(
+        lambda path, port: _answer_of(
+            _real_backend(), path.split("?", 1)[1], bound_port=port
+        )
+    )
+    assert _prove(honest.url) is None
+    assert all("authorization" not in {k.lower() for k in h} for _p, h in honest.seen)
+
+
+def test_a_listener_that_relays_the_proof_of_a_real_backend_does_not_pass(listeners):
+    """N2: P forwards ``/proof`` to the real middleware, which is bound to Q. The
+    answer is made for Q, the client dialled P, and so it is refused; nothing secret
+    reached P (the request is a bare GET with a nonce)."""
+    real = listeners(lambda path, port: (200, "unused"))  # Q: only its port is used
+    relay = listeners(
+        lambda path, _port: _answer_of(
+            _real_backend(), path.split("?", 1)[1], bound_port=real.port
+        )
+    )
+    refusal = _prove(relay.url)
+    assert refusal is not None and "nothing was sent to it" in refusal
+    assert "another port" in refusal
+    ((path, headers),) = relay.seen
+    assert path.startswith(bt.PROOF_PATH + "?nonce=")
+    assert "authorization" not in {k.lower() for k in headers}
+    for secret in (TOKEN, SECRET):
+        assert secret not in path and secret not in repr(headers)
+
+
+def test_a_squatter_that_learnt_the_bearer_token_still_cannot_prove(listeners):
+    """N1: the token is sent by every probe to whatever answers on a recorded port, so
+    a squatter has it. The old proof was keyed with it. The new one is not."""
+
+    def old_scheme(nonce):
+        data = b"stealth-backend-proof\0" + nonce.encode()
+        return hmac.new(TOKEN.encode(), data, "sha256").hexdigest()
+
+    guessing = listeners(
+        lambda path, port: _answer_of(
+            _real_backend(proof="x" * 43), path.split("?", 1)[1], bound_port=port
+        )
+    )
+    old = listeners(lambda path, _port: (200, old_scheme(path.split("nonce=")[1])))
+    keyed_with_token = listeners(
+        lambda path, port: _answer_of(
+            _real_backend(proof=TOKEN), path.split("?", 1)[1], bound_port=port
+        )
+    )
+    for squatter in (guessing, old, keyed_with_token):
+        refusal = _prove(squatter.url)
+        assert refusal is not None and "not this user's" in refusal
+
+
+def test_the_port_comes_from_the_bound_socket_never_from_the_host_header():
+    middleware = _real_backend()
+    nonce = "ab" * 8
+    status, body = _answer_of(
+        middleware,
+        f"nonce={nonce}",
+        bound_port=4242,
+        headers=[(b"host", b"127.0.0.1:1")],
+    )
+    assert status == 200
+    assert body == bt.proof_of(SECRET, 4242, nonce)
+    assert body != bt.proof_of(SECRET, 1, nonce)
+
+
+def test_a_scope_with_no_bound_port_is_not_answered():
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": bt.PROOF_PATH,
+        "query_string": b"nonce=" + b"ab" * 8,
+        "headers": [],
+    }
+    sent: list[dict] = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def receive():
+        return {"type": "http.request"}
+
+    asyncio.run(_real_backend()(scope, receive, send))
+    assert sent[0]["status"] == 400
+
+
+def test_a_backend_of_an_older_preview_is_refused_with_the_command_that_cures_it(
+    listeners,
+):
+    """No proof file, no route: its middleware answers the proof path with its own
+    401, so the refusal says what it is and what to run."""
+    older = listeners(
+        lambda path, port: _answer_of(
+            _real_backend(proof=None), path.split("?", 1)[1], bound_port=port
+        )
+    )
+    refusal = _prove(older.url)
+    assert refusal is not None
+    assert "HTTP 401" in refusal and "older preview" in refusal
+    assert "`stealthy restart`" in refusal
+    assert "nothing was sent to it" in refusal
+
+
+def test_a_shell_with_no_proof_secret_says_so_and_what_starts_one(
+    listeners, monkeypatch
+):
+    monkeypatch.setattr(bt, "read_proof", lambda path=None: None)
+    anything = listeners(lambda path, port: (200, "x"))
+    refusal = _prove(anything.url)
+    assert refusal is not None and "no backend proof secret" in refusal
+    assert "`stealthy restart`" in refusal
+    assert anything.seen == []  # not even the proof request: nothing to check against
+
+
+# ------------------------------------------------------------ the secret and its file
+
+
+def test_the_proof_secret_is_its_own_owner_only_file_made_with_the_token(
+    tmp_path, monkeypatch
+):
+    narrowed: list[str] = []
+    real = bt._owner_only
+    monkeypatch.setattr(
+        bt, "_owner_only", lambda path: (narrowed.append(path.name), real(path))
+    )
+    token_file = tmp_path / bt.TOKEN_FILE_NAME
+    token = bt.ensure(token_file)
+    secret = bt.ensure_proof(token_file)
+    assert secret != token
+    assert (tmp_path / bt.PROOF_FILE_NAME).read_text(encoding="ascii") == secret
+    assert any(name.startswith(bt.PROOF_FILE_NAME) for name in narrowed)
+    assert bt.ensure_proof(token_file) == secret  # reused, not remade
+
+
+def test_a_new_token_takes_a_new_proof_secret_with_it(tmp_path):
+    token_file = tmp_path / bt.TOKEN_FILE_NAME
+    first_token = bt.ensure(token_file)
+    first = bt.ensure_proof(token_file)
+    assert bt.ensure(token_file) == first_token and bt.ensure_proof(token_file) == first
+    token_file.unlink()  # rotating the token is deleting it
+    assert bt.ensure(token_file) != first_token
+    assert bt.ensure_proof(token_file) != first
+
+
+def test_a_token_from_an_older_preview_gets_a_proof_secret_and_keeps_its_token(
+    tmp_path,
+):
+    token_file = tmp_path / bt.TOKEN_FILE_NAME
+    token = bt.ensure(token_file)
+    (tmp_path / bt.PROOF_FILE_NAME).unlink(missing_ok=True)
+    assert bt.ensure(token_file) == token  # the token is not rotated ...
+    assert bt.ensure_proof(token_file)  # ... and the proof secret is made
+
+
+def test_the_backend_s_middleware_is_built_with_both_secrets(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend_registry, "STATE_DIR", tmp_path)
+    built = bt.middleware()
+    assert built.kwargs["token"] == bt.ensure()
+    assert built.kwargs["proof"] == bt.ensure_proof()
+    assert built.kwargs["proof"] != built.kwargs["token"]
+
+
+# ------------------------------------------------------- what a probe sends
+
+
+def test_a_probe_made_inside_withhold_token_sends_no_bearer_token(
+    listeners, monkeypatch
+):
+    monkeypatch.setattr(bt, "auth_headers", lambda path=None: {"authorization": "x"})
+    seen: list[dict[str, str]] = []
+
+    class Stranger(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):  # the name http.server dispatches on
+            seen.append(dict(self.headers))
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stranger)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/mcp"
+        with backend_probe.withhold_token():
+            backend_probe.probe(url, 2.0)
+        backend_probe.probe(url, 2.0)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert [("authorization" in {k.lower() for k in h}) for h in seen] == [False, True]

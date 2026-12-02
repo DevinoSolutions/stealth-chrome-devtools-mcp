@@ -416,10 +416,15 @@ def _request(method: str, path: str, body: object = None) -> tuple[int, dict]:
     """
     import httpx
 
-    from stealth_chrome_devtools_mcp.embedded import backend_token, singleton
+    from stealth_chrome_devtools_mcp.embedded import (
+        backend_probe,
+        backend_token,
+        singleton,
+    )
 
-    status, port = singleton._probe_backend_status()
-    if status != "responsive" or port is None:
+    with backend_probe.withhold_token():  # nothing is sent to a port before it proves
+        status, port = singleton._probe_backend_status()
+    if status not in ("responsive", "refusing") or port is None:
         raise _NoBackendError(
             f"no backend is serving this shell (state: {status})",
             hint="any `stealthy` tool call starts one",
