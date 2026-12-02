@@ -61,12 +61,21 @@ class Listener:
     def __init__(self, answer):
         outer = self
         self.seen: list[tuple[str, dict[str, str]]] = []
+        self.posted: list[str] = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):  # the name http.server dispatches on
                 outer.seen.append((self.path, dict(self.headers)))
+                self._reply()
+
+            def do_POST(self):  # the name http.server dispatches on
+                outer.posted.append(self.path)
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self._reply()
+
+            def _reply(self):
                 status, body = answer(self.path, outer.port)
-                payload = body.encode("ascii")
+                payload = body if isinstance(body, bytes) else body.encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
@@ -178,6 +187,56 @@ def test_the_port_comes_from_the_bound_socket_never_from_the_host_header():
     assert status == 200
     assert body == bt.proof_of(SECRET, 4242, nonce)
     assert body != bt.proof_of(SECRET, 1, nonce)
+
+
+def test_a_non_ascii_reply_is_a_refusal_not_a_crash(listeners):
+    """2.1: ``compare_digest`` of a ``str`` with a non-ASCII character raises
+    ``TypeError``, which ``_ask_one`` does not catch, so one stranger's reply ended a
+    whole ``lock`` partway. Whatever the body is, it is "not proven"."""
+    stranger = listeners(lambda path, port: (200, "\u00e9" * 64))
+    refusal = _prove(stranger.url)
+    assert refusal is not None and "nothing was sent to it" in refusal
+    assert "not this user's" in refusal
+    garbage = listeners(lambda path, port: (200, bytes([0xFF, 0xFE, 0x00]) * 40))
+    assert "nothing was sent to it" in (_prove(garbage.url) or "")
+
+
+def test_a_body_past_the_cap_is_not_a_proof_even_when_it_starts_with_one(listeners):
+    honest = _real_backend()
+
+    def too_long(path, port):
+        _status, proof = _answer_of(honest, path.split("?", 1)[1], bound_port=port)
+        return 200, proof + " " * 4096 + "tail"
+
+    refusal = _prove(listeners(too_long).url)
+    assert refusal is not None and "nothing was sent to it" in refusal
+
+
+def test_a_lock_still_reaches_the_good_backend_after_a_listener_that_breaks_proof(
+    listeners, monkeypatch
+):
+    from stealth_chrome_devtools_mcp import cli_login
+    from stealth_chrome_devtools_mcp.embedded import vault_routes
+
+    bad = listeners(lambda path, port: (200, "\u00e9" * 64))
+    good = listeners(
+        lambda path, port: (
+            _answer_of(_real_backend(), path.split("?", 1)[1], bound_port=port)
+            if path.startswith(bt.PROOF_PATH)
+            else (200, "{}")
+        )
+    )
+    entries = [{"port": p.port, "version": "9", "pid": p.port} for p in (bad, good)]
+    monkeypatch.setattr(cli_login, "_census", lambda: ([dict(e) for e in entries], []))
+
+    def no_resolved_backend(*_a, **_k):
+        raise cli_login._NoBackendError("no backend")
+
+    monkeypatch.setattr(cli_login, "_request", no_resolved_backend)
+    warnings = cli_login._lock_everywhere()
+    assert good.posted == [vault_routes.LOCK_PATH]  # the later backend was locked
+    assert bad.posted == []  # and nothing was sent to the one that could not prove
+    assert any("nothing was sent to it" in w for w in warnings)
 
 
 def test_a_scope_with_no_bound_port_is_not_answered():
