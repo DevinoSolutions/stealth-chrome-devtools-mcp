@@ -165,4 +165,4 @@ def test_a_product_sentence_about_a_host_is_still_host_not_allowed():
 def test_the_address_in_a_command_is_encoded_once(url, address):
     """N7: ``%20`` came out as ``%2520``, a different page than the one the person was
     on, in a command they would run."""
-    assert login_frames._address(url) == address
+    assert login_frames.command_address(url) == address

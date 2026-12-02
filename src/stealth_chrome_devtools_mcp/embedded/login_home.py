@@ -27,7 +27,10 @@ from typing import TYPE_CHECKING
 
 from stealth_chrome_devtools_mcp.embedded import login_form
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
-from stealth_chrome_devtools_mcp.embedded.login_frames import origin_allowed
+from stealth_chrome_devtools_mcp.embedded.login_frames import (
+    command_address,
+    origin_allowed,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -97,10 +100,15 @@ async def seen(tab: Tab, hosts: list[str], url: str) -> str:
 def advice(detail: str, label: str, home: str, suggested: str) -> str:
     """``detail`` with what to do when the sign-in may well have worked and the page
     asked did not show it. The command is plain text (no backticks): the answer's own
-    ``next`` stays the one that watches the login."""
+    ``next`` stays the one that watches the login. The page is one the SITE chose
+    (browsers leave ``;`` ``$`` ``(`` ``|`` ``'`` unencoded in a path), so it is put in
+    the command the way ``next`` puts one: :func:`command_address`, which encodes every
+    character a shell reads, once; a page that cannot be made safe gets the
+    placeholder, which a person completes at a terminal."""
+    page = command_address(suggested) if suggested else None
     return (
         f"{detail}. The sign-in may have worked, but {clean(home)} did not show it. "
         "If you land elsewhere when signed in, tell the vault which page shows your "
         f"account: stealthy login edit {label or 'LABEL'} --home-url "
-        f"{suggested or PLACEHOLDER}"
+        f"{page or PLACEHOLDER}"
     )

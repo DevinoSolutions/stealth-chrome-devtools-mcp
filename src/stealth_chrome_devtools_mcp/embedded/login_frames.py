@@ -91,7 +91,7 @@ def _host(url: str) -> str:
 _SAFE_HOST = re.compile(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?")
 
 
-def _address(url: str) -> str | None:
+def command_address(url: str) -> str | None:
     """``scheme://host[:port]/path`` of ``url`` with the path percent-encoded and
     nothing else (no query, fragment or user-info), or ``None`` when it cannot be made
     shell-safe: this text is put in a command a person is told to run, so a query
@@ -115,14 +115,14 @@ def allow_command(label: str, hosts: list[str], top_url: str, host: str) -> str:
     """The ONE command that lets the login be typed on ``host`` as well as where it
     may be now. ``--host`` REPLACES the allowed hosts, so the current ones are named
     too; a login with no sign-in page of its own (a site-only one) is given the page
-    it is on. Every piece is checked shell-safe first (:func:`_address`,
+    it is on. Every piece is checked shell-safe first (:func:`command_address`,
     :data:`_SAFE_HOST`; a label is a vault label): a page that is not gets the bare
     command, which a person completes at a terminal."""
     named = f"stealthy login edit {label or 'LABEL'}"
     if not _SAFE_HOST.fullmatch(host):
         return named
     if isinstance(hosts, vault_site.SiteHosts):
-        address = _address(top_url)
+        address = command_address(top_url)
         if address is None:
             return named
         allowed, flags = [_host(top_url), host], f"--login-url {address} "
