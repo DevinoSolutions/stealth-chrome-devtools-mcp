@@ -422,6 +422,80 @@ def test_the_backend_s_middleware_is_built_with_both_secrets(tmp_path, monkeypat
     assert built.kwargs["proof"] != built.kwargs["token"]
 
 
+def test_the_proof_is_made_for_the_token_the_middleware_enforces(tmp_path, monkeypatch):
+    """N3: ``ensure()`` and ``ensure_proof()`` each read the token, so a rotation
+    between them left a proof tagged for a token the middleware does not enforce, and no
+    client could verify it. One ``ensure()`` call, and the proof is made for its token."""
+    monkeypatch.setattr(backend_registry, "STATE_DIR", tmp_path)
+    tokens = iter(["a" * 43, "b" * 43, "c" * 43])
+    calls: list[str] = []
+
+    def rotating_ensure(path=None):
+        calls.append("ensure")
+        return next(tokens)
+
+    monkeypatch.setattr(bt, "ensure", rotating_ensure)
+    built = bt.middleware()
+    assert calls == ["ensure"]
+    assert built.kwargs["token"] == "a" * 43
+    stored = (tmp_path / bt.PROOF_FILE_NAME).read_text(encoding="ascii")
+    assert stored == f"{built.kwargs['proof']}.{bt._tag_of('a' * 43)}"
+
+
+def test_ensure_does_not_delete_a_proof_made_for_the_new_token(tmp_path, monkeypatch):
+    """N3: between creating the token and removing the old proof, a backend that adopted
+    the token made its proof. That one is current; only a stale proof is removed."""
+    token_file = tmp_path / bt.TOKEN_FILE_NAME
+    real = bt._create
+
+    def another_backend_adopts_it_and_proves(path, tag=None):
+        made = real(path, tag)
+        if tag is None:
+            (tmp_path / bt.PROOF_FILE_NAME).write_text(
+                f"{'p' * 43}.{bt._tag_of(made[0])}", encoding="ascii"
+            )
+        return made
+
+    monkeypatch.setattr(bt, "_create", another_backend_adopts_it_and_proves)
+    token = bt.ensure(token_file)
+    stored = (tmp_path / bt.PROOF_FILE_NAME).read_text(encoding="ascii")
+    assert stored == f"{'p' * 43}.{bt._tag_of(token)}"
+    assert bt.ensure_proof(token_file) == "p" * 43
+
+
+def test_ensure_still_removes_a_proof_made_for_another_token(tmp_path):
+    token_file = tmp_path / bt.TOKEN_FILE_NAME
+    _write_proof(tmp_path, f"{'o' * 43}.{'0' * 8}")  # for a token that is gone
+    bt.ensure(token_file)
+    assert not (tmp_path / bt.PROOF_FILE_NAME).exists()
+
+
+def test_two_backends_starting_together_over_an_untagged_proof_serve_the_files_secret(
+    tmp_path, monkeypatch, real_secrets
+):
+    """N3: both read the older preview's untagged file as stale. The second used to
+    remove the file the first had just made and write its own, so the first served a
+    secret that was in no file. Now the second finds the first's file and serves it."""
+    token_file = tmp_path / bt.TOKEN_FILE_NAME
+    bt.ensure(token_file)
+    _write_proof(tmp_path, "o" * 43)  # the old format: no tag
+    served_a = bt.ensure_proof(token_file)
+    real = bt._read_file
+    stale_views = [True, True]  # B's two looks happened before A made its file
+
+    def b_looked_before_a_made_it(path, tag=None):
+        if tag is not None and stale_views:
+            stale_views.pop()
+            return None
+        return real(path, tag)
+
+    monkeypatch.setattr(bt, "_read_file", b_looked_before_a_made_it)
+    served_b = bt.ensure_proof(token_file)
+    monkeypatch.setattr(bt, "_read_file", real)
+    assert served_a == served_b == bt.read_proof(token_file)
+    assert not stale_views
+
+
 # ------------------------------------------------------- what a probe sends
 
 
