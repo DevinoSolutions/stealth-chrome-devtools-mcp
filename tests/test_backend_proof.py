@@ -22,6 +22,8 @@ from stealth_chrome_devtools_mcp.embedded import backend_probe, backend_registry
 from stealth_chrome_devtools_mcp.embedded import backend_token as bt
 
 TOKEN, SECRET = "t" * 43, "s" * 43
+# the autouse fixture below replaces both
+_REAL_READ, _REAL_READ_PROOF = bt.read, bt.read_proof
 
 
 def _real_backend(proof=SECRET):
@@ -302,7 +304,8 @@ def test_the_proof_secret_is_its_own_owner_only_file_made_with_the_token(
     token = bt.ensure(token_file)
     secret = bt.ensure_proof(token_file)
     assert secret != token
-    assert (tmp_path / bt.PROOF_FILE_NAME).read_text(encoding="ascii") == secret
+    stored = (tmp_path / bt.PROOF_FILE_NAME).read_text(encoding="ascii")
+    assert stored == f"{secret}.{bt._tag_of(token)}"
     assert any(name.startswith(bt.PROOF_FILE_NAME) for name in narrowed)
     assert bt.ensure_proof(token_file) == secret  # reused, not remade
 
@@ -325,6 +328,90 @@ def test_a_token_from_an_older_preview_gets_a_proof_secret_and_keeps_its_token(
     (tmp_path / bt.PROOF_FILE_NAME).unlink(missing_ok=True)
     assert bt.ensure(token_file) == token  # the token is not rotated ...
     assert bt.ensure_proof(token_file)  # ... and the proof secret is made
+
+
+@pytest.fixture
+def real_secrets(monkeypatch):
+    """Undo the autouse stand-ins: these tests read the files they write."""
+    monkeypatch.setattr(bt, "read", _REAL_READ)
+    monkeypatch.setattr(bt, "read_proof", _REAL_READ_PROOF)
+
+
+def _write_proof(tmp_path, text: str) -> None:
+    (tmp_path / bt.PROOF_FILE_NAME).write_text(text, encoding="ascii")
+
+
+def test_a_proof_file_made_for_another_token_is_stale_and_the_backend_rereads_once(
+    tmp_path, monkeypatch, real_secrets
+):
+    """2.6(b): B reads the old proof file, then A rotates the token and replaces it.
+    B's second look finds A's file, which it serves, instead of an old secret no
+    client can verify."""
+    token_file = tmp_path / bt.TOKEN_FILE_NAME
+    token = bt.ensure(token_file)
+    _write_proof(tmp_path, "o" * 43 + "." + "0" * 8)  # made for a token that is gone
+    others = "a" * 43
+    real = bt._read_file
+    reads: list[bool] = []
+
+    def a_replaces_it_after_the_first_look(path, tag=None):
+        found = real(path, tag)
+        if path.name == bt.PROOF_FILE_NAME:
+            reads.append(found is not None)
+            if len(reads) == 1:  # ... and A's file lands right after B's first look
+                _write_proof(tmp_path, f"{others}.{bt._tag_of(token)}")
+        return found
+
+    monkeypatch.setattr(bt, "_read_file", a_replaces_it_after_the_first_look)
+    assert bt.ensure_proof(token_file) == others  # A's secret, not a third one
+    assert reads == [False, True]
+    assert bt.read_proof(token_file) == others
+
+
+def test_a_proof_file_from_an_older_preview_has_no_tag_and_is_replaced_not_crashed_on(
+    tmp_path, real_secrets
+):
+    token_file = tmp_path / bt.TOKEN_FILE_NAME
+    token = bt.ensure(token_file)
+    old = "o" * 43
+    _write_proof(tmp_path, old)  # the old format: the bare secret
+    assert bt.read_proof(token_file) is None  # a client does not trust it
+    fresh = bt.ensure_proof(token_file)
+    assert fresh != old
+    assert (tmp_path / bt.PROOF_FILE_NAME).read_text(
+        encoding="ascii"
+    ) == f"{fresh}.{bt._tag_of(token)}"
+    assert bt.read_proof(token_file) == fresh
+
+
+def test_a_client_does_not_check_a_proof_with_a_secret_made_for_another_token(
+    tmp_path, real_secrets
+):
+    token_file = tmp_path / bt.TOKEN_FILE_NAME
+    bt.ensure(token_file)
+    secret = bt.ensure_proof(token_file)
+    assert bt.read_proof(token_file) == secret
+    _write_proof(tmp_path, f"{secret}.{'f' * 8}")  # the tag of some other token
+    assert bt.read_proof(token_file) is None
+    garbage = tmp_path / bt.PROOF_FILE_NAME
+    garbage.write_bytes(bytes([0xFF, 0xFE]) + b" not a proof")
+    assert bt.read_proof(token_file) is None  # never raises
+
+
+def test_a_backend_that_answers_with_a_proof_that_does_not_verify_may_be_our_own_old_one(
+    listeners,
+):
+    """2.6(a): a backend of older code answers 200 with a proof keyed some other way.
+    We cannot tell it from a stranger, so the refusal says both, and the command."""
+    older = listeners(
+        lambda path, port: _answer_of(
+            _real_backend(proof="x" * 43), path.split("?", 1)[1], bound_port=port
+        )
+    )
+    refusal = _prove(older.url)
+    assert refusal is not None and "nothing was sent to it" in refusal
+    assert "not this user's" in refusal  # the stranger is still named
+    assert "`stealthy restart`" in refusal and "before an update" in refusal
 
 
 def test_the_backend_s_middleware_is_built_with_both_secrets(tmp_path, monkeypatch):
