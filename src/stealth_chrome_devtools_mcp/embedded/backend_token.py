@@ -624,6 +624,20 @@ _NO_PROOF = (
 )
 
 
+#: A proof is 64 hex characters; a listener that sends more is not ours, and no more
+#: than this (plus one byte, to see it is over) is ever read from it.
+_PROOF_BODY_CAP = 256
+
+
+def _read_capped(reply: httpx.Response) -> bytes:
+    body = b""
+    for chunk in reply.iter_bytes():
+        body += chunk
+        if len(body) > _PROOF_BODY_CAP:
+            return body[: _PROOF_BODY_CAP + 1]
+    return body
+
+
 def _unproven(client: httpx.Client, base_url: str) -> str | None:
     secret = read_proof()
     if not secret:
@@ -636,10 +650,16 @@ def _unproven(client: httpx.Client, base_url: str) -> str | None:
     parts = urllib.parse.urlsplit(base_url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
     url = parts._replace(path=PROOF_PATH, query=f"nonce={nonce}", fragment="")
-    reply = client.get(url.geturl())
-    if reply.status_code != 200:  # noqa: PLR2004  PERMANENT(HTTP OK)
-        return _NO_PROOF.format(status=reply.status_code)
-    if not hmac.compare_digest(reply.text.strip(), proof_of(secret, port, nonce)):
+    with client.stream("GET", url.geturl()) as reply:
+        if reply.status_code != 200:  # noqa: PLR2004  PERMANENT(HTTP OK)
+            return _NO_PROOF.format(status=reply.status_code)
+        body = _read_capped(reply)
+    # Bytes against bytes: ``compare_digest`` raises ``TypeError`` on a ``str`` with a
+    # non-ASCII character, and a listener that is not ours writes what it likes. A body
+    # past the cap is not a proof (a real one is 64 hex characters), whatever it holds.
+    if len(body) > _PROOF_BODY_CAP or not hmac.compare_digest(
+        body.strip(), proof_of(secret, port, nonce).encode("ascii")
+    ):
         return (
             "it answered the proof request with a proof that is not this user's, or "
             f"one made on another port than {port}"
