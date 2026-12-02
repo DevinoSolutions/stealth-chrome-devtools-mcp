@@ -435,6 +435,11 @@ def test_stdin_that_is_not_a_console_still_reads_through_the_c_runtime(monkeypat
     assert secret_prompt.read_secret("pw: ") == "abc"
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="the Win32 layout exists on Windows only: elsewhere wintypes.DWORD is 8 bytes"
+    " and WCHAR 4, and the records are only ever read from a Windows console",
+)
 def test_the_console_records_have_the_layout_the_win32_calls_write():
     import ctypes
 
