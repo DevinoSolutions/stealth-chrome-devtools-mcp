@@ -152,16 +152,36 @@ def _headers() -> dict[str, str]:
     return {**_HEADERS, **backend_token.auth_headers()}
 
 
-def _request(client_name: str) -> dict[str, object]:
-    """THE one ``initialize`` payload. Both probes send exactly this."""
+def import_on_this_thread() -> None:
+    """Finish this module's lazy ``mcp`` import on the CALLING thread (T-22955).
+
+    ``singleton.ensure_server_running`` calls this before it starts the
+    cold-start thread, whose readiness probe reaches :func:`_request`. Without
+    it, that thread imports ``mcp.types`` while the caller goes on to import
+    ``mcp.server.stdio`` for the proxy, and two threads importing one package
+    died with ``_DeadlockError`` on Python 3.13 in a container (3 of 3 cold
+    starts, 2026-11-30): F-949's class. The proxy imports ``mcp.types`` before it
+    serves anyway (``singleton._proxy_streams``), so the handshake pays nothing
+    extra and the import stays out of this module's top level.
+    """
+    _negotiated_version()
+
+
+def _negotiated_version() -> str:
+    """THE one lazy ``mcp.types`` import of this module (see the module docstring)."""
     from mcp.types import DEFAULT_NEGOTIATED_VERSION
 
+    return DEFAULT_NEGOTIATED_VERSION
+
+
+def _request(client_name: str) -> dict[str, object]:
+    """THE one ``initialize`` payload. Both probes send exactly this."""
     return {
         "jsonrpc": "2.0",
         "id": 0,
         "method": "initialize",
         "params": {
-            "protocolVersion": DEFAULT_NEGOTIATED_VERSION,
+            "protocolVersion": _negotiated_version(),
             "capabilities": {},
             "clientInfo": {"name": client_name, "version": "0"},
         },

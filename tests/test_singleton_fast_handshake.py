@@ -180,6 +180,45 @@ class TestEnsureServerRunningNonBlocking:
         assert port == 19222
         assert elapsed < 0.5, f"ensure_server_running blocked {elapsed:.2f}s on startup"
 
+    def test_mcp_types_is_imported_before_the_cold_start_thread_starts(
+        self, monkeypatch
+    ):
+        """T-22955: the thread's readiness probe imports `mcp.types` lazily while
+        the caller goes on to import `mcp.server.stdio`; on Python 3.13 in a
+        container the two imports deadlocked (3 of 3 cold starts). The caller
+        must finish that import BEFORE the thread exists."""
+        from unittest.mock import patch
+
+        from stealth_chrome_devtools_mcp.embedded import backend_probe, singleton
+
+        events: list[str] = []
+        real_version = backend_probe._negotiated_version
+
+        def recording_version():
+            events.append("import mcp.types")
+            return real_version()
+
+        class RecordingThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                events.append("thread start")
+
+        monkeypatch.setattr(
+            singleton, "_select_backend_port", lambda p=singleton.DEFAULT_PORT: 19222
+        )
+        monkeypatch.setattr(backend_probe, "_negotiated_version", recording_version)
+        monkeypatch.setattr(singleton.threading, "Thread", RecordingThread)
+        with patch.object(singleton, "_find_running_server", return_value=None):
+            singleton.ensure_server_running(port=19222)
+
+        assert events == ["import mcp.types", "thread start"]
+        # and the probe really does reach that import: one home, not a copy
+        assert backend_probe._request("x")["params"]["protocolVersion"] == (
+            real_version()
+        )
+
 
 def _initialized_notification():
     from mcp.types import JSONRPCNotification
