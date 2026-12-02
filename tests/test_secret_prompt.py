@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import types
 
@@ -301,3 +302,151 @@ def test_no_other_code_reads_a_secret_with_getpass():
         if "getpass.getpass" in p.read_text(encoding="utf-8")
     ]
     assert users == ["secret_prompt.py"]
+
+
+# ------------------------------------------------- a Windows console (T-22231, N5)
+
+
+def _press(char="", *, virtual=0, repeat=1):
+    """The two records one key press leaves in a console's input queue."""
+    return [(True, repeat, virtual, char), (False, 1, virtual, char)]
+
+
+def _typed(text):
+    return [record for char in text for record in _press(char)]
+
+
+ENTER = _press("\r", virtual=0x0D)
+LEFT = _press("", virtual=0x25)  # an arrow: a key, and no character
+SHIFT = _press("", virtual=0x10)
+
+
+class Console:
+    """What a Windows console shows ``read_secret``: records one at a time, and the
+    mode switches around the read."""
+
+    def __init__(self, records):
+        self.records, self.events = list(records), []
+
+    def read(self, _handle):
+        return self.records.pop(0) if self.records else None
+
+
+@pytest.fixture
+def console(monkeypatch):
+    """``read_secret`` at a console (the seams are the handle, the mode and the
+    records), with the C runtime's reads ALSO faked from the same keystrokes, so a read
+    that still goes through them (``msvcrt``) is seen, not hidden."""
+
+    def make(records, *, crt=""):
+        fake = Console(records)
+        keys = list(crt)
+        crt_fake = types.SimpleNamespace(
+            getwch=lambda: keys.pop(0) if keys else "",
+            kbhit=lambda: bool(keys),
+        )
+        monkeypatch.setitem(sys.modules, "msvcrt", crt_fake)
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(sys, "stdin", Tty())
+        monkeypatch.setattr(secret_prompt, "_console_handle", lambda: 5, raising=False)
+        monkeypatch.setattr(secret_prompt, "_read_record", fake.read, raising=False)
+
+        @contextlib.contextmanager
+        def raw(handle):
+            fake.events.append(("raw", handle))
+            try:
+                yield
+            finally:
+                fake.events.append(("restored", handle))
+
+        monkeypatch.setattr(secret_prompt, "_raw_console", raw, raising=False)
+        return fake
+
+    return make
+
+
+def test_an_a_grave_followed_by_a_key_already_waiting_is_kept_with_that_key(
+    console, capsys
+):
+    """N5: ``"pàss1"`` typed fast, or pasted. The C runtime reads the a grave (the byte of
+    an arrow key's prefix), sees a key waiting, and eats it with the letter: ``"ps1"``."""
+    fake = console(_typed("pàss1") + ENTER, crt="pàss1\r")
+    assert secret_prompt.read_secret("pw: ") == "pàss1"
+    assert capsys.readouterr().err == "pw: *****\n"
+    assert fake.events == [("raw", 5), ("restored", 5)]
+
+
+def test_an_arrow_key_and_a_modifier_are_dropped_wherever_they_come(console):
+    records = SHIFT + _typed("a") + LEFT + _typed("b") + LEFT + SHIFT + ENTER
+    console(records, crt="a\x00Kb\r")
+    assert secret_prompt.read_secret("pw: ") == "ab"
+
+
+def test_a_pasted_password_with_accents_is_every_character_and_one_star_each(
+    console, capsys
+):
+    pasted = "Pàssé-wörd_ñ0123456789"[:20]
+    assert len(pasted) == 20
+    console(_typed(pasted) + ENTER, crt=pasted + "\r")
+    assert secret_prompt.read_secret("pw: ") == pasted
+    assert capsys.readouterr().err == "pw: " + "*" * 20 + "\n"
+
+
+def test_backspace_enter_and_a_held_key_are_read_as_keys(console):
+    console(
+        _typed("ab")
+        + _press("\b", virtual=0x08)
+        + _press("c", repeat=3)
+        + _press("", virtual=0x0D),  # Enter that types no character: still Enter
+        crt="",
+    )
+    assert secret_prompt.read_secret("pw: ") == "accc"
+
+
+def test_a_character_outside_the_basic_plane_is_one_character_and_one_star(
+    console, capsys
+):
+    high, low = "\ud83d", "\ude00"  # U+1F600 as UTF-16
+    console(_typed("a") + _press(high) + _press(low) + ENTER)
+    assert secret_prompt.read_secret("pw: ") == "a\U0001f600"
+    assert capsys.readouterr().err == "pw: **\n"
+
+
+def test_ctrl_c_is_a_key_here_and_the_console_is_given_back(console):
+    fake = console(_typed("ab") + _press("\x03", virtual=0x43))
+    with pytest.raises(KeyboardInterrupt):
+        secret_prompt.read_secret("pw: ")
+    assert fake.events == [("raw", 5), ("restored", 5)]
+
+
+def test_records_that_are_not_keys_and_a_lost_console_are_handled(console):
+    not_a_key = [(False, 0, 0, "")]
+    console(not_a_key + _typed("a") + not_a_key)  # then the console is gone
+    with pytest.raises(EOFError):
+        secret_prompt.read_secret("pw: ")
+
+
+def test_stdin_that_is_not_a_console_still_reads_through_the_c_runtime(monkeypatch):
+    keys = list("ab\x00Hc\r")
+    fake = types.SimpleNamespace(getwch=lambda: keys.pop(0), kbhit=lambda: bool(keys))
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)  # no get_osfhandle: not a console
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "stdin", Tty())
+    assert secret_prompt.read_secret("pw: ") == "abc"
+
+
+def test_the_console_records_have_the_layout_the_win32_calls_write():
+    import ctypes
+
+    key, record = secret_prompt._record_types()
+    assert ctypes.sizeof(key) == 16 and ctypes.sizeof(record) == 20
+    offsets = {name: getattr(key, name).offset for name, *_ in key._fields_}
+    assert offsets == {
+        "down": 0,
+        "repeat": 4,
+        "virtual_key": 6,
+        "scan": 8,
+        "char": 10,
+        "state": 12,
+    }
+    assert record.event.offset == 4
