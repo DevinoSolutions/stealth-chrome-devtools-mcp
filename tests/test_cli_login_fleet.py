@@ -9,6 +9,7 @@ single-backend path, fails the test if anything asks it.
 from __future__ import annotations
 
 import base64
+import json
 from typing import ClassVar
 
 import httpx
@@ -379,6 +380,7 @@ def strangers_listener(monkeypatch):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setattr(backend_token, "read", lambda path=None: "T" * 43)
+    monkeypatch.setattr(backend_token, "read_proof", lambda path=None: "P" * 43)
     monkeypatch.setattr(
         backend_token, "auth_headers", lambda path=None: {"authorization": "Bearer X"}
     )
@@ -408,17 +410,32 @@ def test_nothing_secret_is_sent_to_a_listener_that_cannot_prove_it_holds_the_tok
 
 
 def test_a_request_to_a_listener_that_cannot_prove_it_is_refused_by_request_too(
-    strangers_listener, monkeypatch
+    strangers_listener, monkeypatch, tmp_path
 ):
+    """The REAL probe finds the port (``_probe_backend_status`` is not stubbed, so what
+    it sends is seen): the stranger gets no bearer token from it either, because the
+    probe that finds the port is made without one."""
+    import os
+
+    from fakes_harness import pretend_display_context, v2_record
+
     port, got = strangers_listener
-    monkeypatch.setattr(cli_login, "_request", REAL_REQUEST)
-    monkeypatch.setattr(
-        singleton, "_probe_backend_status", lambda: ("responsive", port)
+    record = tmp_path / "server.json"
+    record.write_text(
+        json.dumps(
+            v2_record(win_session_1={"port": port, "pid": os.getpid(), "version": OWN})
+        ),
+        encoding="utf-8",
     )
+    monkeypatch.setattr(singleton, "SERVER_STATE_FILE", record)
+    pretend_display_context(monkeypatch, "win-session-1")
+    monkeypatch.setattr(cli_login, "_request", REAL_REQUEST)
     with pytest.raises(cli_login._NoBackendError) as caught:
         cli_login._request("POST", vault_routes.UNLOCK_PATH, {"key": "SECRET-KEY"})
     assert "nothing was sent to it" in str(caught.value)
-    assert all(b == b"" for _p, _h, b in got)
+    assert got  # the probe and the proof request did reach it ...
+    assert all("authorization" not in {k.lower() for k in h} for _p, h, _b in got)
+    assert all(b"SECRET-KEY" not in b for _p, _h, b in got)  # ... and nothing else
 
 
 def test_try_proves_the_backend_again_just_before_it_sends_the_token(
@@ -444,24 +461,30 @@ def test_try_proves_the_backend_again_just_before_it_sends_the_token(
 def test_the_proof_is_made_by_the_real_middleware_and_checked_by_the_client(
     monkeypatch,
 ):
-    """The honest side: the middleware answers the nonce with the HMAC of this user's
-    token, unauthenticated; a client holding that token accepts it, one holding
-    another does not, and a bad nonce is a 400."""
+    """The honest side: the middleware answers the nonce with the HMAC of the PROOF
+    SECRET (not the token) and its own port, unauthenticated; a client holding that
+    secret accepts it, one holding another does not, and a bad nonce is a 400."""
     from starlette.applications import Starlette
     from starlette.middleware import Middleware
     from starlette.testclient import TestClient
 
-    token = "t" * 43
+    token, secret = "t" * 43, "s" * 43
     app = Starlette(
-        middleware=[Middleware(backend_token.BearerTokenMiddleware, token=token)]
+        middleware=[
+            Middleware(backend_token.BearerTokenMiddleware, token=token, proof=secret)
+        ]
     )
     with TestClient(app, base_url="http://127.0.0.1:9") as ours:
-        monkeypatch.setattr(backend_token, "read", lambda path=None: token)
+        monkeypatch.setattr(backend_token, "read_proof", lambda path=None: secret)
         assert backend_token.prove(ours, "http://127.0.0.1:9") is None
-        monkeypatch.setattr(backend_token, "read", lambda path=None: "u" * 43)
+        monkeypatch.setattr(backend_token, "read_proof", lambda path=None: "u" * 43)
         assert "not this user's" in backend_token.prove(ours, "http://127.0.0.1:9")
-        monkeypatch.setattr(backend_token, "read", lambda path=None: None)
-        assert "no backend token" in backend_token.prove(ours, "http://127.0.0.1:9")
+        monkeypatch.setattr(backend_token, "read_proof", lambda path=None: token)
+        assert "not this user's" in backend_token.prove(ours, "http://127.0.0.1:9")
+        monkeypatch.setattr(backend_token, "read_proof", lambda path=None: None)
+        assert "no backend proof secret" in backend_token.prove(
+            ours, "http://127.0.0.1:9"
+        )
         bad = ours.get(backend_token.PROOF_PATH, params={"nonce": "../x"})
         assert bad.status_code == 400
         other = ours.get("/anything")

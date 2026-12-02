@@ -37,16 +37,21 @@ unauthenticated backend is exactly what this exists to prevent. :func:`read` and
 header and the backend answers 401, which is the true, diagnosable outcome
 (:data:`UNAUTHORIZED`), rather than a crash in the proxy's cold start.
 
-**Proof that a listener is ours (T-22231).** It is a shared secret for a loopback
-socket, not a channel binding, so a client that sends it (or a password, or the
-vault's key) to ``127.0.0.1:<recorded port>`` could hand it to whatever another user
-bound to a dead backend's port. :func:`prove` is the check the CLI's secret-bearing
-requests make FIRST: it sends a fresh random nonce, unauthenticated, to
-:data:`PROOF_PATH`, which the middleware answers itself with
-``HMAC-SHA256(token, domain + nonce)``. Only a process that holds the token file can
-make that answer, so a stranger's socket cannot, and nothing about the token is
-learnt from a nonce and its proof. Nothing is sent to a listener that fails it. A
-backend of a release without the route fails it too: it is not asked.
+**Proof that a listener is ours (T-22231).** The bearer token is a shared secret for a
+loopback socket, not a channel binding, and the probes, the heartbeat and the stdio
+proxy send it to a recorded port before anything has shown who answers there. So the
+proof is NOT made with it: a second secret, ``<state dir>/backend.proof`` (owner-only,
+made when the token is and replaced with it), keys :func:`prove`, and it is never sent
+anywhere. The CLI's secret-bearing requests make the check FIRST: a fresh random
+nonce, unauthenticated, to :data:`PROOF_PATH`, which the middleware answers itself
+with ``HMAC-SHA256(proof secret, domain + port + 0 + nonce)``. The port is the one
+the answering socket is bound to (the ASGI ``server`` of the scope, never the ``Host``
+header) and the one the client dialled, so a proof relayed from a real backend by a
+listener on another port does not verify. Only a process that holds the proof file can
+make the answer; a bearer token learnt from a probe is no help, and nothing about the
+secret is learnt from a nonce and its proof. Nothing is sent to a listener that fails
+it. A backend of an older preview has no proof file and no route: it fails the check
+too, and the refusal says so and names ``stealthy restart``.
 The same account's own processes can read the file, as they can read the browser
 profiles.
 
@@ -84,6 +89,7 @@ if TYPE_CHECKING:
 _logger = logging.getLogger("stealth.backend_token")
 
 TOKEN_FILE_NAME = "backend.token"  # noqa: S105  PERMANENT(a file NAME, not a secret)
+PROOF_FILE_NAME = "backend.proof"
 
 #: The one request header, and the scheme the backend accepts in it.
 AUTH_HEADER = "authorization"
@@ -137,6 +143,11 @@ def token_path() -> Path:
     return backend_registry.STATE_DIR / TOKEN_FILE_NAME
 
 
+def proof_path(token_file: Path | None = None) -> Path:
+    """The proof secret's file: next to the token's (the state dir's by default)."""
+    return (token_file or token_path()).with_name(PROOF_FILE_NAME)
+
+
 # ---------------------------------------------------------------- the file
 
 
@@ -155,12 +166,33 @@ def ensure(path: Path | None = None) -> str:
     if existing is not None:
         _owner_only(path)  # idempotent: tightens a file someone widened
         return existing
-    return _create(path)
+    token, mine = _create(path)
+    if mine:  # a new token takes a new proof secret with it: one rotation
+        proof_path(path).unlink(missing_ok=True)
+    return token
+
+
+def ensure_proof(path: Path | None = None) -> str:
+    """The proof secret (server side), created if it is not there yet, owner-only, in
+    the file next to the token's. Raises ``ToolError`` as :func:`ensure` does."""
+    path = proof_path(path)
+    _refuse_a_foreign_file(path)
+    existing = _read_file(path)
+    if existing is not None:
+        _owner_only(path)
+        return existing
+    return _create(path)[0]
 
 
 def read(path: Path | None = None) -> str | None:
     """The token a client should send, or ``None``. Never raises."""
     return _read_file(path or token_path())
+
+
+def read_proof(path: Path | None = None) -> str | None:
+    """The proof secret a client checks an answer with, or ``None``. Never raises.
+    It is read to compute a check and is never sent."""
+    return _read_file(proof_path(path))
 
 
 def is_our_refusal(headers: Mapping[str, str], body: bytes) -> bool:
@@ -238,9 +270,10 @@ def _foreign_owner(path: Path, who: str) -> str:
     )
 
 
-def _create(path: Path) -> str:
-    """Write a new token: scratch file made owner-only FIRST, secret second,
-    hard link into place so the final name is never half-written."""
+def _create(path: Path) -> tuple[str, bool]:
+    """Write a new secret: scratch file made owner-only FIRST, secret second, hard
+    link into place so the final name is never half-written. ``(secret, True)`` when
+    this call made the file, ``(the winner's secret, False)`` when another did."""
     token = secrets.token_urlsafe(_TOKEN_BYTES)
     scratch = path.with_name(f"{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
@@ -259,11 +292,11 @@ def _create(path: Path) -> str:
             if winner is None:
                 scratch.replace(path)
                 winner = _read_file(path) or token
-            return winner
+            return winner, winner == token
         else:
-            return token
+            return token, True
     except OSError as exc:
-        raise ToolError(f"cannot create the backend token file {path}: {exc}") from exc
+        raise ToolError(f"cannot create the backend secret file {path}: {exc}") from exc
     finally:
         scratch.unlink(missing_ok=True)
 
@@ -485,9 +518,9 @@ class BearerTokenMiddleware:
     pass through (the app must still start), websockets are closed.
     """
 
-    def __init__(self, app: ASGIApp, token: str) -> None:
+    def __init__(self, app: ASGIApp, token: str, proof: str | None = None) -> None:
         self.app = app
-        self._token = token
+        self._proof = proof
         self._expected = f"{SCHEME} {token}".encode("ascii")
         self._last_logged = float("-inf")
 
@@ -499,8 +532,9 @@ class BearerTokenMiddleware:
             scope["type"] == "http"
             and scope["path"] == PROOF_PATH
             and scope["method"] == "GET"
+            and self._proof is not None
         ):
-            await self._prove(scope, send)
+            await self._prove(scope, send, self._proof)
             return
         if scope["type"] == "http" and self._allowed(scope):
             await self.app(scope, receive, send)
@@ -511,13 +545,21 @@ class BearerTokenMiddleware:
         else:
             await send({"type": "websocket.close", "code": 1008})
 
-    async def _prove(self, scope: Scope, send: Send) -> None:
-        """Answer :data:`PROOF_PATH`: the proof of the nonce, or a 400 for anything
-        that is not a fresh hex nonce. The only answer given without a token."""
+    async def _prove(self, scope: Scope, send: Send, secret: str) -> None:
+        """Answer :data:`PROOF_PATH`: the proof of the nonce, made for the port THIS
+        socket is bound to (the server's own ``scope["server"]``, never a Host header,
+        which the caller writes), or a 400 for anything that is not a fresh hex nonce.
+        The only answer given without a token."""
         query = urllib.parse.parse_qs(scope.get("query_string", b"").decode("latin-1"))
         nonce = (query.get("nonce") or [""])[0]
-        ok = bool(_NONCE.fullmatch(nonce))
-        body = proof_of(self._token, nonce).encode("ascii") if ok else b"bad nonce"
+        server = scope.get("server")
+        port = server[1] if server and isinstance(server[1], int) else None
+        ok = port is not None and bool(_NONCE.fullmatch(nonce))
+        body = (
+            proof_of(secret, port, nonce).encode("ascii")
+            if ok and port is not None
+            else b"bad nonce"
+        )
         await send(
             {
                 "type": "http.response.start",
@@ -549,18 +591,21 @@ class BearerTokenMiddleware:
         )
 
 
-def proof_of(token: str, nonce: str) -> str:
-    """The answer a backend that holds ``token`` gives to ``nonce``."""
-    key, data = token.encode("ascii"), _PROOF_DOMAIN + nonce.encode("ascii")
-    return hmac.new(key, data, hashlib.sha256).hexdigest()
+def proof_of(secret: str, port: int, nonce: str) -> str:
+    """The answer a backend that holds the proof ``secret`` and is bound to ``port``
+    gives to ``nonce``. The port is in what is signed: an answer is good for the one
+    socket it was made on, so a listener that relays it from another does not pass."""
+    data = _PROOF_DOMAIN + str(port).encode("ascii") + b"\0" + nonce.encode("ascii")
+    return hmac.new(secret.encode("ascii"), data, hashlib.sha256).hexdigest()
 
 
 def prove(client: httpx.Client, base_url: str, who: str = "the listener") -> str | None:
     """``None`` when the listener at ``base_url`` ("scheme://host:port...") holds this
-    user's token, else the sentence saying that ``who`` could not be shown to and that
-    nothing was sent. Run it BEFORE a request that carries the token, a password or a
-    key; ``httpx.HTTPError`` from a refused connection is the caller's to handle (a
-    dead listener is not a stranger)."""
+    user's proof secret and is bound to that port, else the sentence saying that
+    ``who`` could not be shown to and that nothing was sent. Run it BEFORE a
+    request that carries the token, a password or a key; ``httpx.HTTPError`` from a
+    refused connection is the caller's to handle (a dead listener is not a
+    stranger)."""
     why = _unproven(client, base_url)
     if why is None:
         return None
@@ -570,21 +615,35 @@ def prove(client: httpx.Client, base_url: str, who: str = "the listener") -> str
     )
 
 
+#: Said when the listener has no proof route: our own backend of an older preview, or
+#: another program. The first is cured by a restart, so the sentence says so.
+_NO_PROOF = (
+    "it did not answer the proof request (HTTP {status}): a backend of an older "
+    "preview cannot prove itself, and `stealthy restart` replaces it; anything else "
+    "is not this user's backend"
+)
+
+
 def _unproven(client: httpx.Client, base_url: str) -> str | None:
-    token = read()
-    if not token:
-        return "this shell has no backend token to check it against"
+    secret = read_proof()
+    if not secret:
+        return (
+            f"this shell has no backend proof secret to check it against "
+            f"({PROOF_FILE_NAME} is made when a backend starts; `stealthy restart` "
+            "starts one)"
+        )
     nonce = secrets.token_hex(16)
     parts = urllib.parse.urlsplit(base_url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
     url = parts._replace(path=PROOF_PATH, query=f"nonce={nonce}", fragment="")
     reply = client.get(url.geturl())
     if reply.status_code != 200:  # noqa: PLR2004  PERMANENT(HTTP OK)
+        return _NO_PROOF.format(status=reply.status_code)
+    if not hmac.compare_digest(reply.text.strip(), proof_of(secret, port, nonce)):
         return (
-            f"it did not answer the proof request (HTTP {reply.status_code}): not a "
-            "backend of this release, or not this user's"
+            "it answered the proof request with a proof that is not this user's, or "
+            f"one made on another port than {port}"
         )
-    if not hmac.compare_digest(reply.text.strip(), proof_of(token, nonce)):
-        return "it answered the proof request with a proof that is not this user's"
     return None
 
 
@@ -609,4 +668,4 @@ def middleware() -> Middleware:
     token file if it is not there yet (:func:`ensure`) and raises if it cannot."""
     from starlette.middleware import Middleware
 
-    return Middleware(BearerTokenMiddleware, token=ensure())
+    return Middleware(BearerTokenMiddleware, token=ensure(), proof=ensure_proof())

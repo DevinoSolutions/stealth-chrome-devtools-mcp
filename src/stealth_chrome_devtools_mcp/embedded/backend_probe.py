@@ -82,6 +82,8 @@ arrives as an argument, so nothing here decides which backend is being asked abo
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
 import threading
 import time
@@ -90,7 +92,7 @@ from typing import TYPE_CHECKING
 from stealth_chrome_devtools_mcp.embedded import backend_token
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
     import httpx
 
@@ -145,10 +147,33 @@ _HEADERS = {
 }
 
 
+#: Set by :func:`withhold_token`: the probes in this context send no bearer token.
+_WITHHOLD: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "probe_withholds_token", default=False
+)
+
+
+@contextlib.contextmanager
+def withhold_token() -> Iterator[None]:
+    """Probe WITHOUT the bearer token (T-22231): a caller that must show who answers on
+    a recorded port before anything secret goes there (``backend_token.prove``) finds
+    the port this way. A backend of ours answers its own 401 ("refusing", alive and
+    refusing only an anonymous caller); a stranger's socket learns nothing. The run of
+    401s a withheld probe sees is not the token being wrong, so it is not noted."""
+    reset = _WITHHOLD.set(True)
+    try:
+        yield
+    finally:
+        _WITHHOLD.reset(reset)
+
+
 def _headers() -> dict[str, str]:
     """What every probe request sends: the JSON-RPC content types plus F-1018's
     bearer token (empty when there is none, which an old backend ignores and a
-    new one answers 401 - "not ready", the same fail-closed verdict)."""
+    new one answers 401 - "not ready", the same fail-closed verdict), or no token
+    at all inside :func:`withhold_token`."""
+    if _WITHHOLD.get():
+        return dict(_HEADERS)
     return {**_HEADERS, **backend_token.auth_headers()}
 
 
@@ -199,7 +224,8 @@ def probe(url: str, timeout: float, *, client_name: str = LIVENESS_CLIENT) -> st
                 _discard_session(client.delete, url, resp.headers.get("mcp-session-id"))
     except Exception as exc:
         _logger.debug("liveness probe attempt failed", exc_info=exc)
-    _note(url, verdict)
+    if not _WITHHOLD.get():
+        _note(url, verdict)
     _last.seen = (url, verdict)
     return verdict
 

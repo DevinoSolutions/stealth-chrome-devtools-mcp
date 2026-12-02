@@ -422,6 +422,11 @@ machine, or another OS user: anything that could reach the port could `initializ
   backend lock out its siblings' clients and make `stealthy` guess which token to send. `ensure` creates the file once, before the
   backend binds its port (so a client never finds a listening backend without it), and reuses it while it is well-formed. Rotating it
   is deleting the file and restarting the backends; a backend that cannot secure the file raises `ToolError` and does not serve.
+* **The proof that a listener is ours has its own secret.** The token goes to a recorded port on every probe, so it cannot also be
+  what proves the answerer. `<state dir>/backend.proof` (owner-only, made with the token, replaced with it, never sent) keys
+  `GET /_stealth/backend/proof?nonce=`: `HMAC-SHA256(proof secret, domain + bound port + nonce)`, the port taken from the socket's own
+  ASGI scope and checked against the port the client dialled, so a relay through another port fails. A backend of an older preview
+  has neither file nor route; the refusal says so and names `stealthy restart`.
 * **Who can read it** (measured on Windows 11, not assumed). A new file in the state dir inherits Modify for other principals (a
   `CodexSandboxUsers` group on the measuring machine). The file is therefore created empty, its DACL is replaced with a protected one
   holding one ACE, full control for the current user's SID (`SetNamedSecurityInfoW`, one call, so an existing widened file is narrowed
