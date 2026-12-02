@@ -81,6 +81,8 @@ class _Trace:
         self.readings = 0
         self.username = self.password = ""
         self.show_username = False
+        #: The commands the PRODUCT built for this login (:func:`own`).
+        self.commands: list[str] = []
 
 
 _CURRENT: contextvars.ContextVar[_Trace | None] = contextvars.ContextVar(
@@ -162,6 +164,25 @@ def scrub(text: object, cap: int = TEXT_CAP) -> str:
     return _scrub(_CURRENT.get(), text, cap)
 
 
+def page_text(text: object, cap: int = TEXT_CAP) -> str:
+    """:func:`scrub` for text a PAGE chose (a title, a label, an error): no backtick
+    survives, so it can never read as a command the product built (T-22231 N3)."""
+    return scrub(text, cap).replace("`", "")
+
+
+def own(command: str) -> None:
+    """Record ``command`` as one the product built (:func:`login_cause.command`)."""
+    trace = _CURRENT.get()
+    if trace is not None and command not in trace.commands:
+        trace.commands.append(command)
+
+
+def owned() -> tuple[str, ...]:
+    """The commands the product built in the running login, in the order built."""
+    trace = _CURRENT.get()
+    return tuple(trace.commands) if trace is not None else ()
+
+
 def printable(text: object) -> str:
     """``text`` with every control character (and line or bidi separator) turned into
     a space: what a line read back from a file a person could have edited may print."""
@@ -207,7 +228,7 @@ def _scrub_value(trace: _Trace | None, value: object, cap: int = TEXT_CAP) -> ob
         }
     if isinstance(value, list | tuple):
         return [_scrub_value(trace, item, cap) for item in value][:12]
-    return _scrub(trace, value, cap)
+    return _scrub(trace, value, cap).replace("`", "")  # a trace never holds a command
 
 
 def _scrub_step(trace: _Trace, step: Step) -> Step:
@@ -218,7 +239,7 @@ def _scrub_step(trace: _Trace, step: Step) -> Step:
         clean["saw"]["username"] = str(shown)[:TEXT_CAP]
     if not clean["saw"]:
         del clean["saw"]
-    clean["page"] = _scrub(trace, step.get("page", ""), 200)
+    clean["page"] = _scrub(trace, step.get("page", ""), 200).replace("`", "")
     if not clean["page"]:
         del clean["page"]
     return clean
@@ -243,7 +264,7 @@ def clean_url(url: object) -> str:
     segments = [
         "..." if _TOKENISH.match(part) else part for part in parts.path.split("/")
     ]
-    path = "/".join(segments)
+    path = "/".join(segments).replace("`", "")  # a URL is page text too
     path = path if len(path) <= _PATH_CAP else path[: _PATH_CAP - 3] + "..."
     return f"{parts.scheme}://{host}{port}{path}"
 

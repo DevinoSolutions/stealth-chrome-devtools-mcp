@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from nodriver import cdp
 
 from stealth_chrome_devtools_mcp.embedded import (
+    login_cause,
     login_form,
     login_trace,
     vault_site,
@@ -140,7 +141,7 @@ def _skipped(what: str, error: Exception) -> None:
 
 
 def _shown(host: str) -> str:
-    return login_trace.scrub(host, _HOST_CAP) or "no host"
+    return login_trace.page_text(host, _HOST_CAP) or "no host"
 
 
 async def framed_elsewhere(
@@ -168,7 +169,8 @@ async def framed_elsewhere(
     return (
         "needs_user",
         f"the sign-in form is in a frame on {_shown(host)}, which this login does not "
-        f"allow, so nothing was typed; a person can allow it with `{command}`",
+        "allow, so nothing was typed; a person can allow it with "
+        + login_cause.command(command),
     )
 
 
@@ -204,7 +206,8 @@ def _refused(gate: Gate, what: str, url: str, top_url: str) -> str:
     clause = f": {what} is on {_shown(host)}"
     if host and gate.allowed(url, [host]):
         command = allow_command(gate.label, gate.hosts, top_url, host)
-        clause += f"; if that is this site's own host, a person can run `{command}`"
+        clause += "; if that is this site's own host, a person can run "
+        clause += login_cause.command(command)
     return clause
 
 
@@ -225,10 +228,10 @@ def _facts(
     if not frame.world:
         return {**facts, "readable": False}
     if "error" in answer:
-        return {**facts, "failed": str(answer["error"])}
+        return {**facts, "failed": login_trace.page_text(answer["error"], _TITLE_CAP)}
     return {
         **facts,
-        "title": login_trace.scrub(answer.get("title", ""), _TITLE_CAP),
+        "title": login_trace.page_text(answer.get("title", ""), _TITLE_CAP),
         "inputs": answer.get("total", 0),
         "usable": answer.get("usable") or {},
         "hidden": answer.get("hidden") or {},
@@ -253,7 +256,10 @@ def _describe(facts: dict[str, object]) -> str:
     )
     if facts["frame"] != "page" and not facts["allowed"]:
         where += " (a host this login does not allow)"
-    bits = [f"titled {facts['title']!r}"] if facts.get("title") else []
+    # A frame on a host the login does not allow is named by its host alone: its
+    # title is a stranger's words (N3), so it is never carried into the detail.
+    shown = facts.get("title") and (facts["frame"] == "page" or facts["allowed"])
+    bits = [f"titled {facts['title']!r}"] if shown else []
     if "after_load_ms" in facts:
         secs = int(facts["after_load_ms"]) / 1000  # type: ignore[call-overload]
         bits.append(f"read {secs:.1f} s after it loaded, reading {facts['readings']}")
@@ -323,4 +329,4 @@ async def after_submit(tab: Tab) -> None:
         _skipped("after_submit", error)
         return
     if text:
-        login_trace.note(error=login_trace.scrub(text, login_trace.ERROR_CAP))
+        login_trace.note(error=login_trace.page_text(text, login_trace.ERROR_CAP))
