@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -524,7 +525,12 @@ async def test_the_login_tab_is_given_focus_emulation_before_anything_is_typed(
         assert login_seal.is_sealed("inst-1", "LOGIN-TAB")
     finally:
         login_seal.end("inst-1")
-    assert tab.sent == ["Emulation.setFocusEmulationEnabled"]
+    # S1: then the tab is cut off from the site's service worker (Network first)
+    assert tab.sent == [
+        "Emulation.setFocusEmulationEnabled",
+        "Network.enable",
+        "Network.setBypassServiceWorker",
+    ]
 
 
 async def test_a_refused_focus_emulation_does_not_fail_the_open(monkeypatch):
@@ -532,10 +538,13 @@ async def test_a_refused_focus_emulation_does_not_fail_the_open(monkeypatch):
     ``needs_user`` (the field did not take the text), never toward a leak."""
     tab = _LoginTab()
 
-    async def refuse(_command):
-        raise RuntimeError("no")
+    async def refuse_focus(command):
+        frame = next(command)
+        if frame["method"].startswith("Emulation."):
+            raise RuntimeError("no")
+        tab.sent.append(frame["method"])
 
-    tab.send = refuse
+    tab.send = refuse_focus
     _open_world(monkeypatch, tab)
     login_seal.begin("inst-1")
     try:
@@ -543,6 +552,33 @@ async def test_a_refused_focus_emulation_does_not_fail_the_open(monkeypatch):
         assert opened is tab
         assert login_seal.is_sealed("inst-1", "LOGIN-TAB")
     finally:
+        login_seal.end("inst-1")
+    assert tab.sent == ["Network.enable", "Network.setBypassServiceWorker"]
+
+
+async def test_a_tab_that_cannot_be_cut_off_from_service_workers_is_not_used(
+    monkeypatch,
+):
+    """Review S1 is NOT best effort: a tab that may still be answered by the site's own
+    service worker (whose cache an agent can write) must not get the password."""
+    tab = _LoginTab()
+
+    async def refuse_bypass(command):
+        frame = next(command)
+        if frame["method"] == "Network.setBypassServiceWorker":
+            raise RuntimeError("no")
+        tab.sent.append(frame["method"])
+
+    tab.send = refuse_bypass
+    _open_world(monkeypatch, tab)
+    login_seal.begin("inst-1")
+    try:
+        with pytest.raises(RuntimeError, match="no"):
+            await login_flow._open_sealed_tab(SimpleNamespace(tabs=[]), "inst-1")
+    finally:
+        await asyncio.wait_for(
+            asyncio.gather(*login_flow._STRAYS, return_exceptions=True), 30
+        )
         login_seal.end("inst-1")
 
 
