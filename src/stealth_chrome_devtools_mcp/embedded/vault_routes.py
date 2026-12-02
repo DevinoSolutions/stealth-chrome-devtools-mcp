@@ -69,7 +69,16 @@ ADD_PATH = "/_stealth/vault/add"
 
 #: The fields of a plain password login the CLI builds: nothing else is accepted.
 _ADD_FIELDS = frozenset(
-    ("kind", "site", "login_url", "hosts", "username", "password", "show_username")
+    (
+        "kind",
+        "site",
+        "login_url",
+        "hosts",
+        "home_url",
+        "username",
+        "password",
+        "show_username",
+    )
 )
 
 _KEY_BYTES = 32

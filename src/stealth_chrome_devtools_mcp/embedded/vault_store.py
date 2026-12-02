@@ -164,6 +164,8 @@ def _check_flags(label: str, entry: Entry) -> None:
 def _validate_password_entry(label: str, entry: Entry) -> None:
     _require_text(label, entry, "username")
     _require_text(label, entry, "password")
+    if why := home_url_problem(entry.get("site"), entry.get("home_url")):
+        raise _fail(label, why)
     if entry.get("login_url") is None:
         _validate_site_entry(label, entry)
         return
@@ -225,6 +227,28 @@ def problem(field: str, value: str) -> str | None:
         if word.login_url:
             return problem("login_url", word.login_url)
         return problem("label", word.label) if word.label else None
+    return None
+
+
+def home_url_problem(site: object, url: object) -> str | None:
+    """Why *url* cannot be a password login's ``home_url`` (the one page that shows the
+    account, asked once a sign-in was typed), else ``None``; ``None`` or ``""`` is
+    "none". An address on the login's own site (or a subdomain), https, with no
+    credentials, query or fragment. It is only ever READ: never typed into, never added
+    to the hosts a password may be typed on."""
+    if url is None or url == "":
+        return None
+    host = login_url_host(url)
+    if host is None or not isinstance(url, str):
+        return "home_url must be an https:// page address without credentials"
+    parts = urllib.parse.urlsplit(url)
+    if parts.query or parts.fragment:
+        return "home_url is a page address: no query string or fragment"
+    base = str(site or "").removeprefix("www.")
+    if not base or not vault_site.host_in_site(host, base):
+        return (
+            f"home_url must be on {base or 'the login'}'s site (or a subdomain of it)"
+        )
     return None
 
 

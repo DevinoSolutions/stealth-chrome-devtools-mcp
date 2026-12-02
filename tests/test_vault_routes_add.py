@@ -441,3 +441,14 @@ def test_the_added_audit_line_records_the_site_and_the_hosts(client):
     assert add(client, "bare", good(site="bare.example")).status_code == 200
     line = json.loads(vault_store.AUDIT_PATH.read_text().splitlines()[-1])
     assert line["detail"] == "site bare.example; hosts bare.example, www.bare.example"
+
+
+def test_a_home_url_on_the_logins_site_is_kept_and_a_foreign_one_is_refused(client):
+    unlocked()
+    ours = "https://portal.shop.example/account"
+    assert add(client, "shop", good(home_url=ours)).status_code == 200
+    assert entries_on_disk()["shop"]["home_url"] == ours
+    before = vault_store.VAULT_PATH.read_bytes()
+    reply = add(client, "other", good(home_url="https://evil.example/"))
+    assert reply.status_code == 400  # the route names no field: it echoes nothing
+    assert vault_store.VAULT_PATH.read_bytes() == before

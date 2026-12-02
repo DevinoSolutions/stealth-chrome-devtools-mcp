@@ -117,6 +117,11 @@ class Site:
         self.posts: list[dict[str, str]] = []
         self.sessions: set[str] = set()
         self.server = None
+        #: the page /home shows once signed in, and /dashboard (a test may swap them)
+        self.landing_html = "<html><body>HOME-SIGNED-IN</body></html>"
+        self.dashboard_html = (
+            '<html><body>Dashboard <a href="/sign-out">Sign out</a></body></html>'
+        )
         #: what the home page shows a signed-in visitor (a test may swap it)
         self.home_html = (
             '<html><body><a href="/account">Account</a> '
@@ -224,7 +229,11 @@ def _handler(site):
             if path == "/home":
                 if not site.signed_in(self):
                     return self._send(302, "", [("Location", "/login")])
-                return self._send(200, "<html><body>HOME-SIGNED-IN</body></html>")
+                return self._send(200, site.landing_html)
+            if path == "/dashboard":
+                if not site.signed_in(self):
+                    return self._send(302, "", [("Location", "/login")])
+                return self._send(200, site.dashboard_html)
             if path == "/unknown":
                 return self._send(
                     200, "<html><body><button>Continue</button></body></html>"
@@ -467,6 +476,59 @@ async def test_a_signed_in_home_that_shows_only_a_japanese_login_link_is_needs_u
         assert result["outcome"] == "needs_user", result
         assert result["cause"] == "not_confirmed", result
     assert not vault_store.entry("work").get("frozen")
+
+
+#: A site whose home page never shows the session (the home page still says "Sign in"
+#: to a signed-in visitor, as partner.newegg.com's does), but whose /dashboard does.
+ROOT_NEVER_SHOWS_THE_SESSION = '<html><body><a href="/login">Sign in</a></body></html>'
+
+
+async def test_a_home_url_names_the_page_that_shows_the_session(site, tmp_path):
+    """The root says "Sign in" to a signed-in visitor, so with no ``home_url`` the answer
+    is needs_user; with one that names the dashboard (which shows a sign-out control,
+    no form and no sign-in) the SAME rule says logged_in. The password was typed on the
+    login page only."""
+    site.home_html = ROOT_NEVER_SHOWS_THE_SESSION
+    unlocked_vault({"work": _entry(site, home_url=site.url("/dashboard"))})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+        assert result["outcome"] == "logged_in", result
+        assert RIGHT not in str(result)
+    assert site.posts == [{"path": "/login", "username": USER, "password": RIGHT}]
+
+
+async def test_without_a_home_url_the_same_site_is_needs_user_and_says_how_to_fix_it(
+    site, tmp_path
+):
+    """The other half, and the hint: the page this run landed on after submit shows a
+    sign-out control, so the answer names it (path only, no query) as the page to give."""
+    site.home_html = ROOT_NEVER_SHOWS_THE_SESSION
+    site.landing_html = (
+        '<html><body>Welcome <a href="/sign-out">Sign out</a></body></html>'
+    )
+    unlocked_vault({"work": _entry(site)})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+        assert result["outcome"] == "needs_user", result
+        assert result["cause"] == "not_confirmed", result
+        detail = result["detail"]
+        assert "The sign-in may have worked" in detail, detail
+        assert f"stealthy login edit work --home-url {site.url('/home')}" in detail, (
+            detail
+        )
+        assert "?" not in detail
+    assert not vault_store.entry("work").get("frozen")
+
+
+async def test_the_hint_has_a_placeholder_when_no_page_was_seen_signing_out(
+    site, tmp_path
+):
+    site.home_html = ROOT_NEVER_SHOWS_THE_SESSION  # and /home has no sign-out control
+    unlocked_vault({"work": _entry(site)})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+        assert result["outcome"] == "needs_user", result
+        assert "stealthy login edit work --home-url <that page>" in result["detail"]
 
 
 async def test_a_dropped_key_is_needs_user_and_never_a_wrong_submit_or_a_freeze(

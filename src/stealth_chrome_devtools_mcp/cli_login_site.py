@@ -98,10 +98,54 @@ def _resolve(args: argparse.Namespace) -> None:
             raise _RefusedError(
                 f"{args.label!r} cannot be the label ({why}); use --label NAME", code=2
             )
+    if args.home_url and (why := _store().home_url_problem(args.site, args.home_url)):
+        raise _RefusedError(why, code=2)
     if target.login_url:  # a typed flag is judged when written, as it always was
         why = _store().problem("login_url", target.login_url)
         if why:
             raise _RefusedError(why, code=2)
+
+
+HOME_URL_HELP = (
+    "the one page that shows you are signed in, when the site's home page does not "
+    "(read only: never typed on)"
+)
+
+
+def refuse_stray_edit_flags(args: argparse.Namespace, provider: bool) -> None:
+    """``login edit`` takes the flags of its login's kind and refuses the others."""
+    from stealth_chrome_devtools_mcp.cli_login import _RefusedError
+
+    only_password = {
+        "--login-url": args.login_url,
+        "--home-url": args.home_url,
+        "--host": args.host,
+        "--user": args.user,
+        "--show-username": args.show_username,
+        "--password": args.password or None,
+        "--password-stdin": args.password_stdin or None,
+    }
+    only_provider = {"--via": args.via, "--allow-consent": args.allow_consent}
+    wrong = only_provider if not provider else only_password
+    stray = [flag for flag, given in wrong.items() if given is not None]
+    if stray:
+        kind = "provider" if provider else "password"
+        raise _RefusedError(f"{', '.join(stray)} do not apply to a {kind} login", 2)
+
+
+def apply_home_url(args: argparse.Namespace, entry: dict[str, object]) -> None:
+    """``--home-url`` on ``login edit``: set the page, or clear it with ``""``. Judged
+    against the login's site before anything is written."""
+    from stealth_chrome_devtools_mcp.cli_login import _RefusedError, _store
+
+    if args.home_url is None:
+        return
+    if why := _store().home_url_problem(entry.get("site"), args.home_url):
+        raise _RefusedError(f"{why}; nothing was changed", code=2)
+    if args.home_url:
+        entry["home_url"] = args.home_url
+    else:
+        entry.pop("home_url", None)
 
 
 def _check_add(args: argparse.Namespace) -> None:
@@ -113,6 +157,7 @@ def _check_add(args: argparse.Namespace) -> None:
             flag
             for flag, given in (
                 ("--host", args.host),
+                ("--home-url", args.home_url),
                 ("--user", args.user),
                 ("--show-username", args.show_username),
                 ("--password-stdin", args.password_stdin),
@@ -248,6 +293,8 @@ def _entry(args: argparse.Namespace) -> dict[str, object]:
         host = urllib.parse.urlsplit(args.login_url).hostname
         entry["login_url"] = args.login_url
         entry["hosts"] = [h.lower() for h in args.host] or ([host] if host else [])
+    if args.home_url:
+        entry["home_url"] = args.home_url
     entry.update(
         {
             "username": args.user,
