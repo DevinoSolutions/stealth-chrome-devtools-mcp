@@ -183,6 +183,12 @@ PAGES = {
     + """<div style="position:absolute;left:10px;top:90000px">"""
     + TRAPS
     + "</div>",
+    # N10: html scrolls, so body{overflow:hidden} clips only body (which grows with its
+    # content): a field below the fold is one a person scrolls to, not a decoy.
+    "/below-the-fold-html-scrolls": """<style>html{overflow:auto}
+      body{overflow:hidden}</style><div style="height:2500px"></div>
+      <form><input id=u type=email autocomplete=username>
+      <input id=pw type=password autocomplete=current-password></form>""",
     # a decoy password in the document BEFORE the real one, far right under a clipping root
     "/trap-far-right-before-real-password": """<style>body{overflow-x:hidden}</style>
       <div style="position:absolute;left:5000px"><input id=_bcn_password type=password
@@ -600,6 +606,21 @@ async def test_the_survey_says_why_the_traps_were_not_used(site, tmp_path, path)
     assert top.answer["total"] == 4  # the real email box and the three traps
     assert top.answer["usable"] == {"username": 1}
     assert sum(top.answer["hidden"].values()) == 3
+
+
+async def test_body_overflow_hidden_is_a_root_clip_only_when_html_does_not_scroll(
+    site, tmp_path
+):
+    """N10: ``body{overflow:hidden}`` goes to the viewport only when html's overflow is
+    visible. With ``html{overflow:auto}`` html scrolls, and a field below the fold is
+    one a person scrolls to. The decoy far right under a clipping body (html visible)
+    stays offscreen: see ``/trap-far-right``."""
+    async with _tab_on(site, "/below-the-fold-html-scrolls", tmp_path) as tab:
+        (top,) = await login_form.survey(tab)
+        answer = await login_form.probe(tab)
+    assert top.answer["hidden"] == {}
+    assert top.answer["usable"] == {"password": 1, "username": 1}
+    assert answer["password"] is True
 
 
 async def test_a_trap_before_the_real_password_is_not_the_password(site, tmp_path):
