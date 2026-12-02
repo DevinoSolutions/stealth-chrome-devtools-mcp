@@ -446,3 +446,53 @@ async def test_requests_that_are_not_the_top_documents_are_not_hops():
     requested(_requested("https://accounts.medium.com/signin"))
     committed(_navigated("https://accounts.medium.com/signin"))
     assert "accounts.medium.com" in hosts
+
+
+async def test_an_on_site_redirector_pointed_at_a_subdomain_does_not_admit_it():
+    """2.7: ``medium.com/r/?url=https://attacker.medium.com`` -> 302 ->
+    ``attacker.medium.com``. No hop is off the site, but the redirector's own query
+    names the host it sends the browser to, in the raw query or once decoded."""
+    for query in (
+        "url=https://attacker.medium.com",
+        "url=https%3A%2F%2Fattacker.medium.com%2F",
+        "url=https://ATTACKER.Medium.com/x",
+        "u=attacker%2Emedium.com",
+    ):
+        hosts, committed, requested, _tab = await _watched()
+        committed(_navigated("https://medium.com/"))
+        requested(_requested(f"https://medium.com/r/?{query}"))
+        requested(_requested("https://attacker.medium.com/", redirected=True))
+        committed(_navigated("https://attacker.medium.com/"))
+        assert "attacker.medium.com" not in hosts, query
+        assert list(hosts) == ["medium.com", "www.medium.com"]
+
+
+async def test_a_hop_named_two_hops_back_does_not_admit_it_either():
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://medium.com/r/?url=https://attacker.medium.com"))
+    requested(_requested("https://www.medium.com/hop", redirected=True))
+    requested(_requested("https://attacker.medium.com/", redirected=True))
+    committed(_navigated("https://attacker.medium.com/"))
+    assert "attacker.medium.com" not in hosts
+
+
+async def test_a_normal_redirect_whose_query_does_not_name_the_host_still_admits_it():
+    """The control: the site's own ``/login`` sends the browser to ``accounts``."""
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://medium.com/login?source=nav&next=%2Fme"))
+    requested(_requested("https://accounts.medium.com/signin", redirected=True))
+    committed(_navigated("https://accounts.medium.com/signin"))
+    assert "accounts.medium.com" in hosts
+
+
+async def test_a_later_navigation_does_not_inherit_the_queries_of_an_earlier_chain():
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://medium.com/r/?url=https://accounts.medium.com"))
+    committed(_navigated("https://medium.com/r/"))  # that chain ended on the gate
+    requested(_requested("https://medium.com/login"))  # a new chain: starting
+    requested(_requested("https://accounts.medium.com/signin", redirected=True))
+    committed(_navigated("https://accounts.medium.com/signin"))
+    assert "accounts.medium.com" in hosts
