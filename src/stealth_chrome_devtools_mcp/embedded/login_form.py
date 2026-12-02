@@ -737,7 +737,10 @@ _SIGN_IN = re.compile(
 )
 _ACCOUNT = re.compile(r"\b(account|compte|cuenta|konto|conta)\b", re.IGNORECASE)
 #: Never a way in: leaving, or signing in elsewhere (a button for another provider).
-_SIGN_OUT = r"sign[\s-]?out|log[\s-]?out|d[ée]connexion|cerrar sesi[oó]n|abmelden"
+#: Whole words: "Design Outlet" and "Catalog Outlet" hold "sign out" and "log out".
+_SIGN_OUT = (
+    r"\b(?:sign[\s-]?out|log[\s-]?out|d[ée]connexion|cerrar sesi[oó]n|abmelden)\b"
+)
 _SIGNING_OUT = re.compile(_SIGN_OUT, re.IGNORECASE)
 _NOT_A_WAY_IN = re.compile(
     _SIGN_OUT + r"|(sign|log)[\s-]?in (with|using)|continue (with|using)|"
