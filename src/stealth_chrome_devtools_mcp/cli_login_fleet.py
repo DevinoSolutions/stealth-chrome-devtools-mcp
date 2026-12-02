@@ -153,6 +153,7 @@ def unlocked_backend() -> dict[str, object] | None:
             asked.reply.status_code == HTTPStatus.OK
             and state.get("unlocked") is True
             and state.get("exists") is True
+            and vault is not None  # no id of ours matches a backend that sent none
             and state.get("vault") == vault  # the CLI's own file, not another home's
         ):
             return entry
