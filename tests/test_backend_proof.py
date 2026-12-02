@@ -214,6 +214,127 @@ def test_a_body_past_the_cap_is_not_a_proof_even_when_it_starts_with_one(listene
     assert refusal is not None and "nothing was sent to it" in refusal
 
 
+# ------------------------------------------------ what is read from a listener (N4)
+
+
+class _Pulled(httpx.SyncByteStream):
+    """A response body of ``chunks`` pieces of ``size`` bytes that counts what the
+    client pulled from it."""
+
+    def __init__(self, chunks: int, size: int) -> None:
+        self.chunks, self.size, self.pulled = chunks, size, 0
+
+    def __iter__(self):
+        for _ in range(self.chunks):
+            self.pulled += self.size
+            yield b"0" * self.size
+
+
+def _prove_over(handler) -> str | None:
+    client = httpx.Client(transport=httpx.MockTransport(handler), trust_env=False)
+    with client:
+        return bt.prove(client, "http://127.0.0.1:9", "the listener")
+
+
+class _Wire(httpx.SyncByteStream):
+    """``body`` as a transport hands it over: a stream, not a body already read (a
+    ``Response(content=...)`` is decoded and consumed on construction)."""
+
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+
+    def __iter__(self):
+        yield self.body
+
+
+def _honest(request: httpx.Request, **headers) -> httpx.Response:
+    nonce = request.url.params["nonce"]
+    proof = bt.proof_of(SECRET, 9, nonce).encode("ascii")
+    return httpx.Response(200, headers=headers, stream=_Wire(proof))
+
+
+def test_the_proof_request_asks_for_an_unencoded_body():
+    """N4: httpx sends ``Accept-Encoding: gzip, deflate`` by default, and a listener
+    that takes it up sends a body that is inflated chunk by chunk in memory."""
+    asked: list[str] = []
+
+    def handler(request):
+        asked.append(request.headers["accept-encoding"])
+        return _honest(request)
+
+    assert _prove_over(handler) is None
+    assert asked == ["identity"]
+
+
+@pytest.mark.parametrize(
+    "encoding", ["gzip", "GZip", "deflate", "br", "gzip, gzip", "identity, gzip"]
+)
+def test_an_encoded_reply_is_refused_without_decoding_a_byte(encoding, monkeypatch):
+    """N4: 40 KB of gzip is 40 MB inflated, and stacked encodings multiply it. The
+    reply is refused on its header; the decoder is never run."""
+    import gzip
+
+    from httpx import _decoders
+
+    decoded: list[int] = []
+    for decoder in (_decoders.GZipDecoder, _decoders.DeflateDecoder):
+        real = decoder.decode
+        monkeypatch.setattr(
+            decoder,
+            "decode",
+            lambda self, data, real=real: (decoded.append(len(data)), real(self, data))[
+                1
+            ],
+        )
+    bomb = gzip.compress(b"0" * 40_000_000)
+
+    def handler(_request):
+        return httpx.Response(
+            200, headers={"content-encoding": encoding}, stream=_Wire(bomb)
+        )
+
+    refusal = _prove_over(handler)
+    assert decoded == []
+    assert refusal is not None and "nothing was sent to it" in refusal
+    assert "encoded body" in refusal and "not this user's backend" in refusal
+    assert encoding not in refusal  # a listener's header is not echoed to a person
+
+
+def test_a_reply_that_says_identity_is_not_an_encoded_one():
+    assert (
+        _prove_over(
+            lambda request: _honest(request, **{"content-encoding": "identity"})
+        )
+        is None
+    )
+
+
+def test_a_body_declared_past_the_cap_is_refused_before_it_is_read():
+    """N4: a body past the cap was refused only after the first chunk of it had been
+    pulled; one that declares itself past the cap is refused on its header."""
+    stream = _Pulled(chunks=10_000, size=1_000)
+
+    def handler(_request):
+        return httpx.Response(
+            200, headers={"content-length": "10000000"}, stream=stream
+        )
+
+    refusal = _prove_over(handler)
+    assert refusal is not None and "nothing was sent to it" in refusal
+    assert stream.pulled == 0
+
+
+def test_a_body_with_no_length_is_read_no_further_than_one_byte_past_the_cap():
+    stream = _Pulled(chunks=10_000, size=100)
+
+    def handler(_request):
+        return httpx.Response(200, stream=stream)
+
+    refusal = _prove_over(handler)
+    assert refusal is not None and "nothing was sent to it" in refusal
+    assert stream.pulled <= bt._PROOF_BODY_CAP + 100
+
+
 def test_a_lock_still_reaches_the_good_backend_after_a_listener_that_breaks_proof(
     listeners, monkeypatch
 ):
