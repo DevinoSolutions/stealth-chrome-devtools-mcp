@@ -76,8 +76,8 @@ async def test_an_ad_frame_whose_title_holds_a_command_is_named_by_host_only(
     detail = str(result["detail"])
     assert "ads.example.net" in detail  # the host is named
     assert "Buy now" not in detail and "evil.example" not in detail
-    assert "evil" not in str(result["next"])
-    assert str(result["next"]).startswith("`stealthy login ")
+    assert result["cause"] == "no_form"  # N6: the ad frame is a fact, not the cause
+    assert result["next"] == OWN
 
 
 async def test_the_titles_of_the_login_s_own_documents_are_still_shown(monkeypatch):
@@ -125,3 +125,44 @@ def test_the_earliest_of_the_product_s_own_commands_wins():
     one = login_cause.command("stealthy login edit amazon --host a.example")
     two = login_cause.command("stealthy login try amazon --watch")
     assert login_cause.command_in(f"first {two}, then {one}") == two
+
+
+async def test_an_ad_frame_and_no_form_is_no_form_not_host_not_allowed(monkeypatch):
+    """N6: ``(a host this login does not allow)`` is how a frame on a stranger's host is
+    described in the "(looked at: ...)" facts; it matched the ``host_not_allowed`` rule
+    and told a person to allow an ad host, when the page simply had no form."""
+    result = await _answer(
+        monkeypatch,
+        [_survey(TOP, top=True, title="Sign in"), _survey(ADS, title="ad", total=1)],
+    )
+    assert "a host this login does not allow" in str(result["detail"])
+    assert result["cause"] == "no_form"
+
+
+def test_a_product_sentence_about_a_host_is_still_host_not_allowed():
+    sentence = (
+        "the sign-in form is in a frame on b.example, which this login does not "
+        "allow, so nothing was typed"
+    )
+    assert login_cause.of("needs_user", sentence) == "host_not_allowed"
+    facts = " (looked at: a frame on c.example (a host this login does not allow): x)"
+    assert (
+        login_cause.of("needs_user", "no sign-in form was found" + facts) == "no_form"
+    )
+
+
+@pytest.mark.parametrize(
+    ("url", "address"),
+    [
+        ("https://a.example/my%20page/x", "https://a.example/my%20page/x"),
+        ("https://a.example/a b/c", "https://a.example/a%20b/c"),
+        ("https://a.example/x%2Fy?q=1#f", "https://a.example/x%2Fy"),
+        ("https://a.example/100%", "https://a.example/100%25"),
+        ("https://a.example/a%zzb", "https://a.example/a%25zzb"),
+        ("https://a.example:8443", "https://a.example:8443/"),
+    ],
+)
+def test_the_address_in_a_command_is_encoded_once(url, address):
+    """N7: ``%20`` came out as ``%2520``, a different page than the one the person was
+    on, in a command they would run."""
+    assert login_frames._address(url) == address

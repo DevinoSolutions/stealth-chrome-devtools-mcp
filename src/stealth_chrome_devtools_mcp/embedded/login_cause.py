@@ -109,10 +109,21 @@ def command(text: str) -> str:
     return f"`{text}`"
 
 
+#: What ``login_frames.no_field`` writes between the product's sentence and what the
+#: page and its frames held: the facts after it are described, not decided.
+_LOOKED_AT = " (looked at: "
+
+
 def of(outcome: str, detail: str) -> str:
-    """The cause of a login that ended as ``outcome`` with ``detail``."""
+    """The cause of a login that ended as ``outcome`` with ``detail``. The rules read
+    the product's sentence alone: the "(looked at: ...)" facts after it say what a page
+    and its frames held, and an ad frame there ("a host this login does not allow")
+    must not turn a page with no form into a refusal about hosts (N6)."""
+    sentence = detail.split(_LOOKED_AT, 1)[0]
     for cause, wants, phrase in _RULES:
-        if (wants is None or wants == outcome) and (phrase is None or phrase in detail):
+        if (wants is None or wants == outcome) and (
+            phrase is None or phrase in sentence
+        ):
             return cause
     return "other"
 
