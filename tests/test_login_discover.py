@@ -1154,10 +1154,11 @@ def test_a_sign_out_that_runs_a_script_or_goes_nowhere_is_judged_by_its_words():
     )
 
 
-def test_a_logout_path_on_another_host_counts_but_its_words_alone_do_not():
-    """2.5: the site's single sign-on host (off the login's hosts) ends the session at
-    its logout path; an off-site link that only SAYS "Sign out" is somebody else's."""
-    sso = link("", "https://sso.example.net/oauth2/logout")
+def test_a_logout_path_on_another_host_counts_with_the_words_but_neither_alone_does():
+    """2.5 + N2: the site's single sign-on host (off the login's hosts) ends the session
+    at its logout path, and the control says so; an off-site link that only SAYS "Sign
+    out", or only has the path, is somebody else's."""
+    sso = link("Sign out", "https://sso.example.net/oauth2/logout")
     assert login_form.has_sign_out([sso], _on_the_site) is True
     assert login_form.has_sign_out(
         [link("Sign out", "https://sso.example.net/signout")], _on_the_site
@@ -1168,6 +1169,25 @@ def test_a_logout_path_on_another_host_counts_but_its_words_alone_do_not():
     assert login_form.offers_sign_in(page, _on_the_site) is True
     signed_in = [sso, link("Switch Accounts", SIGN_IN_ON_SITE)]
     assert login_form.offers_sign_in(signed_in, _on_the_site) is False
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "",  # an icon
+        "Read my story",
+        "Here is why I wrote to support and asked them to log out my old devices",
+    ],
+)
+def test_an_off_site_logout_path_without_the_words_is_not_a_sign_out(words):
+    """N2: user content can link to ``https://evil.example/logout`` from a signed-OUT
+    page; with no sign-out words in a few, it is no sign-out control, so the icon-only
+    sign-in link is still an offer and the page is not "logged in"."""
+    evil = link(words, "https://evil.example/logout")
+    page = [evil, link("", SIGN_IN_ON_SITE)]
+    assert login_form.has_sign_out([evil], _on_the_site) is False
+    assert login_form.has_sign_out(page, _on_the_site) is False
+    assert login_form.offers_sign_in(page, _on_the_site) is True
 
 
 @pytest.mark.parametrize("words", ["Design Outlet", "Catalog Outlet", "Design Outfits"])
