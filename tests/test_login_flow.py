@@ -462,6 +462,21 @@ async def test_a_signed_in_home_with_a_switch_accounts_link_and_a_sign_out_is_lo
         assert result["outcome"] == "logged_in", result
 
 
+async def test_a_signed_in_home_whose_sign_out_runs_a_script_is_logged_in(
+    site, tmp_path
+):
+    """2.5: ``javascript:void(0)`` fails the host gate, and the sign-out control it
+    makes was not counted, so the "Switch Accounts" link to /ap/signin was an offer."""
+    site.home_html = (
+        '<html><body><a href="/ap/signin?switch=1">Switch Accounts</a> '
+        '<a href="javascript:void(0)">Sign out</a></body></html>'
+    )
+    unlocked_vault({"work": _entry(site)})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+        assert result["outcome"] == "logged_in", result
+
+
 async def test_a_signed_in_home_that_shows_only_a_japanese_login_link_is_needs_user(
     site, tmp_path
 ):

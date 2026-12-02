@@ -1136,11 +1136,38 @@ def test_a_sign_out_control_is_a_short_label_or_a_logout_path_on_the_sites_hosts
     assert login_form.has_sign_out(
         [link("", "https://example.com/gp/sign-out.html")], _on_the_site
     )
-    elsewhere = link("Log out", "https://forum.example.org/logout")
+    elsewhere = link("Log out", "https://forum.example.org/members")
     assert login_form.has_sign_out([elsewhere], _on_the_site) is False
     assert login_form.has_sign_out([elsewhere]) is True  # no gate given: not asked
     query_only = link("", "https://example.com/home?next=/logout")
     assert login_form.has_sign_out([query_only], _on_the_site) is False
+
+
+def test_a_sign_out_that_runs_a_script_or_goes_nowhere_is_judged_by_its_words():
+    """2.5: ``javascript:void(0)`` failed the host gate before its words were read, so
+    an amazon-style page whose "Sign out" is such a link was never signed in."""
+    for href in ("javascript:void(0)", "https://example.com/account#", ""):
+        assert login_form.has_sign_out([link("Sign out", href)], _on_the_site), href
+    assert not login_form.has_sign_out([link("Account", "javascript:void(0)")])
+    assert not login_form.has_sign_out(
+        [link("Sign out", "mailto:help@example.com")], _on_the_site
+    )
+
+
+def test_a_logout_path_on_another_host_counts_but_its_words_alone_do_not():
+    """2.5: the site's single sign-on host (off the login's hosts) ends the session at
+    its logout path; an off-site link that only SAYS "Sign out" is somebody else's."""
+    sso = link("", "https://sso.example.net/oauth2/logout")
+    assert login_form.has_sign_out([sso], _on_the_site) is True
+    assert login_form.has_sign_out(
+        [link("Sign out", "https://sso.example.net/signout")], _on_the_site
+    )
+    words_only = link("Sign out", "https://sso.example.net/members")
+    assert login_form.has_sign_out([words_only], _on_the_site) is False
+    page = [words_only, link("", SIGN_IN_ON_SITE)]
+    assert login_form.offers_sign_in(page, _on_the_site) is True
+    signed_in = [sso, link("Switch Accounts", SIGN_IN_ON_SITE)]
+    assert login_form.offers_sign_in(signed_in, _on_the_site) is False
 
 
 @pytest.mark.parametrize("words", ["Design Outlet", "Catalog Outlet", "Design Outfits"])

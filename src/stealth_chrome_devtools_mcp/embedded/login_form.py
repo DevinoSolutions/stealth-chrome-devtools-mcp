@@ -837,10 +837,20 @@ def _signs_out(
     record: dict[str, object], allowed: Callable[[str], bool] | None
 ) -> bool:
     href = str(record.get("href") or "")
-    if href and allowed is not None and not allowed(href):
-        return False  # a link to somewhere else is not THIS site's way out
-    if href and _LOGOUT_PATH.search(urllib.parse.urlsplit(href).path):
-        return True
+    parts = urllib.parse.urlsplit(href)
+    scheme = parts.scheme.lower()
+    if scheme in ("http", "https"):
+        on_logout_path = bool(_LOGOUT_PATH.search(parts.path))
+        if allowed is not None and not allowed(href):
+            # Not THIS site's way out by its words, but a logout PATH ends the session
+            # wherever it is: the single sign-on host the site hands its sessions to.
+            return on_logout_path
+        if on_logout_path:
+            return True
+    elif scheme and scheme != "javascript":  # mailto:, tel:, data: ...
+        return False
+    # A button, an empty or "#" or javascript: href, or a page of the site that is not
+    # a logout path: it is what it SAYS, in a few words.
     return any(
         len(words) <= _CONTROL_WORDS and _SIGNING_OUT.search(words)
         for words in (str(record.get(f) or "") for f in ("text", "label", "title"))
