@@ -1143,5 +1143,28 @@ def test_a_sign_out_control_is_a_short_label_or_a_logout_path_on_the_sites_hosts
     assert login_form.has_sign_out([query_only], _on_the_site) is False
 
 
+@pytest.mark.parametrize("words", ["Design Outlet", "Catalog Outlet", "Design Outfits"])
+def test_a_word_that_merely_holds_sign_out_is_no_sign_out_control(words):
+    """2.4: "Design Outlet" holds "sign out" and "Catalog Outlet" holds "log out", so
+    a signed-OUT page with an outlet link and an icon-only /ap/signin link read as
+    signed in, and the link that is its only way in was not an offer."""
+    page = [link(words, "https://example.com/outlet"), link("", SIGN_IN_ON_SITE)]
+    assert login_form.has_sign_out(page, _on_the_site) is False
+    assert login_form.offers_sign_in(page, _on_the_site) is True
+    assert login_form.rank_links([link(words, None)], _everything) == []
+
+
+@pytest.mark.parametrize(
+    "words",
+    ["Sign out", "SIGN-OUT", "Log out", "Logout", "Déconnexion", "Cerrar sesión"],
+)
+def test_the_sign_out_words_in_every_language_still_count_as_whole_words(words):
+    assert login_form.has_sign_out([link(words)], _on_the_site) is True
+    assert login_form.has_sign_out([link(f"{words}!")], _on_the_site) is True
+
+
+SIGN_IN_ON_SITE = "https://example.com/ap/signin"
+
+
 def test_nothing_to_press_offers_nothing():
     assert login_form.offers_sign_in([]) is False
