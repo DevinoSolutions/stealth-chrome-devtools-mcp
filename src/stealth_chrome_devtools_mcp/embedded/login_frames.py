@@ -104,7 +104,10 @@ def _address(url: str) -> str | None:
         return None
     if parts.scheme not in ("http", "https") or not _SAFE_HOST.fullmatch(host):
         return None
-    path = urllib.parse.quote(parts.path or "/", safe="/")
+    # a path that is already percent-encoded keeps its escapes (%20 stays %20, not
+    # %2520); a bare "%" that starts none is escaped, and the rest is quoted
+    path = re.sub(r"%(?![0-9A-Fa-f]{2})", "%25", parts.path or "/")
+    path = urllib.parse.quote(path, safe="/%")
     return f"{parts.scheme}://{host}{f':{port}' if port else ''}{path}"
 
 
