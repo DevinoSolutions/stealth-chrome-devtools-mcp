@@ -344,12 +344,28 @@ async def test_a_subdomain_the_site_sends_the_browser_to_still_joins_when_watche
     hosts = vault_site.SiteHosts("amazon.ca")
     tab = _Tab()
     await hosts.watch(tab)
-    committed = tab.by_type["FrameNavigated"]
+    committed, requested = (
+        tab.by_type["FrameNavigated"],
+        tab.by_type["RequestWillBeSent"],
+    )
     committed(_navigated("https://www.amazon.ca/"))
+    requested(_requested("https://www.amazon.ca/gp/sign-in"))
+    requested(_requested("https://accounts.amazon.ca/ap/signin", redirected=True))
     committed(_navigated("https://accounts.amazon.ca/ap/signin"))
     committed(_navigated("https://ads.example/", top=False))  # a child frame: ignored
     assert "accounts.amazon.ca" in hosts
     assert "ads.example" not in hosts
+
+
+async def test_a_commit_with_no_server_redirect_behind_it_joins_nothing_when_watched():
+    """Without a 3xx from the gate on record, nothing says the SERVER sent the browser."""
+    hosts = vault_site.SiteHosts("amazon.ca")
+    tab = _Tab()
+    await hosts.watch(tab)
+    committed = tab.by_type["FrameNavigated"]
+    committed(_navigated("https://www.amazon.ca/"))
+    committed(_navigated("https://accounts.amazon.ca/ap/signin"))
+    assert "accounts.amazon.ca" not in hosts
 
 
 async def test_a_poll_alone_lands_nothing_once_the_gate_is_watched():
@@ -412,7 +428,8 @@ async def test_the_chain_that_left_the_site_stays_ended_for_the_pages_after_it()
     committed(_navigated("https://accounts.medium.com/"))
     assert "accounts.medium.com" not in hosts
     committed(_navigated("https://www.medium.com/"))  # back on the gate
-    requested(_requested("https://accounts.medium.com/signin"))
+    requested(_requested("https://www.medium.com/login"))
+    requested(_requested("https://accounts.medium.com/signin", redirected=True))
     committed(_navigated("https://accounts.medium.com/signin"))
     assert "accounts.medium.com" in hosts
 
@@ -443,7 +460,8 @@ async def test_requests_that_are_not_the_top_documents_are_not_hops():
     committed(_navigated("https://medium.com/"))
     requested(_requested("https://ads.example/x.js", kind="SCRIPT"))
     requested(_requested("https://ads.example/frame", frame="CHILD"))
-    requested(_requested("https://accounts.medium.com/signin"))
+    requested(_requested("https://medium.com/login"))
+    requested(_requested("https://accounts.medium.com/signin", redirected=True))
     committed(_navigated("https://accounts.medium.com/signin"))
     assert "accounts.medium.com" in hosts
 
@@ -488,6 +506,8 @@ async def test_a_normal_redirect_whose_query_does_not_name_the_host_still_admits
 
 
 async def test_a_later_navigation_does_not_inherit_the_queries_of_an_earlier_chain():
+    """The page the redirector ended on may start a navigation of its own. That is not
+    a 3xx from the gate, so it admits nothing, whatever the earlier chain carried."""
     hosts, committed, requested, _tab = await _watched()
     committed(_navigated("https://medium.com/"))
     requested(_requested("https://medium.com/r/?url=https://accounts.medium.com"))
@@ -495,4 +515,187 @@ async def test_a_later_navigation_does_not_inherit_the_queries_of_an_earlier_cha
     requested(_requested("https://medium.com/login"))  # a new chain: starting
     requested(_requested("https://accounts.medium.com/signin", redirected=True))
     committed(_navigated("https://accounts.medium.com/signin"))
+    assert "accounts.medium.com" in hosts  # its own chain carries no address
+
+
+# ------------------------------------------------ an open redirector ON the site
+
+
+async def _refusal(hosts, url):
+    """What typing a password at ``url`` is told, with the gate as it now stands."""
+    from types import SimpleNamespace
+
+    from stealth_chrome_devtools_mcp.embedded import login_frames
+
+    async def url_in(_tab, _tree, _frame):
+        return url
+
+    class Tab:
+        async def send(self, _command):
+            return SimpleNamespace(frame=SimpleNamespace(id_="MAIN", url=url))
+
+    gate = login_frames.Gate(
+        hosts, "medium", url_in, login_flow.origin_allowed, lambda _hosts, _url: None
+    )
+    return await login_frames.type_gate(Tab(), gate, "password", None)
+
+
+async def _says_how_to_allow(hosts, host):
+    clause = await _refusal(hosts, f"https://{host}/")
+    assert f"is on {host}" in clause
+    assert f"--host {host}" in clause
+    assert "stealthy login edit medium" in clause
+
+
+REDIRECTORS = [
+    ("encoded once", "/r/?url=https%3A%2F%2Fattacker.medium.com%2F"),
+    ("encoded twice", "/r/?url=https://attacker%252emedium%252ecom"),
+    ("fully encoded twice", "/r/?url=https%253A%252F%252Fattacker%252Emedium%252Ecom"),
+    ("in the path", "/out/https://attacker.medium.com"),
+    ("a host with no scheme", "/r/?u=attacker.medium.com"),
+    ("built from a parameter", "/go?sub=attacker"),
+    ("a parameter in the fragment", "/go#attacker"),
+    ("a label encoded twice", "/go?sub=%2561ttacker"),
+]
+
+
+@pytest.mark.parametrize(
+    "redirector", [r for _, r in REDIRECTORS], ids=[n for n, _ in REDIRECTORS]
+)
+async def test_an_on_site_redirector_never_admits_the_subdomain_it_sends_to(redirector):
+    """T-22231 recheck N1 (b, c, d): however the redirector's target is spelled, a 3xx
+    whose request carries an address or names the subdomain does not admit it, and
+    typing there is refused naming the host and the command that allows it."""
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested(f"https://medium.com{redirector}"))
+    requested(_requested("https://attacker.medium.com/", redirected=True))
+    committed(_navigated("https://attacker.medium.com/"))
+    assert "attacker.medium.com" not in hosts
+    assert list(hosts) == ["medium.com", "www.medium.com"]
+    await _says_how_to_allow(hosts, "attacker.medium.com")
+
+
+async def test_a_client_side_redirector_never_admits_the_subdomain_it_sends_to():
+    """N1 (a): ``medium.com/r/?url=...`` commits as a page; its script or a meta
+    refresh then begins a NEW navigation. A navigation the page started is not a
+    server redirect, whatever its address."""
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://medium.com/r/?url=https://attacker.medium.com"))
+    committed(_navigated("https://medium.com/r/"))
+    requested(_requested("https://attacker.medium.com/"))  # starting: no 3xx
+    committed(_navigated("https://attacker.medium.com/"))
+    assert "attacker.medium.com" not in hosts
+    await _says_how_to_allow(hosts, "attacker.medium.com")
+
+
+async def test_a_link_the_page_started_to_a_subdomain_admits_nothing_even_when_clean():
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://accounts.medium.com/signin"))  # no redirectResponse
+    committed(_navigated("https://accounts.medium.com/signin"))
+    assert "accounts.medium.com" not in hosts
+
+
+async def test_a_plain_redirect_from_login_to_accounts_still_admits_it():
+    """The control: nothing the 3xx's request carries is an address or the label."""
+    hosts, committed, requested, _tab = await _watched()
+    committed(_navigated("https://medium.com/"))
+    requested(_requested("https://medium.com/login"))
+    requested(_requested("https://accounts.medium.com/signin", redirected=True))
+    committed(_navigated("https://accounts.medium.com/signin"))
     assert "accounts.medium.com" in hosts
+    assert login_flow.origin_allowed("https://accounts.medium.com/signin", hosts)
+
+
+async def test_the_sites_own_base_and_www_hosts_need_no_redirect_to_be_on_the_gate():
+    """Amazon-style: ``www.amazon.ca`` -> ``amazon.ca/ap/signin``, the first request
+    carrying an address of the site itself. Both are gate hosts from the start."""
+    hosts = vault_site.SiteHosts("amazon.ca")
+    tab = _Tab()
+    await hosts.watch(tab)
+    committed = tab.by_type["FrameNavigated"]
+    requested = tab.by_type["RequestWillBeSent"]
+    back = "https%3A%2F%2Fwww.amazon.ca%2F"
+    requested(_requested(f"https://www.amazon.ca/gp/sign-in?return={back}"))
+    requested(_requested("https://amazon.ca/ap/signin", redirected=True))
+    committed(_navigated("https://amazon.ca/ap/signin"))
+    assert list(hosts) == ["amazon.ca", "www.amazon.ca"]
+    assert login_flow.origin_allowed("https://amazon.ca/ap/signin", hosts)
+    assert login_flow.origin_allowed("https://www.amazon.ca/ap/signin", hosts)
+
+
+def test_a_host_the_person_named_with_host_is_always_allowed():
+    """An entry with a sign-in URL keeps its exact host list: no redirector is involved."""
+    entry = password_entry(hosts=["accounts.medium.com", "attacker.medium.com"])
+    hosts = vault_site.hosts_of(entry)
+    assert not isinstance(hosts, vault_site.SiteHosts)
+    assert login_flow.origin_allowed("https://attacker.medium.com/x", hosts)
+
+
+# ------------------------------------------------ whole names, never substrings (N5)
+
+
+@pytest.mark.parametrize(
+    ("carried", "named"),
+    [
+        ("/?ref=myaccount#", False),
+        ("/?ref=notaccount.example.org#", False),
+        ("/?sub=account#", True),
+        ("/go/account/x?#", True),
+        ("/?next=/account#", True),
+        ("/a-account?#", False),
+        (None, True),  # words that cannot be read are not trusted
+    ],
+)
+def test_a_host_is_named_by_a_whole_label_not_by_a_substring(carried, named):
+    assert vault_site._names(carried, "account.example.com", "example.com") is named
+
+
+@pytest.mark.parametrize(
+    ("carried", "shaped"),
+    [
+        ("/r/?url=https://x#", True),
+        ("/r/?u=attacker.example.com#", True),
+        ("/r/?u=example.com#", True),
+        ("/?x=myaccount.example.com#", True),
+        ("/?x=evil-example.com#", False),
+        ("/?x=example.community#", False),
+        ("/login?next=/me#", False),
+        (None, True),
+    ],
+)
+def test_a_request_is_url_shaped_when_it_holds_a_scheme_or_a_name_of_the_site(
+    carried, shaped
+):
+    assert vault_site._url_shaped(carried, "example.com") is shaped
+
+
+async def test_a_label_inside_a_longer_word_does_not_stop_the_redirect_admitting_it():
+    hosts = vault_site.SiteHosts("example.com")
+    tab = _Tab()
+    await hosts.watch(tab)
+    committed = tab.by_type["FrameNavigated"]
+    requested = tab.by_type["RequestWillBeSent"]
+    committed(_navigated("https://example.com/"))
+    requested(_requested("https://example.com/signin?ref=myaccount"))
+    requested(_requested("https://account.example.com/", redirected=True))
+    committed(_navigated("https://account.example.com/"))
+    assert "account.example.com" in hosts
+
+
+async def test_an_sso_start_that_carries_the_idp_is_refused_and_says_how_to_allow_it():
+    """Fail closed by design: the idp is an address in the request, so the subdomain
+    the server then sends the browser to does not join. The refusal names it."""
+    hosts = vault_site.SiteHosts("example.com")
+    tab = _Tab()
+    await hosts.watch(tab)
+    committed = tab.by_type["FrameNavigated"]
+    requested = tab.by_type["RequestWillBeSent"]
+    committed(_navigated("https://example.com/"))
+    requested(_requested("https://example.com/sso?idp=https://login.example.com"))
+    requested(_requested("https://login.example.com/start", redirected=True))
+    committed(_navigated("https://login.example.com/start"))
+    assert "login.example.com" not in hosts
+    await _says_how_to_allow(hosts, "login.example.com")

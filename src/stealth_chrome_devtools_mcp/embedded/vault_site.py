@@ -11,18 +11,22 @@ backend to decide where a password may go.
 * an entry WITH a ``login_url`` is unchanged: the hosts it stores, an exact match;
 * an entry WITHOUT one starts with ``{site, www.site}`` (:class:`SiteHosts`) and
   nothing else, ``https`` and the default port only. A host joins it only by
-  :meth:`SiteHosts.land`: the TOP frame arrived there, from a page already on the gate
-  (a server redirect, or the page's own navigation), and the host is the site or a
-  subdomain of it on a dot boundary. In a login that is read from the browser's own
-  committed navigations (:meth:`SiteHosts.watch`, ``Page.frameNavigated``), every one
-  in order: a page that was off the gate between two polls still ends the chain. So
-  does a redirect hop that never commits (``Network.requestWillBeSent`` for the top
-  document, with its ``redirectResponse``): ``medium.com`` -> ``/r/?url=evil.example``
-  -> 302 -> ``attacker.medium.com`` passes through a host that is not the site, and the
-  subdomain it ends on does not join.
+  :meth:`SiteHosts.land`: the TOP frame arrived there, from a page already on the gate,
+  and the host is a subdomain of the site on a dot boundary. In a login that is read
+  from the browser's own requests and committed navigations (:meth:`SiteHosts.watch`),
+  one more thing is required of a subdomain: the SERVER sent the browser there, by a
+  3xx (a ``Network.requestWillBeSent`` for the top document with its
+  ``redirectResponse``) from a gate host, and nothing the redirecting request carries
+  looks like an address (:func:`_url_shaped`) or names the subdomain (:func:`_names`).
+  A page's own navigation (a link, a script, a meta refresh) never adds a subdomain,
+  nor does a redirect that left the site on the way: ``attacker.medium.com`` is a
+  subdomain of ``medium.com`` that someone else owns, and an open redirector ON the
+  site (``/r/?url=...``, ``/out/https://...``, ``/go?sub=attacker``) will send the
+  browser to it however the target is spelled. A host that is refused is typed on only
+  when a person allows it (``stealthy login edit LABEL --host HOST``), which the
+  refusal says.
   A link's target, scraped from a page, never adds
-  one: ``attacker.medium.com`` is a subdomain of ``medium.com`` that someone else owns.
-  ``evilamazon.ca`` and ``amazon.ca.evil.com`` are never the site.
+  one. ``evilamazon.ca`` and ``amazon.ca.evil.com`` are never the site.
 
 **Why some sites are refused.** Every name directly under a *public suffix* (``co.uk``,
 ``github.io``) belongs to a different owner, so a site that IS one would let a
@@ -105,6 +109,47 @@ def _https_host(url: str) -> str | None:
     return parts.hostname
 
 
+_DECODE_ROUNDS = 5
+
+
+def _carried(url: str) -> str | None:
+    """What a request's own words are: its path, query and fragment, lower-cased and
+    percent-decoded until they stop changing (``%252e`` is ``%2e`` is ``.``), or
+    ``None`` when they are still changing after :data:`_DECODE_ROUNDS` rounds."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    text = f"{parts.path}?{parts.query}#{parts.fragment}".lower()
+    for _ in range(_DECODE_ROUNDS):
+        decoded = urllib.parse.unquote(text)
+        if decoded == text:
+            return text
+        text = decoded
+    return text if urllib.parse.unquote(text) == text else None
+
+
+def _word(word: str) -> re.Pattern[str]:
+    """*word* as a whole name: not inside a longer one (``account`` is not in
+    ``myaccount``), though a dot or any other separator may stand beside it."""
+    return re.compile(rf"(?<![a-z0-9-]){re.escape(word)}(?![a-z0-9-])")
+
+
+def _url_shaped(carried: str | None, site: str) -> bool:
+    """Whether a request's own words hold an address: a ``://``, or a host name of the
+    site (the site itself or a name under it). A request that cannot be read is."""
+    return carried is None or "://" in carried or bool(_word(site).search(carried))
+
+
+def _names(carried: str | None, host: str, site: str) -> bool:
+    """Whether a request's own words name *host*, a subdomain of *site*, by any label
+    left of the site (``/go?sub=attacker`` names ``attacker.medium.com``)."""
+    if carried is None:
+        return True
+    labels = host.removesuffix("." + site).split(".")
+    return any(_word(label).search(carried) for label in labels)
+
+
 class SiteHosts(list[str]):
     """``[site, www.site]`` that grows only by :meth:`land` (``host in hosts``).
 
@@ -120,8 +165,11 @@ class SiteHosts(list[str]):
         self._from_gate = True
         self._committed = False
         self._left = False  # a hop of the navigation under way was off the site
-        # the queries of the hops of this chain so far, as written and decoded once
-        self._asked: list[str] = []
+        # the chain under way: what each request carried, where the last one was, and
+        # the subdomains a server redirect from the gate cleanly reached
+        self._carried: list[str | None] = []
+        self._last: str | None = None
+        self._reached: set[str] = set()
 
     async def watch(self, tab: Tab) -> None:
         """Take every committed navigation of ``tab``'s top frame, in order, as the
@@ -141,8 +189,10 @@ class SiteHosts(list[str]):
         ) -> None:
             document = event.type_ == cdp.network.ResourceType.DOCUMENT
             if document and str(event.frame_id) == str(tab.target.target_id):
+                fragment = getattr(event.request, "url_fragment", None) or ""
                 self.hop(
-                    str(event.request.url), starting=event.redirect_response is None
+                    str(event.request.url) + fragment,
+                    starting=event.redirect_response is None,
                 )
 
         tab.add_handler(cdp.page.FrameNavigated, committed)
@@ -153,25 +203,32 @@ class SiteHosts(list[str]):
 
     def hop(self, url: str, *, starting: bool) -> None:
         """One request of the top document's navigation, a redirect hop included
-        (``starting``: the first of a chain). A hop that is neither on the gate nor on
-        the site (an open redirector's target, a page that is not https) ends the
-        chain: nothing the chain commits to joins the gate. So does a hop to a host that
-        an earlier hop's query string NAMES (an on-site open redirector:
-        ``/r/?url=https://attacker.medium.com``), whichever way it is written."""
+        (``starting``: the first of a chain, which the page or the login began, with no
+        3xx before it). A hop that is neither on the gate nor on the site (an open
+        redirector's target, a page that is not https) ends the chain: nothing it
+        commits to joins the gate. A subdomain the gate does not hold is *reached* only
+        by a 3xx from a request on the gate (or on a subdomain so reached) when no
+        request of the chain so far carries an address or names it (:func:`_url_shaped`,
+        :func:`_names`), and only a subdomain reached joins at :meth:`land`; a chain the
+        page started never reaches one."""
         if starting:
             self._left = False
-            self._asked.clear()
+            self._carried.clear()
+            self._reached.clear()
+            self._last = None
         host = _https_host(url)
-        off_site = host is None or not (host in self or host_in_site(host, self.site))
-        named = (
-            host is not None
-            and host not in self
-            and any(host in asked for asked in self._asked)
-        )
-        if off_site or named:
+        if host is None or not (host in self or host_in_site(host, self.site)):
             self._left = True
-        query = urllib.parse.urlsplit(url).query
-        self._asked += [query.lower(), urllib.parse.unquote(query).lower()]
+        elif host not in self:
+            trusted = self._last in self or self._last in self._reached
+            named = any(_names(words, host, self.site) for words in self._carried)
+            shaped = any(_url_shaped(words, self.site) for words in self._carried)
+            if starting or not trusted or named or shaped:
+                self._left = True
+            else:
+                self._reached.add(host)
+        self._carried.append(_carried(url))
+        self._last = host
 
     def land(self, url: str, *, committed: bool = False) -> None:
         """Say where the sealed tab's TOP frame now is. Its host joins the gate when
@@ -195,6 +252,7 @@ class SiteHosts(list[str]):
             and self._from_gate
             and not left
             and host_in_site(host, self.site)
+            and (host in self._reached or not self._committed)
         ):
             self.append(host)
             return
