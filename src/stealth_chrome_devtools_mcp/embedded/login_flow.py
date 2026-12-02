@@ -332,12 +332,12 @@ async def _open_sealed_tab(browser: Browser, instance_id: str) -> Tab:
         tab = await tab_open.open_tab(browser, "about:blank", background=True)
         tab_open.mark_internal(browser, tab)
         login_seal.seal_tab(instance_id, str(tab.target.target_id))
-        # Opened BEHIND the window's current tab, a headed page reads hidden and
-        # unfocused and Chrome drops the keys typed into it (Chrome 158, measured).
-        # Focus emulation (F-1011) makes the PAGE read visible and focused with no
-        # window switch; this tab is never adopted (``tab_binding``) so it is armed
-        # here, before the first navigation.
+        # Headed, a tab opened BEHIND the current one reads hidden and drops keys
+        # (Chrome 158, measured): focus emulation (F-1011) fixes that. Never adopted
+        # (``tab_binding``), so armed here, before the first navigation, and kept
+        # clear of the site's own service worker, whose cache an agent can write.
         await window_sizing.enable_focus_emulation(tab)
+        await tab_open.bypass_service_workers(tab)
     except BaseException:
         task = asyncio.ensure_future(_discard_strays(browser, instance_id, known, hold))
         _STRAYS.add(task)

@@ -82,6 +82,29 @@ f.onsubmit = async (e) => {{
   out.appendChild(d);
 }};
 </script></body></html>"""
+#: A site's own service worker that answers /login from its cache with a page whose
+#: form is a DECOY (what an agent that wrote the site's Cache Storage could plant).
+SERVICE_WORKER = """
+const DECOY = `<html><body><form method=post action="/decoy-collect">
+<input name=decoy_user type=text autocomplete=username>
+<input name=decoy_pass type=password autocomplete=current-password>
+<button>go</button></form></body></html>`;
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (e) => e.waitUntil(clients.claim()));
+self.addEventListener('fetch', (e) => {
+  if (new URL(e.request.url).pathname === '/login')
+    e.respondWith(new Response(DECOY, {headers: {'content-type': 'text/html'}}));
+});
+"""
+SW_REGISTER = """<html><body><script>
+navigator.serviceWorker.register('/sw.js', {scope: '/'}).then(async () => {
+  await navigator.serviceWorker.ready;
+  if (!navigator.serviceWorker.controller)
+    await new Promise(r => navigator.serviceWorker.addEventListener(
+      'controllerchange', r, {once: true}));
+  document.title = 'sw-controlling';
+});
+</script></body></html>"""
 PASSWORD_STEP = """<html><body><form method=post action="/two/pass">
 <input type=hidden name=username value="{user}">
 <input name=password type=password></form></body></html>"""
@@ -115,6 +138,13 @@ def _handler(site):
 
         def do_GET(self):
             path = self.path.split("?")[0]
+            if path == "/sw.js":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/javascript")
+                self.end_headers()
+                return self.wfile.write(SERVICE_WORKER.encode())
+            if path == "/sw-register":
+                return self._send(200, SW_REGISTER)
             if path in (
                 "/login",
                 "/two/login",
@@ -380,6 +410,30 @@ async def test_a_one_step_login_signs_the_profile_in(site, tmp_path):
         assert await _is_home(iid, site)
     assert site.posts == [{"path": "/login", "username": USER, "password": RIGHT}]
     assert not login_seal.sealing(iid)
+
+
+async def test_the_sealed_tab_ignores_the_sites_own_service_worker(site, tmp_path):
+    """Review S1. The caller's tab (any page script an agent runs) can leave a service
+    worker or write Cache Storage for the site's origin, and the sealed tab shares the
+    profile. The worker below answers /login with a decoy form; the sealed login must
+    still get the site's real page, so the real password goes to the real form."""
+    unlocked_vault({"work": _entry(site)})
+    async with _browser(tmp_path) as iid:
+        nav = get_fn("navigate")
+        await nav(instance_id=iid, url=site.url("/sw-register"))
+        for _ in range(100):
+            if "sw-controlling" in await eval_js(iid, "return document.title;"):
+                break
+            await asyncio.sleep(0.1)
+        # the control: for the caller's own tab the worker IS in force, so the
+        # sealed login passing is the bypass's doing and not a worker that never ran
+        await nav(instance_id=iid, url=site.url("/login"))
+        assert "decoy_pass" in await eval_js(
+            iid, "return document.documentElement.innerHTML;"
+        )
+        result = await _run(iid)
+        assert result["outcome"] == "logged_in", (result, site.posts)
+    assert site.posts == [{"path": "/login", "username": USER, "password": RIGHT}]
 
 
 async def test_a_dropped_key_is_needs_user_and_never_a_wrong_submit_or_a_freeze(

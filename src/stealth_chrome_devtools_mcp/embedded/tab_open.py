@@ -141,6 +141,19 @@ def mark_internal(browser: Browser, tab: Tab) -> None:
     _state(browser).internal.add(str(tab.target.target_id))
 
 
+async def bypass_service_workers(tab: Tab) -> None:
+    """Make *tab* ignore every service worker (``Network.setBypassServiceWorker``).
+
+    An agent that can run script on a site can write that site's Cache Storage from
+    its own tab, and the site's own service worker would then serve that page or script
+    to the sealed login tab, which shares the profile. Not best effort: a tab that
+    cannot be isolated raises, and the login that asked for it does not run. The
+    bypass only takes hold once the tab's Network domain is enabled (measured: without
+    ``Network.enable`` the worker still answered)."""
+    await tab.send(cdp.network.enable())
+    await tab.send(cdp.network.set_bypass_service_worker(True))
+
+
 def visible_tabs(browser: Browser, excluding: str | None = None) -> list[Tab]:
     """``browser.tabs`` without the backend's own (:func:`mark_internal`) and
     without the target *excluding*: the tabs a caller's stored tab may fall back to
