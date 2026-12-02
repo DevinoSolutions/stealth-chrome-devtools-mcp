@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.71
 
 ### `stealthy vault add amazon.ca`: a login by its site (T-22231)
 
