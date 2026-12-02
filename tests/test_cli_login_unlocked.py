@@ -490,3 +490,25 @@ def test_the_dim_note_is_dim_on_a_terminal(term, fleet, monkeypatch):
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     assert add(term) == 0
     assert f"\x1b[2m{NOTE}\x1b[0m\n" in term.out
+
+
+def test_a_backend_that_names_no_vault_is_not_the_one_for_a_cli_that_has_none(fleet):
+    """N8: ``None == None`` made a CLI with no readable vault file take an old backend
+    that sends no ``vault`` for the one holding ITS vault, and hand it an add."""
+    assert vault_store.vault_id() is None  # no file yet: this CLI has no id
+    fleet.status[1] = {"unlocked": True, "exists": True}  # and no "vault" key
+    assert cli_login_fleet.unlocked_backend() is None
+
+
+def test_a_backend_that_names_this_vault_is_taken_and_one_that_names_another_is_not(
+    fleet,
+):
+    unlocked_vault()
+    mine = vault_store.vault_id()
+    assert mine is not None
+    fleet.status[1] = {"unlocked": True, "exists": True, "vault": mine}
+    assert cli_login_fleet.unlocked_backend() == fleet.entries[0]
+    fleet.status[1] = {"unlocked": True, "exists": True, "vault": "0" * 16}
+    assert cli_login_fleet.unlocked_backend() is None
+    fleet.status[1] = {"unlocked": True, "exists": True}  # an older backend
+    assert cli_login_fleet.unlocked_backend() is None
