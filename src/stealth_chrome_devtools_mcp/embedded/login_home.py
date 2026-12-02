@@ -87,7 +87,11 @@ async def seen(tab: Tab, hosts: list[str], url: str) -> str:
             "login_home", "seen", f"no hint page: {type(error).__name__}"
         )
         return ""
-    return clean(url) if login_form.has_sign_out(records) else ""
+    return (
+        clean(url)
+        if login_form.has_sign_out(records, lambda link: origin_allowed(link, hosts))
+        else ""
+    )
 
 
 def advice(detail: str, label: str, home: str, suggested: str) -> str:

@@ -1111,5 +1111,37 @@ def test_a_switch_accounts_link_to_sign_in_is_an_offer_only_on_a_page_with_no_si
     assert login_form.offers_sign_in([switch, link("Sign Out")]) is False
 
 
+def _on_the_site(href: str) -> bool:
+    return login_flow.origin_allowed(href, ["example.com"])
+
+
+def test_words_in_a_comment_about_logging_out_do_not_make_a_signed_in_page():
+    """N9: "log out" in content (a comment's link to another site, a sentence on a
+    clickable row) was a sign-out control, which suppressed every href-only sign-in
+    offer: the page below is signed OUT, its only way in an icon-only /login link."""
+    comment_link = link("log out", "https://forum.example.org/how-to-log-out")
+    comment_row = link("I could not log out of my account on my phone, help")
+    icon_only = link("", "https://example.com/login")
+    page = [comment_link, comment_row, icon_only]
+    assert login_form.has_sign_out(page, _on_the_site) is False
+    assert login_form.offers_sign_in(page, _on_the_site) is True
+
+
+def test_a_sign_out_control_is_a_short_label_or_a_logout_path_on_the_sites_hosts():
+    assert login_form.has_sign_out([link("Log out")], _on_the_site) is True
+    assert login_form.has_sign_out([link("", None, label="Sign out")], _on_the_site)
+    assert login_form.has_sign_out(
+        [link("", "https://example.com/account/logout")], _on_the_site
+    )
+    assert login_form.has_sign_out(
+        [link("", "https://example.com/gp/sign-out.html")], _on_the_site
+    )
+    elsewhere = link("Log out", "https://forum.example.org/logout")
+    assert login_form.has_sign_out([elsewhere], _on_the_site) is False
+    assert login_form.has_sign_out([elsewhere]) is True  # no gate given: not asked
+    query_only = link("", "https://example.com/home?next=/logout")
+    assert login_form.has_sign_out([query_only], _on_the_site) is False
+
+
 def test_nothing_to_press_offers_nothing():
     assert login_form.offers_sign_in([]) is False

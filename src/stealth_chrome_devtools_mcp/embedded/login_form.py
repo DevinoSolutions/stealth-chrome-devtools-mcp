@@ -50,6 +50,7 @@ import asyncio
 import contextlib
 import json
 import re
+import urllib.parse
 from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 from nodriver import cdp
@@ -785,7 +786,9 @@ def _score(record: dict[str, object]) -> int:
     return score
 
 
-def offers_sign_in(records: list[dict[str, object]]) -> bool:
+def offers_sign_in(
+    records: list[dict[str, object]], allowed: Callable[[str], bool] | None = None
+) -> bool:
     """Whether any control of the page says "sign in" (:func:`link_records`): the
     question after a sign-in, where only a page that offers none may count as signed
     in. Wider than :func:`rank_links` on purpose, which leaves out "sign in with
@@ -793,9 +796,10 @@ def offers_sign_in(records: list[dict[str, object]]) -> bool:
     page too): here a "sign in" in ANY wording, with any target, is an offer; only
     a sign-out control is not. A control counts by where it leads too, whatever
     its words say ("ログイン" -> /login), unless the page has a sign-out control
-    (a signed-in page: its "Switch Accounts" -> /ap/signin is not a way in)."""
+    (:func:`has_sign_out`, given ``allowed``): a signed-in page, whose "Switch
+    Accounts" -> /ap/signin is not a way in."""
     rows = _rows(records)
-    signed_in = has_sign_out(records)
+    signed_in = has_sign_out(records, allowed)
     for words, href in rows:
         if _SIGN_IN.search(words) and not _SIGNING_OUT.search(words):
             return True
@@ -814,9 +818,37 @@ def _rows(records: list[dict[str, object]]) -> list[tuple[str, str]]:
     ]
 
 
-def has_sign_out(records: list[dict[str, object]]) -> bool:
-    """Whether any control of the page signs out: the mark of a signed-in page."""
-    return any(_SIGNING_OUT.search(f"{words} {href}") for words, href in _rows(records))
+#: A sign-out CONTROL names itself in a few words; a sentence that mentions logging out
+#: is content (a comment, an article), whoever made it a link.
+_CONTROL_WORDS = 32
+_LOGOUT_PATH = re.compile(
+    r"/(sign[-_]?out|log[-_]?out|logoff|d[ée]connexion|signoff)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _signs_out(
+    record: dict[str, object], allowed: Callable[[str], bool] | None
+) -> bool:
+    href = str(record.get("href") or "")
+    if href and allowed is not None and not allowed(href):
+        return False  # a link to somewhere else is not THIS site's way out
+    if href and _LOGOUT_PATH.search(urllib.parse.urlsplit(href).path):
+        return True
+    return any(
+        len(words) <= _CONTROL_WORDS and _SIGNING_OUT.search(words)
+        for words in (str(record.get(f) or "") for f in ("text", "label", "title"))
+    )
+
+
+def has_sign_out(
+    records: list[dict[str, object]], allowed: Callable[[str], bool] | None = None
+) -> bool:
+    """Whether the page has a sign-out control, the mark of a signed-in page: a link or
+    a button that says so in a few words, or an anchor to a logout path. Words in a
+    longer text are content (a comment saying "log out" is not one), and an anchor
+    must lead where ``allowed`` (the login's own hosts) says, when it is given."""
+    return any(_signs_out(record, allowed) for record in records)
 
 
 def rank_links(

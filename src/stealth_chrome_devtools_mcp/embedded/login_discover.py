@@ -274,7 +274,9 @@ async def signed_in(ops: Ops, home: str) -> str | None:
         records = await login_form.link_records(ops.tab)
         if (await ops.main())[0] != url:  # changed under the read: read it again
             clean_since = None
-        elif _kind(state, 0) == "form" or login_form.offers_sign_in(records):
+        elif _kind(state, 0) == "form" or login_form.offers_sign_in(
+            records, ops.allowed
+        ):
             return "the site's home page still offers to sign in"
         elif not records:
             clean_since = None  # nothing drawn yet, or a page with no controls
