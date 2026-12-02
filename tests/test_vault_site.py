@@ -641,47 +641,102 @@ def test_a_host_the_person_named_with_host_is_always_allowed():
 @pytest.mark.parametrize(
     ("url", "named"),
     [
-        ("https://x.example/go?ref=myaccount", False),
-        ("https://x.example/go?ref=notaccount.example.org", False),
-        ("https://x.example/go?sub=account", True),
-        ("https://x.example/go#sub=account", True),
-        ("https://x.example/go?next=/account", True),
-        ("https://x.example/go?a=1&sub=%2561ccount", True),
-        ("https://x.example/go?account", True),  # a piece with no "=" is a value
-        ("https://x.example/go?x=a-account", False),
+        ("https://x.example/go?ref=mypartner", False),
+        ("https://x.example/go?ref=notpartner.example.org", False),
+        ("https://x.example/go?sub=partner", True),
+        ("https://x.example/go#sub=partner", True),
+        ("https://x.example/go?next=/partner", True),
+        ("https://x.example/go?a=1&sub=%2570artner", True),
+        ("https://x.example/go?partner", True),  # a piece with no "=" is a value
+        ("https://x.example/go?x=a-partner", False),
         # the key and the path are the site's own words, not a value
-        ("https://x.example/go?account=1", False),
-        ("https://x.example/account/signin", False),
-        ("https://x.example/go/account/x", False),
+        ("https://x.example/go?partner=1", False),
+        ("https://x.example/partner/signin", False),
+        ("https://x.example/go/partner/x", False),
     ],
 )
 def test_a_host_is_named_by_a_whole_label_in_a_parameter_value_only(url, named):
     values = vault_site._values(url)
-    assert vault_site._names(values, "account.example.com", "example.com") is named
+    assert vault_site._names(values, "partner.example.com", "example.com") is named
+
+
+@pytest.mark.parametrize(
+    "label", ["login", "signin", "accounts", "account", "auth", "id", "sso", "secure"]
+)
+def test_a_reserved_sign_in_label_or_a_short_one_is_never_a_name(label):
+    values = vault_site._values(f"https://x.example/login?mode={label}")
+    assert vault_site._names(values, f"{label}.example.com", "example.com") is False
+    short = vault_site._values("https://x.example/?size=m")
+    assert vault_site._names(short, "m.example.com", "example.com") is False
+    assert vault_site._names("abc", "abc.example.com", "example.com") is True
 
 
 def test_words_that_cannot_be_decoded_name_every_host():
-    assert vault_site._names(None, "account.example.com", "example.com") is True
+    assert vault_site._names(None, "partner.example.com", "example.com") is True
     assert vault_site._values("https://x.example/?a=%" + "25" * 7 + "41") is None
+
+
+GATE = ["example.com", "www.example.com"]
 
 
 @pytest.mark.parametrize(
     ("carried", "shaped"),
     [
         ("/r/?url=https://x#", True),
+        ("/r/?url=https://attacker.example.com/#", True),
+        ("/r/?url=https://example.com@attacker.example.com/#", True),
+        ("/r/?url=https://attacker.example.com\\@example.com/#", True),
+        ("/r/?url=https://[::1#", True),  # an address that cannot be parsed
         ("/r/?u=attacker.example.com#", True),
-        ("/r/?u=example.com#", True),
+        ("/r/?u=//attacker.example.com#", True),
         ("/?x=myaccount.example.com#", True),
+        # an address of the gate's own, or a bare site name, is nobody else's
+        ("/login?return_to=https://example.com/dash#", False),
+        ("/signin?continue=https://www.example.com/#", False),
+        ("/login?login_hint=a@example.com#", False),
+        ("/r/?u=example.com#", False),
+        ("/r/?u=www.example.com#", False),
         ("/?x=evil-example.com#", False),
         ("/?x=example.community#", False),
         ("/login?next=/me#", False),
         (None, True),
     ],
 )
-def test_a_request_is_url_shaped_when_it_holds_a_scheme_or_a_name_of_the_site(
+def test_a_request_is_url_shaped_when_it_holds_an_address_that_is_not_the_gates(
     carried, shaped
 ):
-    assert vault_site._url_shaped(carried, "example.com") is shaped
+    assert vault_site._url_shaped(carried, "example.com", GATE) is shaped
+
+
+def test_an_address_of_a_subdomain_already_on_the_gate_is_not_url_shaped():
+    gate = [*GATE, "auth.example.com"]
+    carried = "/r/?url=https://auth.example.com/#"
+    assert vault_site._url_shaped(carried, "example.com", GATE) is True
+    assert vault_site._url_shaped(carried, "example.com", gate) is False
+
+
+@pytest.mark.parametrize(
+    ("start", "target"),
+    [
+        ("/login?return_to=https%3A%2F%2Fexample.com%2Fdash", "auth.example.com"),
+        ("/signin?continue=https://www.example.com/", "accounts.example.com"),
+        ("/login?login_hint=a%40example.com", "id.example.com"),
+        ("/login?mode=login", "login.example.com"),
+        ("/?size=m", "m.example.com"),
+    ],
+)
+async def test_the_common_sso_redirects_to_a_subdomain_are_admitted(start, target):
+    """NF2: each carries a value that looked like a host or a label to the first rule."""
+    hosts = vault_site.SiteHosts("example.com")
+    tab = _Tab()
+    await hosts.watch(tab)
+    committed = tab.by_type["FrameNavigated"]
+    requested = tab.by_type["RequestWillBeSent"]
+    committed(_navigated("https://example.com/"))
+    requested(_requested(f"https://example.com{start}"))
+    requested(_requested(f"https://{target}/signin", redirected=True))
+    committed(_navigated(f"https://{target}/signin"))
+    assert target in hosts
 
 
 async def test_a_label_inside_a_longer_word_does_not_stop_the_redirect_admitting_it():
