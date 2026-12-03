@@ -264,10 +264,11 @@ async def opened(
     # T-23694: the token is sent to a listener that proved itself and to no other
     # (``http_client``'s auth looks the answer up), so the proof is made here, before
     # the first request, and a stranger on the port is refused with its sentence.
-    if refusal := await backend_trust.avouch(
+    proved = await backend_trust.avouch(
         url, f"the backend on port {urlsplit(url).port}"
-    ):
-        raise backend_trust.UntrustedBackendError(refusal)
+    )
+    if isinstance(proved, str):
+        raise backend_trust.UntrustedBackendError(proved)
     async with (
         http_client(budget_seconds) as client,
         streamable_http_client(url, http_client=client, terminate_on_close=True) as (

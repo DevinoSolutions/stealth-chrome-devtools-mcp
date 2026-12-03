@@ -1195,7 +1195,7 @@ def test_no_backend_client_sends_anything_through_an_environment_proxy(
         monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.port}")
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.delenv(name, raising=False)
-    assert backend_trust.vouch_url(backend.url) is None
+    assert isinstance(backend_trust.vouch_url(backend.url), backend_trust.Ticket)
     backend_probe.probe(backend.url, 2.0)
     beat = backend_probe.Heartbeat(backend.url)
     try:
@@ -1284,3 +1284,137 @@ def test_the_stdio_proxy_answers_a_call_with_the_refusal_and_sends_no_token(
     assert "nothing was sent to it" in message and "`stealthy restart`" in message
     assert f"port {squatter.port}" in message
     assert squatter.tokens == []
+
+
+# ------------------------------ a grant belongs to the request that proved the listener
+
+
+def _an_old_backend_the_os_cannot_name(listeners, monkeypatch):
+    """A 2.1.71 backend (no pid in its proof) on a machine that answers nothing (macOS,
+    an account that is not root): the one case where the proof is good for one use."""
+    _os_cannot_say(monkeypatch)
+    return listeners(Backend(pid=False))
+
+
+def test_a_grant_that_is_not_spent_does_not_go_to_the_next_listener(
+    listeners, monkeypatch, tmp_path
+):
+    """The proof made for one use, never used (the request that asked was dropped), and
+    the backend gone: a stranger that binds the port next must not collect the token on
+    the strength of it. The reviewer's run: 11 requests, 1 carrying the token."""
+    from stealth_chrome_devtools_mcp.embedded import backend_trust
+
+    old = _an_old_backend_the_os_cannot_name(listeners, monkeypatch)
+    assert not isinstance(backend_trust.vouch_url(old.url), str)  # it proved itself
+    old.close()
+    with _squatter_process(old.port, tmp_path) as tokens:
+        assert backend_trust.token_headers(old.url) == {}
+        _clients(old.url)
+        assert tokens() == []
+
+
+def test_a_proof_cancelled_before_its_request_leaves_no_grant(
+    listeners, monkeypatch, tmp_path
+):
+    """A cancellation that lands between the proof and the request it was for, on the
+    async client: the ticket is dropped with the cancelled call, so the next request on
+    that port (a stranger's by now) is proved again and gets no token."""
+    from stealth_chrome_devtools_mcp.embedded import backend_trust
+
+    old = _an_old_backend_the_os_cannot_name(listeners, monkeypatch)
+    real = backend_trust.avouch
+
+    async def cancelled_right_after_the_proof(*args, **kwargs):
+        await real(*args, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(backend_trust, "avouch", cancelled_right_after_the_proof)
+
+    async def cancelled_request() -> None:
+        flow = backend_trust.bearer_auth().async_auth_flow(
+            httpx.Request("POST", old.url)
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await flow.__anext__()
+
+    asyncio.run(cancelled_request())
+    monkeypatch.setattr(
+        backend_trust, "avouch", real
+    )  # only that one call was cancelled
+    old.close()
+    with _squatter_process(old.port, tmp_path) as tokens:
+        assert backend_trust.token_headers(old.url) == {}
+        _clients(old.url)
+        assert tokens() == []
+
+
+def test_a_ticket_carries_the_token_once_and_only_for_its_own_caller(
+    listeners, monkeypatch
+):
+    from stealth_chrome_devtools_mcp.embedded import backend_trust
+
+    old = _an_old_backend_the_os_cannot_name(listeners, monkeypatch)
+    ticket = backend_trust.vouch_url(old.url)
+    assert isinstance(ticket, backend_trust.Ticket)
+    assert backend_trust.token_headers(old.url) == {}  # not handed out to anyone else
+    assert backend_trust.token_headers(old.url, ticket)  # the request it was for
+    assert backend_trust.token_headers(old.url, ticket) == {}  # spent
+    assert backend_trust.token_headers(old.url, "a sentence") == {}
+
+
+# ------------------------- the refusal grace neither sends a token nor hides a squatter
+
+
+def test_a_persistent_squatter_is_named_to_the_user_after_the_grace_and_got_no_token(
+    listeners, caplog
+):
+    """The grace waits for a backend that is still replacing its predecessor; it must
+    not swallow a real squatter's sentence. After the grace the poll ends False, the
+    proof's own sentence (with the port and the cure) is logged at ERROR, and no
+    request the squatter saw, during the grace or after it, carried the token."""
+    import logging
+
+    squatter = _squatter(listeners, "a proof that is not ours")
+    started = time.monotonic()
+    with caplog.at_level(logging.ERROR, logger=backend_probe._logger.name):
+        ready = asyncio.run(backend_probe.await_ready(squatter.url, 30.0))
+    assert ready is False
+    assert (
+        time.monotonic() - started < 15.0
+    )  # given up on after the grace, not the deadline
+    named = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any(
+        "could not be shown to be this user's backend" in m
+        and f"port {squatter.port}" in m
+        and "`stealthy restart`" in m
+        for m in named
+    ), named
+    assert squatter.tokens == []
+    assert squatter.seen and not any(s.authorization for s in squatter.seen)
+
+
+def test_a_refusal_inside_the_grace_keeps_the_record_of_the_backend_we_launched(
+    listeners, monkeypatch
+):
+    """The listener that refused goes away and our own launched child is dead: the wait
+    must hear that at once. Treating the refusal as "someone else's backend answered"
+    dropped the launch record, and the wait then ran to its deadline."""
+    from stealth_chrome_devtools_mcp.embedded import backend_exit
+
+    stranger = listeners(lambda *_a: (404, {}, b""))
+    monkeypatch.setitem(
+        backend_exit._watched, stranger.port, backend_exit._Launch(None, None, 0)
+    )
+    monkeypatch.setitem(backend_exit._verdict, "failure", None)
+
+    async def wait() -> tuple[bool, float]:
+        started = time.monotonic()
+        poll = asyncio.ensure_future(backend_probe.await_ready(stranger.url, 60.0))
+        await asyncio.sleep(1.5)  # a few polls are refused (and the grace is 5 s)
+        await asyncio.to_thread(stranger.close)  # now nothing listens
+        return await asyncio.wait_for(poll, 12.0), time.monotonic() - started
+
+    ready, took = asyncio.run(wait())
+    assert ready is False
+    assert took < 8.0
+    assert backend_exit.latest() is not None  # and the client can say why

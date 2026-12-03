@@ -347,13 +347,14 @@ def cmd_try(args: argparse.Namespace) -> int:
 
     async def poll() -> list[dict[str, object]]:
         # the token goes to the listener only while it is the one that proved itself
-        if refused := await backend_trust.avouch(url, who):
-            raise backend_trust.UntrustedBackendError(refused)
+        proved = await backend_trust.avouch(url, who)
+        if isinstance(proved, str):
+            raise backend_trust.UntrustedBackendError(proved)
         async with httpx.AsyncClient(trust_env=False, timeout=5.0) as client:
             reply = await client.get(
                 trace_url,
                 params={"label": args.label},
-                headers=backend_trust.token_headers(trace_url),
+                headers=backend_trust.token_headers(trace_url, proved),
             )
         body = reply.json()
         return body.get("steps", []) if isinstance(body, dict) else []
