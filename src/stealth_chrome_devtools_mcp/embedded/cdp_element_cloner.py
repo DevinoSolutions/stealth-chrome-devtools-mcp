@@ -497,7 +497,12 @@ class CDPElementCloner:
 
             node_id = await self._resolve_node_id(tab, element, selector)
             if node_id is None:
-                raise ToolError(f"Element not found: {selector}")
+                found = (
+                    f"Element not found: {selector}"
+                    if selector
+                    else "Element not found"
+                )
+                raise ToolError(found)
 
             result = {"method": "cdp_direct"}
 
