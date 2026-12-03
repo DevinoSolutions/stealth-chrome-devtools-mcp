@@ -4,9 +4,8 @@
 one decision "this listener holds this user's proof secret" (uncached: the vault
 routes, which carry a key or a password, ask it before every request). This module is
 the layer above it for the bearer token, which a client sends many times a second: it
-runs that proof, remembers which PROCESS the operating system says was listening on
-the port when it passed, and gives the token to a request only while that same process
-is still the one listening there.
+runs that proof, remembers which PROCESS the listener was, and gives the token to a
+request only while that same process still has the port open for listening.
 
 The token grants full MCP and vault-route access to the live backend, and the clients
 send it to a PORT read from a registry that can outlive its backend: a local process
@@ -14,29 +13,62 @@ that binds a dead recorded port would otherwise collect it from the first probe,
 heartbeat, tool call or poll. So no first-party client attaches the token on its own
 (:func:`token_headers`, :func:`bearer_auth`).
 
-**What is kept, and when it stops being good.** A proof is of the LISTENER, and a pid
-alone is not the listener (a backend that is shutting down closes its socket well
-before its process ends, and the port can be bound by a stranger in that gap). So the
-entry is ``(port) -> (pid, start time)`` of the process the OS named as the one
-listening on that port, and it is used only when, AT THAT USE, the OS says that same
-process (not a recycled pid) still has that port open for listening. Anything else (no
-listener, another process, a pid that cannot be read, a psutil error) drops the entry,
-and the next :func:`vouch` proves over HTTP again before any token is sent. It fails
-closed everywhere: if the OS will not name the one process listening on the port, the
-proof is made and the token is NOT sent.
+**Which process, and who says so.** A backend from 2.1.72 puts its own pid in the
+proof, signed under the same secret and bound to the port and the nonce
+(``backend_token.PID_HEADER``): the pid is the backend's word, not the registry's. The
+client then asks that process, not the machine, "do you have this port open for
+listening, on the address I dial" (``psutil.Process.net_connections``, which an account
+may ask of its own processes on Linux, macOS and Windows), and keeps ``(pid, start
+time)``. A backend from before 2.1.72 says no pid; then the machine's table
+(``psutil.net_connections``: Linux names the account's own processes, Windows names
+all, macOS raises ``AccessDenied`` for an account that is not root) must show exactly
+one named process listening on the dialled address, before and after the proof.
+
+**Where the OS cannot answer: prove again, every use, send nothing otherwise.** A proof
+from an old backend on a machine whose table cannot be read (macOS), or a process the
+OS will not describe, leaves nothing to remember. The token is then sent for ONE use
+after a proof made for that use (:func:`vouch` grants it, :func:`token_headers` spends
+it), which is a loopback round trip per request instead of a look at one process. It
+is never sent on the strength of an earlier proof, and a listener that cannot prove
+itself is never refused for the OS's silence.
+
+**What counts as a listener.** Only a socket that can receive a connection to the
+dialled address: the same IP, or the wildcard (``0.0.0.0``, ``::``). Something bound
+to ``[::1]`` or another address beside the backend on ``127.0.0.1`` cannot receive what
+we send and never refuses a healthy backend. A listener on a dialled address that the
+OS will not name (Linux, another account's socket) is not attributable and is refused.
+
+**When what is kept stops being good.** At every use, the pinned process is asked
+whether it still has that port open for listening (a backend closes its socket well
+before its process ends, so "the pid is alive" is not the question, and a recycled pid
+is not the process). Anything else (not listening, another process, a process that
+cannot be read) drops the entry, and the next :func:`vouch` proves over HTTP again
+before any token is sent. It fails closed everywhere. No time-based cache sits in
+front of that check.
+
+**Nobody listening is not a refusal.** When the table is readable and shows nobody on
+the dialled address, or (where it cannot be read, macOS) a connection to it is refused,
+that is a connection that cannot be made (``httpx.ConnectError``): a cold start polls a
+port nothing has bound yet, in a state directory whose ``backend.proof`` the backend
+has not written yet, and ``backend_token.prove`` answers "no secret" BEFORE any
+network. Read as a refusal, that ended the readiness wait at once (the CI red on the
+first version of this change). The wait (``backend_probe.await_ready``) also gives a
+refusal a grace period, so a listener whose registry record or replacement is still
+settling is not given up on; a listener that keeps refusing is, after it.
 
 **The race that is left, said plainly.** The check and the connection are two steps.
-A stranger that takes the port between the OS check and the moment a NEW connection is
-made can receive the request that carries the token. A connection that was already open
-to the proven process cannot be taken over. Closing that gap needs the token to go with
-the proof on one connection, which the backend's protocol does not offer, so it is
-narrowed (one OS look-up per use, none cached) and not closed.
+A stranger that takes the port between the check and the moment a NEW connection is
+made can receive the request that carries the token. A connection that was already
+open to the proven process cannot be taken over. Closing that gap needs the token to
+go with the proof on one connection, which the backend's protocol does not offer, so
+it is narrowed (one look at one process per use, no time-based cache) and not closed.
 
 **Refusals.** A proof that does not verify, or a listener with no proof route (HTTP
 404, a backend from before 2.1.71, or not ours; 2.1.40 to 2.1.70 answer their own 401),
 is refused with ``backend_token.prove``'s sentence, which names the port and
 ``stealthy restart``. The token is never sent to it: an older backend either checks it
-(and is refused anyway) or ignores it (so withholding costs nothing). The refusal is
+(and is refused anyway) or ignores it (so withholding costs nothing). A listener that
+answers the proof too slowly is refused with a sentence that says so. The refusal is
 remembered (:func:`refusal_for`) so the client that cannot go on, the stdio proxy, can
 answer a call with the sentence instead of waiting.
 
@@ -47,7 +79,9 @@ them before it needs one.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import socket
 import threading
 import urllib.parse
 from dataclasses import dataclass
@@ -56,7 +90,7 @@ from typing import TYPE_CHECKING
 from stealth_chrome_devtools_mcp.embedded import backend_token
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import AsyncGenerator, Generator
 
     import httpx
 
@@ -71,8 +105,8 @@ class UntrustedBackendError(Exception):
 
 @dataclass(frozen=True)
 class _Pin:
-    """The process the OS named as the listener when it proved itself: the pair, never
-    the pid (a number is recycled)."""
+    """The process that was the listener when it proved itself: the pair, never the pid
+    (a number is recycled)."""
 
     pid: int
     started: float
@@ -80,6 +114,9 @@ class _Pin:
 
 #: ``(host, port)`` of a listener shown to be ours -> the process that was listening.
 _vouched: dict[tuple[str, int], _Pin] = {}
+#: ``(host, port)`` -> proofs made for one use each, not yet spent (see the module
+#: docstring: where the OS cannot name the listener there is nothing to remember).
+_once: dict[tuple[str, int], int] = {}
 #: ``(host, port)`` -> the sentence its last check ended on, while it keeps failing.
 _refused: dict[tuple[str, int], str] = {}
 _lock = threading.Lock()
@@ -94,57 +131,95 @@ def _origin(url: str) -> tuple[str, int] | None:
     return (parts.hostname.lower(), port) if parts.hostname else None
 
 
-def _listens(process: object, port: int) -> bool:
-    """Whether the ``psutil.Process`` has ``port`` open for listening. A process the OS
-    will not describe does not."""
+def _normal(ip: str) -> str:
+    """``ip`` as the address a v4 client would be talking to (``::ffff:1.2.3.4`` is
+    ``1.2.3.4``), or as given when it is not an address."""
+    try:
+        parsed = ipaddress.ip_address(ip.split("%", 1)[0])
+    except ValueError:
+        return ip
+    mapped = getattr(parsed, "ipv4_mapped", None)
+    return str(mapped or parsed)
+
+
+def _dialled(host: str, port: int) -> frozenset[str] | None:
+    """The addresses a connection to ``host`` goes to, or ``None`` when they cannot be
+    said (then every listener on the port counts: fail closed)."""
+    try:
+        return frozenset({_normal(str(ipaddress.ip_address(host)))})
+    except ValueError:
+        pass
+    try:
+        found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    return frozenset(_normal(str(entry[4][0])) for entry in found) or None
+
+
+def _covers(ip: str, dialled: frozenset[str] | None) -> bool:
+    """Whether a socket listening on ``ip`` can receive a connection to the dialled
+    addresses: it is one of them, or the wildcard (which a dual-stack ``::`` is for
+    ``127.0.0.1`` too, so it counts for either family)."""
+    if dialled is None:
+        return True
+    return _normal(ip) in dialled or _normal(ip) in ("0.0.0.0", "::")  # noqa: S104  PERMANENT(the wildcards are what is being matched, not bound)
+
+
+def _listens(process: object, host: str, port: int) -> bool | None:
+    """Whether the ``psutil.Process`` has ``port`` open for listening on an address
+    that ``host`` reaches: ``True``/``False``, or ``None`` when the OS will not say
+    (``AccessDenied``, a failed call), which is not a ``False`` and not a ``True``."""
     import psutil
 
+    dialled = _dialled(host, port)
     try:
-        return any(
-            c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port
-            for c in process.net_connections(kind="inet")  # type: ignore[attr-defined]
-        )
-    except (psutil.Error, OSError):
+        rows = process.net_connections(kind="tcp")  # type: ignore[attr-defined]
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
         return False
+    except (psutil.Error, OSError):
+        return None
+    return any(
+        c.status == psutil.CONN_LISTEN
+        and c.laddr
+        and c.laddr.port == port
+        and _covers(c.laddr.ip, dialled)
+        for c in rows
+    )
 
 
-def _listener_of(port: int) -> _Pin | None:
-    """The one process the OS says has ``port`` open for listening, or ``None`` when it
-    names none, more than one, or cannot say. The machine's table first; when the OS
-    will not show it to this account (macOS), the process the registry records for the
-    port, but only if the OS confirms THAT process listens there."""
+def _listener_pids(host: str, port: int) -> set[int | None] | None:
+    """Who the machine's table says has ``port`` open for listening on an address that
+    ``host`` reaches: the set of their pids, ``None`` standing for a listener the OS
+    will not name (Linux, another account's socket); EMPTY when the table is shown and
+    nobody listens there; and ``None`` (not a set) when the table cannot be read at
+    all (macOS, for an account that is not root)."""
     import psutil
 
-    from stealth_chrome_devtools_mcp.embedded import backend_registry, pid_alive
-
-    pids: set[int] = set()
+    dialled = _dialled(host, port)
     try:
-        pids = {
+        return {
             c.pid
-            for c in psutil.net_connections(kind="inet")
-            if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.port == port
+            for c in psutil.net_connections(kind="tcp")
+            if c.status == psutil.CONN_LISTEN
+            and c.laddr
+            and c.laddr.port == port
+            and _covers(c.laddr.ip, dialled)
         }
     except (psutil.Error, OSError):
-        entry = backend_registry.backend_on_port(
-            backend_registry.read_record(backend_registry.SERVER_STATE_FILE), port
-        )
-        recorded = entry.get("pid") if entry else None
-        process = pid_alive.identified(recorded, None)
-        if process is not None and _listens(process, port):
-            pids = {process.pid}
-    pids.discard(0)
-    if len(pids) != 1:
         return None
-    pid = pids.pop()
-    started = pid_alive.create_time(pid)
-    return _Pin(pid, started) if started is not None else None
+
+
+def _started(pid: int) -> float | None:
+    from stealth_chrome_devtools_mcp.embedded import pid_alive
+
+    return pid_alive.create_time(pid)
 
 
 def vouched(url: str) -> bool:
     """Whether the listener at ``url`` was shown to be this user's backend AND the OS
-    says the process that was listening then is still listening on that port now. Asked
-    at every use: no network, one look at one process. A failure drops the entry, so
-    whatever answers next proves itself anew."""
+    says the process that was listening then still has that port open for listening
+    now. Asked at every use: no network, one look at one process. A failure drops the
+    entry, so whatever answers next proves itself anew."""
     from stealth_chrome_devtools_mcp.embedded import pid_alive
 
     key = _origin(url)
@@ -152,7 +227,7 @@ def vouched(url: str) -> bool:
     if pin is None or key is None:
         return False
     process = pid_alive.identified(pin.pid, pin.started)
-    if process is not None and _listens(process, key[1]):
+    if process is not None and _listens(process, key[0], key[1]) is True:
         return True
     forget(url)
     return False
@@ -164,6 +239,7 @@ def forget(url: str) -> None:
     if key is not None:
         with _lock:
             _vouched.pop(key, None)
+            _once.pop(key, None)
 
 
 def refusal_for(url: str) -> str | None:
@@ -172,11 +248,28 @@ def refusal_for(url: str) -> str | None:
     return _refused.get(key) if key is not None else None
 
 
+def _spend(key: tuple[str, int]) -> bool:
+    with _lock:
+        left = _once.get(key, 0)
+        if left <= 0:
+            return False
+        _once[key] = left - 1
+        return True
+
+
+def _granted(url: str) -> bool:
+    """Whether the token may go to ``url`` for this request: its listener is
+    :func:`vouched`, or a proof made for this one use is spent."""
+    key = _origin(url)
+    return vouched(url) or (key is not None and _spend(key))
+
+
 def token_headers(url: str) -> dict[str, str]:
     """``backend_token.auth_headers()`` for a request to ``url``, and ``{}`` for a
-    listener that is not :func:`vouched`: the one place a first-party client takes the
-    token from for a recorded port, so a stranger there gets none."""
-    return backend_token.auth_headers() if vouched(url) else {}
+    listener that is not :func:`vouched` (and has no proof made for this use): the one
+    place a first-party client takes the token from for a recorded port, so a stranger
+    there gets none."""
+    return backend_token.auth_headers() if _granted(url) else {}
 
 
 def _refuse(key: tuple[str, int], sentence: str) -> str:
@@ -188,6 +281,68 @@ def _refuse(key: tuple[str, int], sentence: str) -> str:
     return sentence
 
 
+def _identify(
+    host: str,
+    port: int,
+    said: int | None,
+    before: set[int | None] | None,
+    who: str,
+) -> tuple[_Pin | None, str | None]:
+    """``(pin, None)`` for a process to remember, ``(None, None)`` when the OS cannot
+    name one (the proof then holds for this use only), or ``(None, sentence)`` for a
+    listener that is not shown to be the proven one."""
+    after = _listener_pids(host, port)
+    if said is not None:
+        named, why = _named_by_proof(host, port, said, after)
+    else:
+        named, why = _named_by_table(before, after)
+    if why:
+        return None, _not_shown(who, port, why)
+    started = _started(named) if named else None
+    if not named or started is None:
+        return None, None
+    return _Pin(named, started), None
+
+
+def _named_by_proof(
+    host: str, port: int, said: int, after: set[int | None] | None
+) -> tuple[int | None, str | None]:
+    """``(pid, None)`` for the pid the backend signed when that process listens on the
+    dialled address and no other does; ``(None, None)`` when the OS will not say."""
+    from stealth_chrome_devtools_mcp.embedded import pid_alive
+
+    process = pid_alive.identified(said, None)
+    listens = _listens(process, host, port) if process is not None else False
+    if listens is False:
+        return None, "the process that proved itself does not listen there"
+    if after is not None and after != {said}:
+        return None, "another process, or one the OS will not name, also listens there"
+    return (said if listens else None), None
+
+
+def _named_by_table(
+    before: set[int | None] | None, after: set[int | None] | None
+) -> tuple[int | None, str | None]:
+    """The one process the machine's table names before and after the proof, for a
+    backend that gave no pid; ``(None, None)`` when the table cannot be read."""
+    if before is None or after is None:
+        return None, None
+    if before != after or len(after) != 1 or None in after:
+        return None, (
+            "the operating system did not name one process that has the port open "
+            "for listening, before and after the proof"
+        )
+    (named,) = after
+    return named, None
+
+
+def _not_shown(who: str, port: int, why: str) -> str:
+    return (
+        f"{who} could not be shown to be this user's backend ({why}; port {port}; "
+        "`stealthy restart` starts a backend that can be named); nothing was sent to it"
+    )
+
+
 def vouch(
     client: httpx.Client,
     base_url: str,
@@ -197,12 +352,13 @@ def vouch(
 ) -> str | None:
     """``None`` when the bearer token may be sent to the listener at ``base_url``, else
     the sentence saying why not (and that nothing was sent). The proof is
-    ``backend_token.prove``'s, bounded to ``seconds`` in all; what is added here is that
-    the OS names the one process listening on the port before and after it, and that
-    process is what the answer is kept for (:func:`vouched`).
+    ``backend_token.prove``'s, bounded to ``seconds`` in all; what is added here is the
+    process the answer is kept for (:func:`vouched`), or, where the OS cannot name
+    one, a proof good for the next use only (:func:`token_headers`).
 
-    ``httpx.HTTPError`` from a connection that cannot be made or a proof that does not
-    finish in time is the caller's: a dead or stalled listener is not a stranger."""
+    ``httpx.HTTPError`` from a connection that cannot be made (nobody is listening
+    there either) or a proof that does not finish in time is the caller's: a dead or
+    stalled listener is not a stranger."""
     if vouched(base_url):
         return None
     key = _origin(base_url)
@@ -211,23 +367,60 @@ def vouch(
             f"{who or 'the listener'} has no address to prove ({base_url!r}); "
             "nothing was sent to it"
         )
-    who = who or f"the listener on port {key[1]}"
-    before = _listener_of(key[1])
-    if sentence := backend_token.prove(client, base_url, who, seconds=seconds):
+    host, port = key
+    who = who or f"the listener on port {port}"
+    before = _require_a_listener(host, port, seconds, key)
+    try:
+        sentence, said = backend_token.prove_pid(client, base_url, who, seconds=seconds)
+    except Exception as exc:
+        import httpx
+
+        if isinstance(exc, httpx.TimeoutException):
+            _refuse(
+                key,
+                f"{who} answered too slowly to prove itself (the proof did not finish "
+                f"in {seconds:g} s); `stealthy restart` starts a backend that answers; "
+                "nothing was sent to it",
+            )
+        raise
+    if sentence:
         return _refuse(key, sentence)
-    after = _listener_of(key[1])
-    if before is None or after != before:
-        return _refuse(
-            key,
-            f"{who} could not be shown to be this user's backend (the operating "
-            f"system did not name one process that has port {key[1]} open for "
-            "listening, before and after the proof; `stealthy restart` starts a "
-            "backend whose process it can name); nothing was sent to it",
-        )
+    pin, refusal = _identify(host, port, said, before, who)
+    if refusal:
+        return _refuse(key, refusal)
     with _lock:
-        _vouched[key] = before
+        if pin is not None:
+            _vouched[key] = pin
+        else:
+            _once[key] = _once.get(key, 0) + 1
         _refused.pop(key, None)
     return None
+
+
+def _require_a_listener(
+    host: str, port: int, seconds: float, key: tuple[str, int]
+) -> set[int | None] | None:
+    """The table of who listens (:func:`_listener_pids`), after ``httpx.ConnectError``
+    when nobody does: there is nothing to prove or refuse, and a cold start is waiting
+    for one (the proof's own "no secret" answer comes before the network and would make
+    it a refusal). Where the table cannot be read (macOS) a refused connection says the
+    same, and a connection that is neither made nor refused is left to the proof."""
+    table = _listener_pids(host, port)
+    nobody = table == set()
+    if table is None:
+        try:
+            socket.create_connection((host, port), timeout=min(seconds, 3.0)).close()
+        except TimeoutError:
+            pass
+        except OSError:
+            nobody = True
+    if nobody:
+        import httpx
+
+        with _lock:
+            _refused.pop(key, None)  # whatever refused before is not what is there now
+        raise httpx.ConnectError(f"nothing is listening on port {port}")
+    return table
 
 
 def vouch_url(
@@ -254,15 +447,37 @@ async def avouch(
 
 def bearer_auth() -> httpx.Auth:
     """An ``httpx`` auth that adds the token to a request only when its listener is
-    :func:`vouched` at that moment, for the clients that are built before the URL they
-    will be used on is known."""
+    :func:`vouched` at that moment (looked at off the event loop for an async client),
+    for the clients that are built before the URL they will be used on is known. Where
+    the OS cannot name the listener it proves it for each request, which
+    :func:`token_headers` then spends."""
     import httpx
 
     class _VouchedBearer(httpx.Auth):
         def auth_flow(
             self, request: httpx.Request
         ) -> Generator[httpx.Request, httpx.Response, None]:
-            request.headers.update(token_headers(str(request.url)))
+            url = str(request.url)
+            if not _granted(url):
+                vouch_url(url)
+                if _granted(url):
+                    request.headers.update(backend_token.auth_headers())
+            else:
+                request.headers.update(backend_token.auth_headers())
+            yield request
+
+        async def async_auth_flow(
+            self, request: httpx.Request
+        ) -> AsyncGenerator[httpx.Request, httpx.Response]:
+            import anyio
+
+            url = str(request.url)
+            granted = await anyio.to_thread.run_sync(_granted, url)
+            if not granted:
+                await avouch(url)
+                granted = await anyio.to_thread.run_sync(_granted, url)
+            if granted:
+                request.headers.update(backend_token.auth_headers())
             yield request
 
     return _VouchedBearer()

@@ -442,16 +442,31 @@ machine, or another OS user: anything that could reach the port could `initializ
   port may be bound by a stranger, and the token would be the first thing it collected. There is ONE decision, `backend_token.prove`
   (the proof above, uncached, with ONE total deadline over connect, headers and every byte of the body: a listener that dribbles bytes
   cannot hold a caller past it). The vault routes, which carry a key or a password, call it before every request. The bearer-token
-  clients call `backend_trust.vouch`, which is that decision plus a memory, because they send the token many times a second. What is
-  remembered is the PROCESS the OS named as the one listening on the port, as `(pid, start time)`, and it is checked at every use: the
-  entry is good only while that same process (not a recycled pid) still has that port open for listening. A backend closes its
-  socket well before its process exits, and a stranger can bind the port in that gap, so "the pid is alive" is not the question. No
-  listener, another process, a pid that cannot be read, or a psutil error drops the entry and the next call proves over HTTP again;
-  if the OS will not name the one listening process, the token is withheld (fail closed). A proof that does not verify, and a listener
-  with no proof route (HTTP 404: from before 2.1.71 or not ours; 2.1.40 to 2.1.70 answer their own 401), is refused with the proof's
-  sentence, which names the port, what it answered and `stealthy restart`; nothing is sent. The stdio proxy answers the client's
-  calls with that sentence as an MCP error, `stealthy call` exits 3, the cold-start poll stops, and every backend client (probes,
-  heartbeat, readiness poll, bridge) ignores proxy settings in the environment, as the proof request does.
+  clients call `backend_trust.vouch`, which is that decision plus a memory, because they send the token many times a second.
+  What is remembered is a PROCESS, `(pid, start time)`, and the question asked at every use is "does that process still have that
+  port open for listening, on the address we dial" (`psutil.Process.net_connections`: an account may ask it of its own processes on
+  Linux, macOS and Windows). A backend from 2.1.72 says which process it is inside the proof (`x-stealth-backend-pid`, with an HMAC
+  of port, nonce and pid under the proof secret), so the pid is the backend's own word and not a registry's. A backend from before
+  that says none, and then the machine's table (`psutil.net_connections`: it names the account's own processes on Linux, every
+  process on Windows, and raises `AccessDenied` on macOS for an account that is not root) must name exactly one process listening
+  on the dialled address, before and after the proof. A backend closes its socket well before its process exits, and a stranger can
+  bind the port in that gap, so "the pid is alive" is not the question. Another process, a process that no longer listens, or one
+  the OS cannot describe drops the entry and the next call proves over HTTP again. There is no time-based cache in front of it.
+  **Only a listener that can receive a connection to the dialled address counts**: the same IP or the wildcard. A socket on `[::1]`
+  beside the backend on `127.0.0.1` cannot receive what we send, and does not refuse a healthy backend; a second process on the
+  dialled address, or one on it that the OS will not name (Linux, another account's socket), is not attributable and is refused.
+  **Where the OS cannot answer** (an old backend on macOS, a process it will not describe) nothing can be remembered, so every use
+  is proved first and is sent the token for that use only (one loopback round trip per request instead of a look at one process);
+  it is never sent on an earlier proof, and a backend that proves itself is never refused for the OS's silence. Nobody listening is a
+  connection that cannot be made, not a refusal (a cold start polls a port nothing has bound, in a state directory with no
+  `backend.proof` yet, and the proof's "no secret" comes before any network): the table says so, or, where it cannot be read, a
+  refused connection does. The readiness wait gives a refusal 5 s before it gives up on the listener, caps each proof at what is left
+  of its own deadline, and when a listener is too slow to prove itself ends with that said. A proof that does not verify, and a
+  listener with no proof route (HTTP 404: from before 2.1.71 or not ours; 2.1.40 to 2.1.70 answer their own 401), is refused with the
+  proof's sentence, which names the port, what it answered and `stealthy restart`; nothing is sent. The stdio proxy answers the
+  client's calls with that sentence as an MCP error and `stealthy call` exits 3. A refused proof ends the cold-start poll after its
+  grace; a port nobody listens on never does. Every backend client (probes, heartbeat, readiness poll, bridge) ignores proxy
+  settings in the environment, as the proof request does.
 * **What this cannot fix, said plainly.** (1) The OS check and the connection are two steps: a stranger that takes the port between
   them can receive the request that carries the token on a NEW connection (a connection already open to the proven process cannot be
   taken over). Closing that needs the token to travel with the proof on one connection, which the protocol does not offer; the
