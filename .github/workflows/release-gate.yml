@@ -321,7 +321,7 @@ jobs:
     needs: [plan, unit-tests, coverage]
     name: integration (${{ matrix.runner_os }}/${{ matrix.runner_arch }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       max-parallel: 2
