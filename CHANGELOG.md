@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.72
 
 ### A cloner aspect that cannot find its element now fails instead of returning an error record (T-19644)
 
