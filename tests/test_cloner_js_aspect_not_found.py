@@ -9,10 +9,14 @@ reads every aspect's answer, naming the selector like the dom tools do.
 """
 
 import json
+from pathlib import Path
 
 import pytest
 
 from fakes import FakeBrowserManager, FakeTab
+from stealth_chrome_devtools_mcp.embedded.file_based_element_cloner import (
+    file_based_element_cloner,
+)
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 MISS = json.dumps({"error": "Element not found"})
@@ -43,14 +47,20 @@ async def test_a_missing_element_raises_through_the_tool(
 
 @pytest.mark.parametrize("tool", FILE_TOOLS)
 async def test_the_file_adapters_raise_and_write_nothing(
-    tool, call_tool, patched_server, tmp_path, monkeypatch
+    tool, call_tool, patched_server
 ):
-    monkeypatch.chdir(tmp_path)
+    out = Path(file_based_element_cloner.output_dir)
+
+    def listing():
+        return sorted(p.name for p in out.iterdir()) if out.exists() else []
+
+    before = listing()
     srv = patched_server(
         browser_manager=FakeBrowserManager(tabs={"i1": FakeTab(evaluate_result=MISS)})
     )
     with pytest.raises(ToolError, match=r"Element not found: #gone"):
         await call_tool(srv, tool, instance_id="i1", selector="#gone")
+    assert listing() == before
 
 
 async def test_related_files_raises_a_script_error_record(call_tool, patched_server):
