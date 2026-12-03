@@ -439,12 +439,25 @@ machine, or another OS user: anything that could reach the port could `initializ
   heartbeat, the self-heal re-probe). `tools/probe_backend_memory.py` reads an isolated home's file. The header is read from the file
   when the client or request is built; a client with no readable file sends none and gets the 401.
 * **None of them sends it to a listener that has not proved itself (T-23694).** The registry can outlive its backend, so a recorded
-  port may be bound by a stranger, and the token would be the first thing it collected. `backend_trust.py` is the ONE home of "may the
-  token go to this listener": it runs the proof above once per (port, recorded pid), remembers it while that process lives, and
-  `token_headers` / `bearer_auth` attach the token to nothing else. A proof that does not verify is refused with the proof's own
-  sentence (nothing is sent; the stdio proxy answers the client's calls with it as an MCP error, `stealthy call` exits 3). A 404 (an
-  older release, no proof route) is trusted only on the OS's word that the recorded pid is alive, runs this package and listens on
-  that port, with one warning naming `stealthy restart`; otherwise it is refused with a sentence naming the port, the pid and the cure.
+  port may be bound by a stranger, and the token would be the first thing it collected. There is ONE decision, `backend_token.prove`
+  (the proof above, uncached, with ONE total deadline over connect, headers and every byte of the body: a listener that dribbles bytes
+  cannot hold a caller past it). The vault routes, which carry a key or a password, call it before every request. The bearer-token
+  clients call `backend_trust.vouch`, which is that decision plus a memory, because they send the token many times a second. What is
+  remembered is the PROCESS the OS named as the one listening on the port, as `(pid, start time)`, and it is checked at every use: the
+  entry is good only while that same process (not a recycled pid) still has that port open for listening. A backend closes its
+  socket well before its process exits, and a stranger can bind the port in that gap, so "the pid is alive" is not the question. No
+  listener, another process, a pid that cannot be read, or a psutil error drops the entry and the next call proves over HTTP again;
+  if the OS will not name the one listening process, the token is withheld (fail closed). A proof that does not verify, and a listener
+  with no proof route (HTTP 404: from before 2.1.71 or not ours; 2.1.40 to 2.1.70 answer their own 401), is refused with the proof's
+  sentence, which names the port, what it answered and `stealthy restart`; nothing is sent. The stdio proxy answers the client's
+  calls with that sentence as an MCP error, `stealthy call` exits 3, the cold-start poll stops, and every backend client (probes,
+  heartbeat, readiness poll, bridge) ignores proxy settings in the environment, as the proof request does.
+* **What this cannot fix, said plainly.** (1) The OS check and the connection are two steps: a stranger that takes the port between
+  them can receive the request that carries the token on a NEW connection (a connection already open to the proven process cannot be
+  taken over). Closing that needs the token to travel with the proof on one connection, which the protocol does not offer; the
+  window is narrowed to one look-up per use, not closed. (2) An OLD client (before this change) talking to a new backend still sends
+  its token unproven: the fix is in the client. (3) A squatter that fails the proof is still reported alive by the heartbeat (its own
+  finding).
 * **What a 401 does.** The middleware runs after FastMCP's guard, so a foreign Host is still `421` and a foreign Origin `403` before the
   token is looked at. A missing token, another scheme and a wrong value are the same 401 (constant-time compare, no hint, one throttled
   WARNING). The health route is behind it too. `backend_probe.ready` reads a 401 as "not ready", but the reuse gate and the heartbeat read OUR backend's own 401 (its body and `www-authenticate`) as alive and refusing only this client

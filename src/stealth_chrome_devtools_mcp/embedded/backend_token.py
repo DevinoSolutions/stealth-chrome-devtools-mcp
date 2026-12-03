@@ -71,6 +71,7 @@ import re
 import secrets
 import stat
 import sys
+import threading
 import time
 import urllib.parse
 from typing import TYPE_CHECKING
@@ -652,14 +653,29 @@ def proof_of(secret: str, port: int, nonce: str) -> str:
     return hmac.new(secret.encode("ascii"), data, hashlib.sha256).hexdigest()
 
 
-def prove(client: httpx.Client, base_url: str, who: str = "the listener") -> str | None:
+#: The whole proof exchange (connect, headers and every byte of the body) gets this many
+#: seconds in all, unless the caller says otherwise. ``httpx`` times each read, not the
+#: exchange: a listener that sends one byte every few tenths of a second would otherwise
+#: hold the caller for (reads allowed) x (the read timeout).
+PROOF_SECONDS = 5.0
+
+
+def prove(
+    client: httpx.Client,
+    base_url: str,
+    who: str = "the listener",
+    *,
+    seconds: float = PROOF_SECONDS,
+) -> str | None:
     """``None`` when the listener at ``base_url`` ("scheme://host:port...") holds this
     user's proof secret and is bound to that port, else the sentence saying that
     ``who`` could not be shown to and that nothing was sent. Run it BEFORE a
-    request that carries the token, a password or a key; ``httpx.HTTPError`` from a
-    refused connection is the caller's to handle (a dead listener is not a
-    stranger)."""
-    why = unproven(client, base_url)
+    request that carries a password or a key; for the bearer token use
+    ``backend_trust.vouch``, which asks this and remembers the listener.
+    ``httpx.HTTPError`` from a refused connection, or from an exchange that does not
+    finish in ``seconds`` (a stalled or dribbling listener), is the caller's to handle
+    (a dead listener is not a stranger)."""
+    why = _bounded(lambda stop: _unproven(client, base_url, stop), seconds)
     if why is None:
         return None
     return (
@@ -668,12 +684,45 @@ def prove(client: httpx.Client, base_url: str, who: str = "the listener") -> str
     )
 
 
-#: Said when the listener has no proof route: our own backend of an older preview, or
-#: another program. The first is cured by a restart, so the sentence says so.
+def _bounded(
+    work: Callable[[threading.Event], str | None], seconds: float
+) -> str | None:
+    """``work(stop)`` with ONE deadline over all of it. It runs on a thread the caller
+    stops waiting for at ``seconds`` (a read that has not returned cannot be taken
+    back, so the caller's clock is what is kept); ``stop`` is set then, and the thread
+    ends at its next chunk of the body. ``httpx.ReadTimeout`` says it ran out."""
+    import httpx
+
+    stop = threading.Event()
+    value: list[str | None] = []
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            value.append(work(stop))
+        except BaseException as exc:  # noqa: BLE001  PERMANENT(re-raised on the caller's thread)
+            errors.append(exc)
+
+    worker = threading.Thread(target=run, name="backend-proof", daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        stop.set()
+        raise httpx.ReadTimeout(
+            f"the proof exchange did not finish within {seconds:g} s"
+        )
+    if errors:
+        raise errors[0]
+    return value[0]
+
+
+#: Said when the listener has no proof route: our own backend from before 2.1.71 (the
+#: proof came in that release: 2.1.40 to 2.1.70 answer their own 401, earlier ones a
+#: 404), or another program. The first is cured by a restart, so the sentence says so.
 _NO_PROOF = (
-    "it did not answer the proof request (HTTP {status}): a backend of an older "
-    "preview cannot prove itself, and `stealthy restart` replaces it; anything else "
-    "is not this user's backend"
+    "it did not answer the proof request (HTTP {status}): a backend from before "
+    "2.1.71 (an older release, or an older preview) cannot prove itself, and "
+    "`stealthy restart` replaces it; anything else is not this user's backend"
 )
 
 
@@ -697,7 +746,7 @@ def _encoded(reply: httpx.Response) -> bool:
     return any(name.strip().lower() not in ("", "identity") for name in names)
 
 
-def _read_capped(reply: httpx.Response) -> bytes | None:
+def _read_capped(reply: httpx.Response, stop: threading.Event) -> bytes | None:
     """The reply's body as the wire carries it (never decoded), or ``None`` when it is
     longer than the cap: by its ``Content-Length``, before a byte of it is read, or by
     reading it, which stops one byte past the cap."""
@@ -707,46 +756,19 @@ def _read_capped(reply: httpx.Response) -> bytes | None:
     body = b""
     for chunk in reply.iter_raw():
         body += chunk
-        if len(body) > _PROOF_BODY_CAP:
+        if len(body) > _PROOF_BODY_CAP or stop.is_set():
             return None
     return body
 
 
-_NO_SECRET = (
-    f"this shell has no backend proof secret to check it against "
-    f"({PROOF_FILE_NAME} is made when a backend starts; `stealthy restart` "
-    "starts one)"
-)
-
-#: What a listener with no proof route at all answers: a backend of an older RELEASE.
-#: An older preview (a token, no proof) answers its own 401 and is refused.
-_NO_ROUTE_STATUS = 404
-
-
-def _bad_reply(reply: httpx.Response, secret: str | None) -> str | None:
-    """Why ``reply`` cannot be a proof, from its status and headers alone (before a
-    byte of its body is read), or ``None``."""
-    if not secret:
-        return _NO_SECRET
-    if reply.status_code != 200:  # noqa: PLR2004  PERMANENT(HTTP OK)
-        return _NO_PROOF.format(status=reply.status_code)
-    return _ENCODED if _encoded(reply) else None
-
-
-def unproven(
-    client: httpx.Client,
-    base_url: str,
-    *,
-    no_route: Callable[[], str | None] | None = None,
-) -> str | None:
-    """Why ``base_url``'s listener is not this user's backend, or ``None`` when it
-    proved itself. ``no_route`` is ``backend_trust.vouch``'s: asked what to make of a
-    listener that answers 404 (and then BEFORE the secret is looked for, because an
-    old release makes no proof for a shell to hold one of); without it a 404 is a
-    refusal like any other status and a shell with no secret asks nothing."""
+def _unproven(client: httpx.Client, base_url: str, stop: threading.Event) -> str | None:
     secret = read_proof()
-    if not secret and no_route is None:
-        return _NO_SECRET
+    if not secret:
+        return (
+            f"this shell has no backend proof secret to check it against "
+            f"({PROOF_FILE_NAME} is made when a backend starts; `stealthy restart` "
+            "starts one)"
+        )
     nonce = secrets.token_hex(16)
     parts = urllib.parse.urlsplit(base_url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -756,11 +778,11 @@ def unproven(
     with client.stream(
         "GET", url.geturl(), headers={"Accept-Encoding": "identity"}
     ) as reply:
-        if reply.status_code == _NO_ROUTE_STATUS and no_route is not None:
-            return no_route()
-        if bad := _bad_reply(reply, secret):
-            return bad
-        body = _read_capped(reply)
+        if reply.status_code != 200:  # noqa: PLR2004  PERMANENT(HTTP OK)
+            return _NO_PROOF.format(status=reply.status_code)
+        if _encoded(reply):
+            return _ENCODED
+        body = _read_capped(reply, stop)
     # Bytes against bytes: ``compare_digest`` raises ``TypeError`` on a ``str`` with a
     # non-ASCII character, and a listener that is not ours writes what it likes. A body
     # past the cap is not a proof (a real one is 64 hex characters), whatever it holds.

@@ -218,9 +218,10 @@ def probe(url: str, timeout: float, *, client_name: str = LIVENESS_CLIENT) -> st
 
     verdict = VERDICT_DEAD
     try:
-        with httpx.Client(timeout=httpx.Timeout(timeout)) as client:
+        with httpx.Client(timeout=httpx.Timeout(timeout), trust_env=False) as client:
             if not _WITHHOLD.get():
-                backend_trust.vouch(client, url)  # the token goes only if it passes
+                # the token goes only if it passes
+                backend_trust.vouch(client, url, seconds=timeout)
             resp = client.post(url, json=_request(client_name), headers=_headers(url))
             verdict = _verdict_of(resp)
             if verdict == VERDICT_ALIVE:
@@ -348,7 +349,9 @@ class Heartbeat:
             return verdict
         try:
             client = self._connection()
-            backend_trust.vouch(client, self._mcp_url)  # once per listener: cached
+            backend_trust.vouch(
+                client, self._mcp_url, seconds=timeout
+            )  # cached while it holds
             resp = client.get(
                 self._health_url,
                 timeout=timeout,
@@ -394,7 +397,7 @@ class Heartbeat:
 
         with self._lock:
             if self._client is None:
-                self._client = httpx.Client()
+                self._client = httpx.Client(trust_env=False)
             return self._client
 
 
@@ -418,7 +421,7 @@ async def await_ready(
     deadline = time.monotonic() + deadline_seconds
     interval = _POLL_START_SECONDS
     async with httpx.AsyncClient(
-        timeout=httpx.Timeout(_POLL_ATTEMPT_SECONDS)
+        timeout=httpx.Timeout(_POLL_ATTEMPT_SECONDS), trust_env=False
     ) as client:
         while time.monotonic() < deadline:
             refused = False

@@ -22,7 +22,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-import psutil  # noqa: F401  PERMANENT(the suite patches singleton.psutil, which is the psutil module itself)
+import psutil
 
 from stealth_chrome_devtools_mcp.embedded import (
     backend_client,
@@ -32,7 +32,6 @@ from stealth_chrome_devtools_mcp.embedded import (
     backend_liveness,
     backend_probe,
     backend_registry,
-    backend_trust,
     backend_watchdog,
     build_identity,
     client_presence,
@@ -317,11 +316,21 @@ def _find_running_server() -> int | None:
 
 
 def _is_our_backend(pid) -> bool:
-    """True only if ``pid`` is a process running OUR HTTP backend (the rule, and why
-    it never matches the stdio proxy or a recycled pid, is
-    ``backend_trust.is_our_backend``'s). Eviction relies on this to never terminate
-    the wrong process."""
-    return backend_trust.is_our_backend(pid)
+    """True only if ``pid`` is a process running OUR HTTP backend.
+
+    Identity is the module name **plus** ``--transport`` in the command line, so
+    this positively excludes the stdio proxy (same module, no ``--transport``),
+    unrelated processes, and recycled pids. Eviction relies on this to never
+    terminate the wrong process.
+    """
+    if not isinstance(pid, int):
+        return False
+    try:
+        cmdline = psutil.Process(pid).cmdline()
+    except (psutil.Error, OSError):
+        return False
+    joined = " ".join(cmdline)
+    return "stealth_chrome_devtools_mcp" in joined and "--transport" in joined
 
 
 # ── Eviction: the four bindings of `backend_eviction` ────────────────────────
