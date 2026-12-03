@@ -256,9 +256,9 @@ class TestEngineAspectsRaise:
         """The collector reports its own miss inside the JSON it returns. That
         payload used to be handed back verbatim as the aspect's result — Q4's
         "parity with the other five". The five now raise, so parity means this
-        raises too, carrying the collector's own words."""
+        raises too, carrying the collector's own words and the selector (T-19644)."""
         tab = FakeTab(evaluate_result=json.dumps({"error": "Element not found"}))
-        with pytest.raises(ToolError, match=r"^Element not found$"):
+        with pytest.raises(ToolError, match=r"^Element not found: #hero$"):
             await _cdc.cdp_element_cloner.extract_element_animations(
                 tab, selector="#hero"
             )
