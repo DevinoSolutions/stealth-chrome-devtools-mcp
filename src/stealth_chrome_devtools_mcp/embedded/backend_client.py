@@ -224,6 +224,7 @@ def http_client(read_seconds: float | None) -> httpx.AsyncClient:
         timeout=httpx.Timeout(CONNECT_TIMEOUT_SECONDS, read=read_seconds),
         headers={CALLER_HEADER: CALLER_ID},
         auth=backend_trust.bearer_auth(),
+        trust_env=False,  # loopback only: no environment proxy may carry the token
     )
 
 

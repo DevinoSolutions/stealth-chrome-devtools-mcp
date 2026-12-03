@@ -318,6 +318,7 @@ def cmd_try(args: argparse.Namespace) -> int:
     from stealth_chrome_devtools_mcp.cli_login import _RefusedError, _require_terminal
     from stealth_chrome_devtools_mcp.embedded import (
         backend_client,
+        backend_token,
         backend_trust,
         singleton,
         vault_routes,
@@ -334,10 +335,9 @@ def cmd_try(args: argparse.Namespace) -> int:
     port = int(backend["port"])  # type: ignore[call-overload]
     url = singleton._backend_http_url(port)
     trace_url = url.split("/mcp")[0] + vault_routes.TRACE_PATH
+    who = f"the backend on port {port}"
     with httpx.Client(trust_env=False, timeout=5.0) as probe:  # again, at the send
-        # the proof is made once per listener (and kept): the call and the poll below
-        # send the token only to the backend that passed it here (T-23694)
-        if refused := backend_trust.vouch(probe, url, f"the backend on port {port}"):
+        if refused := backend_token.prove(probe, url, who):  # strict, every time
             raise _RefusedError(refused, hint="`stealthy restart` starts your own")
 
     async def call(name: str, arguments: dict[str, object]) -> object:
@@ -346,6 +346,9 @@ def cmd_try(args: argparse.Namespace) -> int:
         )
 
     async def poll() -> list[dict[str, object]]:
+        # the token goes to the listener only while it is the one that proved itself
+        if refused := await backend_trust.avouch(url, who):
+            raise backend_trust.UntrustedBackendError(refused)
         async with httpx.AsyncClient(trust_env=False, timeout=5.0) as client:
             reply = await client.get(
                 trace_url,
