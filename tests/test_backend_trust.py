@@ -88,12 +88,34 @@ def _world(monkeypatch, tmp_path):
     _forget_every_listener()
 
 
+def _the_host_denies(ask) -> bool:
+    """Whether the REAL OS refuses ``ask`` (the call the product makes), as macOS
+    refuses the machine's table to an account that is not root. Asked once at import,
+    before any test patches psutil, so a host that really denies behaves like the
+    simulated modes below and no test needs a second spelling of the same fact."""
+    try:
+        ask()
+    except (psutil.Error, OSError):
+        return True
+    return False
+
+
+# The simulated mode, or what this host really answers: either one means "the table
+# (or the process) says nothing", so the tests that need it say so in ONE place.
 _OS_MODE = os.environ.get("T23694_OS_MODE", "")
+_TABLE_DENIED = bool(_OS_MODE) or _the_host_denies(
+    lambda: psutil.net_connections(kind="tcp")
+)
+_PROCESS_DENIED = _OS_MODE == "all" or _the_host_denies(
+    lambda: psutil.Process().net_connections(kind="tcp")
+)
 needs_the_table = pytest.mark.skipif(
-    bool(_OS_MODE), reason="reads the machine's table, which this mode denies"
+    _TABLE_DENIED,
+    reason="reads the machine's table, which this mode or host denies",
 )
 needs_a_process_to_remember = pytest.mark.skipif(
-    _OS_MODE == "all", reason="the OS names no process, so every use is proved again"
+    _PROCESS_DENIED,
+    reason="the OS names no process, so every use is proved again",
 )
 
 
