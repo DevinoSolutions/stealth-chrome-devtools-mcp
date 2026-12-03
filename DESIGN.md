@@ -450,14 +450,17 @@ machine, or another OS user: anything that could reach the port could `initializ
   that says none, and then the machine's table (`psutil.net_connections`: it names the account's own processes on Linux, every
   process on Windows, and raises `AccessDenied` on macOS for an account that is not root) must name exactly one process listening
   on the dialled address, before and after the proof. A backend closes its socket well before its process exits, and a stranger can
-  bind the port in that gap, so "the pid is alive" is not the question. Another process, a process that no longer listens, or one
-  the OS cannot describe drops the entry and the next call proves over HTTP again. There is no time-based cache in front of it.
+  bind the port in that gap, so "the pid is alive" is not the question. The check at each use asks that ONE process whether it still listens
+  on the dialled address; it does not look for other listeners then (the table is read when the proof is made). A process that no
+  longer listens there, or one the OS cannot describe, drops the entry and the next call proves over HTTP again. There is no
+  time-based cache in front of it.
   **Only a listener that can receive a connection to the dialled address counts**: the same IP or the wildcard. A socket on `[::1]`
   beside the backend on `127.0.0.1` cannot receive what we send, and does not refuse a healthy backend; a second process on the
   dialled address, or one on it that the OS will not name (Linux, another account's socket), is not attributable and is refused.
   **Where the OS cannot answer** (an old backend on macOS, a process it will not describe) nothing can be remembered, so every use
-  is proved first and is sent the token for that use only (one loopback round trip per request instead of a look at one process);
-  it is never sent on an earlier proof, and a backend that proves itself is never refused for the OS's silence. Nobody listening is a
+  is proved first, and the proof is a single-use `Ticket` handed to the caller that made it and to nobody else (it is stored
+  nowhere, so a request that is cancelled or fails before it is sent takes its grant with it); that costs one loopback round trip per
+  request instead of a look at one process. The token is never sent on an earlier proof, and a backend that proves itself is never refused for the OS's silence. Nobody listening is a
   connection that cannot be made, not a refusal (a cold start polls a port nothing has bound, in a state directory with no
   `backend.proof` yet, and the proof's "no secret" comes before any network): the table says so, or, where it cannot be read, a
   refused connection does. The readiness wait gives a refusal 5 s before it gives up on the listener, caps each proof at what is left

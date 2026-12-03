@@ -26,11 +26,13 @@ one named process listening on the dialled address, before and after the proof.
 
 **Where the OS cannot answer: prove again, every use, send nothing otherwise.** A proof
 from an old backend on a machine whose table cannot be read (macOS), or a process the
-OS will not describe, leaves nothing to remember. The token is then sent for ONE use
-after a proof made for that use (:func:`vouch` grants it, :func:`token_headers` spends
-it), which is a loopback round trip per request instead of a look at one process. It
-is never sent on the strength of an earlier proof, and a listener that cannot prove
-itself is never refused for the OS's silence.
+OS will not describe, leaves nothing to remember. :func:`vouch` then hands the caller
+that made the proof a :class:`Ticket`, good for ONE request, and nothing is stored
+anywhere: a ticket that is dropped (a cancellation, a failure before the request) takes
+its grant with it, and it cannot be spent by another caller or on another listener. That
+is a loopback round trip per request instead of a look at one process. The token is
+never sent on the strength of an earlier proof, and a listener that cannot prove itself
+is never refused for the OS's silence.
 
 **What counts as a listener.** Only a socket that can receive a connection to the
 dialled address: the same IP, or the wildcard (``0.0.0.0``, ``::``). Something bound
@@ -41,10 +43,12 @@ OS will not name (Linux, another account's socket) is not attributable and is re
 **When what is kept stops being good.** At every use, the pinned process is asked
 whether it still has that port open for listening (a backend closes its socket well
 before its process ends, so "the pid is alive" is not the question, and a recycled pid
-is not the process). Anything else (not listening, another process, a process that
-cannot be read) drops the entry, and the next :func:`vouch` proves over HTTP again
-before any token is sent. It fails closed everywhere. No time-based cache sits in
-front of that check.
+is not the process). That is the whole check: it looks at ONE process and does not look
+for other listeners on the port at use time (the table is read when the proof is made,
+and a process that stopped listening is what drops the entry). Anything else (not
+listening, another process, a process that cannot be read) drops the entry, and the
+next :func:`vouch` proves over HTTP again before any token is sent. It fails closed
+everywhere. No time-based cache sits in front of that check.
 
 **Nobody listening is not a refusal.** When the table is readable and shows nobody on
 the dialled address, or (where it cannot be read, macOS) a connection to it is refused,
@@ -112,11 +116,33 @@ class _Pin:
     started: float
 
 
+class Ticket:
+    """What :func:`vouch` hands the caller that proved a listener, to build the token
+    headers of its own request with (:func:`token_headers`, :meth:`headers`).
+
+    For a listener whose process is remembered it is only the way to ask
+    :func:`token_headers` (the process is looked at again at each use). For one the OS
+    cannot name it is the proof itself, single-use: the first :meth:`headers` carries
+    the token, every later one is empty, and it is held by nobody but the caller that
+    made the proof, so it cannot outlive that caller or go to another listener."""
+
+    __slots__ = ("_once", "_spent", "_url")
+
+    def __init__(self, url: str, *, once: bool) -> None:
+        self._url = url
+        self._once = once
+        self._spent = False
+
+    def headers(self) -> dict[str, str]:
+        if not self._once:
+            return token_headers(self._url)
+        with _lock:
+            spent, self._spent = self._spent, True
+        return {} if spent else backend_token.auth_headers()
+
+
 #: ``(host, port)`` of a listener shown to be ours -> the process that was listening.
 _vouched: dict[tuple[str, int], _Pin] = {}
-#: ``(host, port)`` -> proofs made for one use each, not yet spent (see the module
-#: docstring: where the OS cannot name the listener there is nothing to remember).
-_once: dict[tuple[str, int], int] = {}
 #: ``(host, port)`` -> the sentence its last check ended on, while it keeps failing.
 _refused: dict[tuple[str, int], str] = {}
 _lock = threading.Lock()
@@ -239,7 +265,6 @@ def forget(url: str) -> None:
     if key is not None:
         with _lock:
             _vouched.pop(key, None)
-            _once.pop(key, None)
 
 
 def refusal_for(url: str) -> str | None:
@@ -248,28 +273,15 @@ def refusal_for(url: str) -> str | None:
     return _refused.get(key) if key is not None else None
 
 
-def _spend(key: tuple[str, int]) -> bool:
-    with _lock:
-        left = _once.get(key, 0)
-        if left <= 0:
-            return False
-        _once[key] = left - 1
-        return True
-
-
-def _granted(url: str) -> bool:
-    """Whether the token may go to ``url`` for this request: its listener is
-    :func:`vouched`, or a proof made for this one use is spent."""
-    key = _origin(url)
-    return vouched(url) or (key is not None and _spend(key))
-
-
-def token_headers(url: str) -> dict[str, str]:
+def token_headers(url: str, proved: Ticket | str | None = None) -> dict[str, str]:
     """``backend_token.auth_headers()`` for a request to ``url``, and ``{}`` for a
-    listener that is not :func:`vouched` (and has no proof made for this use): the one
+    listener that is not :func:`vouched` and has no :class:`Ticket` of its own: the one
     place a first-party client takes the token from for a recorded port, so a stranger
-    there gets none."""
-    return backend_token.auth_headers() if _granted(url) else {}
+    there gets none. ``proved`` is what :func:`vouch` returned to this caller (a
+    sentence, or nothing, is no ticket)."""
+    if isinstance(proved, Ticket):
+        return proved.headers()
+    return backend_token.auth_headers() if vouched(url) else {}
 
 
 def _refuse(key: tuple[str, int], sentence: str) -> str:
@@ -349,18 +361,18 @@ def vouch(
     who: str | None = None,
     *,
     seconds: float = backend_token.PROOF_SECONDS,
-) -> str | None:
-    """``None`` when the bearer token may be sent to the listener at ``base_url``, else
-    the sentence saying why not (and that nothing was sent). The proof is
-    ``backend_token.prove``'s, bounded to ``seconds`` in all; what is added here is the
-    process the answer is kept for (:func:`vouched`), or, where the OS cannot name
-    one, a proof good for the next use only (:func:`token_headers`).
+) -> Ticket | str:
+    """A :class:`Ticket` when the bearer token may be sent to the listener at
+    ``base_url``, else the sentence saying why not (and that nothing was sent). The
+    proof is ``backend_token.prove``'s, bounded to ``seconds`` in all; what is added
+    here is the process the answer is kept for (:func:`vouched`), or, where the OS
+    cannot name one, a ticket that is the proof, good for one request.
 
     ``httpx.HTTPError`` from a connection that cannot be made (nobody is listening
     there either) or a proof that does not finish in time is the caller's: a dead or
     stalled listener is not a stranger."""
     if vouched(base_url):
-        return None
+        return Ticket(base_url, once=False)
     key = _origin(base_url)
     if key is None:
         return (
@@ -391,10 +403,8 @@ def vouch(
     with _lock:
         if pin is not None:
             _vouched[key] = pin
-        else:
-            _once[key] = _once.get(key, 0) + 1
         _refused.pop(key, None)
-    return None
+    return Ticket(base_url, once=pin is None)
 
 
 def _require_a_listener(
@@ -425,7 +435,7 @@ def _require_a_listener(
 
 def vouch_url(
     url: str, who: str | None = None, seconds: float = backend_token.PROOF_SECONDS
-) -> str | None:
+) -> Ticket | str:
     """:func:`vouch` over its own short-lived client (no proxy from the environment:
     the request names a loopback port and nothing may route it elsewhere)."""
     import httpx
@@ -438,7 +448,7 @@ async def avouch(
     url: str,
     who: str | None = None,
     budget_seconds: float = backend_token.PROOF_SECONDS,
-) -> str | None:
+) -> Ticket | str:
     """:func:`vouch_url` off the event loop, for the async clients."""
     import anyio
 
@@ -449,8 +459,8 @@ def bearer_auth() -> httpx.Auth:
     """An ``httpx`` auth that adds the token to a request only when its listener is
     :func:`vouched` at that moment (looked at off the event loop for an async client),
     for the clients that are built before the URL they will be used on is known. Where
-    the OS cannot name the listener it proves it for each request, which
-    :func:`token_headers` then spends."""
+    the OS cannot name the listener it proves it for each request and uses the
+    :class:`Ticket` that proof gave right there, which nothing else can reach."""
     import httpx
 
     class _VouchedBearer(httpx.Auth):
@@ -458,12 +468,10 @@ def bearer_auth() -> httpx.Auth:
             self, request: httpx.Request
         ) -> Generator[httpx.Request, httpx.Response, None]:
             url = str(request.url)
-            if not _granted(url):
-                vouch_url(url)
-                if _granted(url):
-                    request.headers.update(backend_token.auth_headers())
-            else:
-                request.headers.update(backend_token.auth_headers())
+            headers = token_headers(url)
+            if not headers:
+                headers = token_headers(url, vouch_url(url))
+            request.headers.update(headers)
             yield request
 
         async def async_auth_flow(
@@ -472,12 +480,11 @@ def bearer_auth() -> httpx.Auth:
             import anyio
 
             url = str(request.url)
-            granted = await anyio.to_thread.run_sync(_granted, url)
-            if not granted:
-                await avouch(url)
-                granted = await anyio.to_thread.run_sync(_granted, url)
-            if granted:
-                request.headers.update(backend_token.auth_headers())
+            headers = await anyio.to_thread.run_sync(token_headers, url)
+            if not headers:
+                proved = await avouch(url)
+                headers = await anyio.to_thread.run_sync(token_headers, url, proved)
+            request.headers.update(headers)
             yield request
 
     return _VouchedBearer()

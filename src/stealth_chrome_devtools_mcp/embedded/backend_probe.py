@@ -171,15 +171,18 @@ def withhold_token() -> Iterator[None]:
         _WITHHOLD.reset(reset)
 
 
-def _headers(url: str) -> dict[str, str]:
+def _headers(
+    url: str, proved: backend_trust.Ticket | str | None = None
+) -> dict[str, str]:
     """What every probe request to ``url`` sends: the JSON-RPC content types plus
     F-1018's bearer token (empty when there is none, which an old backend ignores and
     a new one answers 401 - "not ready", the same fail-closed verdict) - but only to a
-    listener that proved itself (T-23694, ``backend_trust.vouch``, run by each probe
-    before it asks) - and no token at all inside :func:`withhold_token`."""
+    listener that proved itself (T-23694: ``proved`` is what ``backend_trust.vouch``
+    returned to this caller, run by each probe before it asks) - and no token at all
+    inside :func:`withhold_token`."""
     if _WITHHOLD.get():
         return dict(_HEADERS)
-    return {**_HEADERS, **backend_trust.token_headers(url)}
+    return {**_HEADERS, **backend_trust.token_headers(url, proved)}
 
 
 def _request(client_name: str) -> dict[str, object]:
@@ -223,10 +226,15 @@ def probe(url: str, timeout: float, *, client_name: str = LIVENESS_CLIENT) -> st
     verdict = VERDICT_DEAD
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout), trust_env=False) as client:
-            if not _WITHHOLD.get():
-                # the token goes only if it passes
-                backend_trust.vouch(client, url, seconds=timeout)
-            headers = _headers(url)  # once: a proof made for one use covers both calls
+            # the token goes only if it passes
+            proved = (
+                None
+                if _WITHHOLD.get()
+                else backend_trust.vouch(client, url, seconds=timeout)
+            )
+            headers = _headers(
+                url, proved
+            )  # once: a proof for one use covers both calls
             resp = client.post(url, json=_request(client_name), headers=headers)
             verdict = _verdict_of(resp)
             if verdict == VERDICT_ALIVE:
@@ -356,13 +364,13 @@ class Heartbeat:
             return verdict
         try:
             client = self._connection()
-            backend_trust.vouch(
+            proved = backend_trust.vouch(
                 client, self._mcp_url, seconds=timeout
             )  # cached while it holds
             resp = client.get(
                 self._health_url,
                 timeout=timeout,
-                headers=backend_trust.token_headers(self._mcp_url),
+                headers=backend_trust.token_headers(self._mcp_url, proved),
             )
         except Exception as exc:
             _logger.debug("liveness heartbeat failed", exc_info=exc)
@@ -435,9 +443,12 @@ async def await_ready(
             refused = False
             attempt = min(_POLL_ATTEMPT_SECONDS, left)  # never past the deadline
             try:
-                if not _WITHHOLD.get() and await backend_trust.avouch(
-                    url, budget_seconds=attempt
-                ):
+                proved = (
+                    None
+                    if _WITHHOLD.get()
+                    else await backend_trust.avouch(url, budget_seconds=attempt)
+                )
+                if isinstance(proved, str):
                     # The token is not sent, but the wait goes on: the listener may
                     # be a backend that is still writing its registry record or
                     # replacing an old one, and a stranger is told after the grace.
@@ -445,13 +456,15 @@ async def await_ready(
                     if time.monotonic() - refused_since > _REFUSAL_GRACE_SECONDS:
                         _logger.error("%s", backend_trust.refusal_for(url))
                         return False
-                    if _launched_backend_is_gone(port, refused=False):
-                        return False
+                    # Not ``_launched_backend_is_gone``: that forgets the launch record
+                    # when something ANSWERED, and what answered is a listener that has
+                    # not proved itself, which may yet be our child's replacement or may
+                    # leave the port to a dead child we should still hear about.
                     await anyio.sleep(interval)
                     interval = min(interval * 1.5, _POLL_MAX_SECONDS)
                     continue
                 refused_since = None
-                headers = _headers(url)  # once, as in :func:`probe`
+                headers = _headers(url, proved)  # once, as in :func:`probe`
                 resp = await client.post(
                     url, json=_request(client_name), headers=headers, timeout=attempt
                 )
