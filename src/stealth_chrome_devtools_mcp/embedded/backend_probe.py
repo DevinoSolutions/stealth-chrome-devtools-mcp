@@ -89,7 +89,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
-from stealth_chrome_devtools_mcp.embedded import backend_token
+from stealth_chrome_devtools_mcp.embedded import backend_token, backend_trust
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -167,14 +167,15 @@ def withhold_token() -> Iterator[None]:
         _WITHHOLD.reset(reset)
 
 
-def _headers() -> dict[str, str]:
-    """What every probe request sends: the JSON-RPC content types plus F-1018's
-    bearer token (empty when there is none, which an old backend ignores and a
-    new one answers 401 - "not ready", the same fail-closed verdict), or no token
-    at all inside :func:`withhold_token`."""
+def _headers(url: str) -> dict[str, str]:
+    """What every probe request to ``url`` sends: the JSON-RPC content types plus
+    F-1018's bearer token (empty when there is none, which an old backend ignores and
+    a new one answers 401 - "not ready", the same fail-closed verdict) - but only to a
+    listener that proved itself (T-23694, ``backend_trust.vouch``, run by each probe
+    before it asks) - and no token at all inside :func:`withhold_token`."""
     if _WITHHOLD.get():
         return dict(_HEADERS)
-    return {**_HEADERS, **backend_token.auth_headers()}
+    return {**_HEADERS, **backend_trust.token_headers(url)}
 
 
 def _request(client_name: str) -> dict[str, object]:
@@ -218,7 +219,9 @@ def probe(url: str, timeout: float, *, client_name: str = LIVENESS_CLIENT) -> st
     verdict = VERDICT_DEAD
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout)) as client:
-            resp = client.post(url, json=_request(client_name), headers=_headers())
+            if not _WITHHOLD.get():
+                backend_trust.vouch(client, url)  # the token goes only if it passes
+            resp = client.post(url, json=_request(client_name), headers=_headers(url))
             verdict = _verdict_of(resp)
             if verdict == VERDICT_ALIVE:
                 _discard_session(client.delete, url, resp.headers.get("mcp-session-id"))
@@ -344,12 +347,17 @@ class Heartbeat:
                 self._legacy = False  # a replaced backend may serve the route now
             return verdict
         try:
-            resp = self._connection().get(
-                self._health_url, timeout=timeout, headers=backend_token.auth_headers()
+            client = self._connection()
+            backend_trust.vouch(client, self._mcp_url)  # once per listener: cached
+            resp = client.get(
+                self._health_url,
+                timeout=timeout,
+                headers=backend_trust.token_headers(self._mcp_url),
             )
         except Exception as exc:
             _logger.debug("liveness heartbeat failed", exc_info=exc)
             self.close()
+            backend_trust.forget(self._mcp_url)  # whatever answers next proves itself
             self._said_unauthorized = False  # a 401 after an outage is a new run
             return VERDICT_DEAD
         if resp.status_code == _NO_ROUTE_STATUS:
@@ -415,8 +423,13 @@ async def await_ready(
         while time.monotonic() < deadline:
             refused = False
             try:
+                if not _WITHHOLD.get() and await backend_trust.avouch(
+                    url, budget_seconds=_POLL_ATTEMPT_SECONDS
+                ):
+                    _logger.error("%s", backend_trust.refusal_for(url))
+                    return False  # a listener that cannot prove itself is not coming
                 resp = await client.post(
-                    url, json=_request(client_name), headers=_headers()
+                    url, json=_request(client_name), headers=_headers(url)
                 )
                 verdict = _verdict_of(resp)
                 _note(url, verdict)
@@ -476,7 +489,7 @@ def _discard_session(
     if not session_id:
         return
     try:
-        delete(url, headers={**_headers(), "mcp-session-id": session_id})
+        delete(url, headers={**_headers(url), "mcp-session-id": session_id})
     except Exception:
         _logger.debug("probe session cleanup failed", exc_info=True)
 
@@ -488,6 +501,6 @@ async def _discard_session_async(
     if not session_id:
         return
     try:
-        await delete(url, headers={**_headers(), "mcp-session-id": session_id})
+        await delete(url, headers={**_headers(url), "mcp-session-id": session_id})
     except Exception:
         _logger.debug("probe session cleanup failed", exc_info=True)

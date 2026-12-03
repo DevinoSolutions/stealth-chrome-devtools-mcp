@@ -12,10 +12,14 @@ default no longer decides either end.
 from urllib.parse import urlsplit
 
 import httpx
+import pytest
 from fastmcp import FastMCP
 
 from stealth_chrome_devtools_mcp.embedded import backend_probe, singleton
 from test_clean_shutdown_noise import _http_mcp_run_call
+
+# T-23694: the stubs here have no proof route, so the listener is taken as proved
+pytestmark = pytest.mark.usefixtures("trust_every_listener")
 
 
 def test_the_backend_serves_on_the_one_mcp_path():
