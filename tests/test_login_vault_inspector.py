@@ -70,6 +70,22 @@ INSPECTOR_URL = "chrome://inspect/#pages"
 FRONTEND = "devtools://devtools/bundled/devtools_app.html"
 
 
+def _refusal(caught, sentence, label="work"):
+    """What a refused login says, by its fields: the product's sentence is the
+    refusal's ``detail`` (the fix and the trace are added AFTER it, never in it), its
+    ``cause`` is the browser one, and it ends with the command that explains it.
+    Returns the trace line the message carries, "" when it carries none."""
+    facts = vars(caught.value)["login_facts"]
+    assert facts["detail"] == sentence, facts
+    assert facts["cause"] == "browser_not_ready", facts
+    assert facts["next"] == f"`stealthy login why {label}`", facts
+    said = str(caught.value)
+    assert said.startswith(f"{sentence}; next: {facts['next']}"), said
+    head, _, trace = said.partition(" [trace: ")
+    assert head == f"{sentence}; next: {facts['next']}", said
+    return trace.removesuffix("]")
+
+
 async def _browser_of(iid):
     return (await runtime.browser_manager.get_instance(iid))["browser"]
 
@@ -259,7 +275,8 @@ async def test_a_window_that_cannot_be_closed_refuses_the_login(
         )
         with pytest.raises(ToolError) as caught:
             await _run(iid)
-        assert str(caught.value) == debug_port_guard.INSPECTOR_OPEN
+        trace = _refusal(caught, debug_port_guard.INSPECTOR_OPEN)
+        assert "typing the" not in trace, trace  # nothing was typed
         assert not login_seal.sealing(iid)
     assert site.posts == []  # nothing was typed, nothing was sent
 
@@ -400,7 +417,11 @@ async def test_a_login_aborts_when_the_guard_drops_in_the_middle_of_it(
         before = {t for t, _u in await _listed(iid)}
         with pytest.raises(ToolError) as caught:
             await asyncio.wait_for(_run(iid), 30)
-        assert str(caught.value) == debug_port_guard.GUARD_DOWN
+        trace = _refusal(caught, debug_port_guard.GUARD_DOWN)
+        # the password WAS typed and the login was at Enter (the hook that drops the
+        # guard is what Enter would have called), and the refusal came from there
+        assert "typing the password" in trace, trace
+        assert trace.split("; ")[-2].startswith("pressing Enter after the password")
         assert not login_seal.sealing(iid)
         assert {t for t, _u in await _listed(iid)} <= before
         await tab_open.update_targets(browser)
@@ -425,7 +446,8 @@ async def test_a_login_in_a_browser_whose_guard_ended_refuses_to_type(site, tmp_
             await asyncio.sleep(0.05)
         with pytest.raises(ToolError) as caught:
             await _run(iid)
-        assert str(caught.value) == debug_port_guard.GUARD_DOWN
+        trace = _refusal(caught, debug_port_guard.GUARD_DOWN)
+        assert "typing the" not in trace, trace  # not a field was touched
         assert not login_seal.sealing(iid)
     assert site.posts == []
 
@@ -452,7 +474,12 @@ async def test_a_guard_that_ends_during_a_login_stops_it_before_the_password(
         monkeypatch.setattr(login_flow, "_after_username", drop_the_guard)
         with pytest.raises(ToolError) as caught:
             await _run(iid)
-        assert str(caught.value) == debug_port_guard.GUARD_DOWN
+        trace = _refusal(caught, debug_port_guard.GUARD_DOWN)
+        # no step looked for, typed or read the password field; it stopped at the
+        # username step's Enter
+        assert "pressing Enter after the username" in trace, trace
+        for step in ("password field", "typing the password", "reading back the pass"):
+            assert step not in trace, trace
         assert not login_seal.sealing(iid)
     assert [p for p in site.posts if p.get("password")] == []
 

@@ -76,8 +76,16 @@ FORM = """<html><body><form method=post action="/login">
 <button>go</button></form></body></html>"""
 
 
+HOME_SIGNED_IN = (
+    "<html><body><a href=/account>My account</a> <a href=/logout>Log out</a>"
+    "</body></html>"
+)
+HOME_SIGNED_OUT = "<html><body><a href=/login>Sign in</a></body></html>"
+
+
 class Site:
     def __init__(self):
+        self.home = True  # False: "/" answers 404, as the first version of this test
         self.sessions: set[str] = set()
         self.posts = 0
         self.server = None
@@ -106,6 +114,12 @@ def _handler(site):
                 if self._signed_in():
                     return self._send(302, "", [("Location", "/home")])
                 return self._send(200, FORM)
+            if path in ("/", "/home") and site.home:
+                # a real home page, as a site has one: signed in it holds the
+                # account's controls, signed out it offers to sign in
+                if self._signed_in():
+                    return self._send(200, HOME_SIGNED_IN)
+                return self._send(200, HOME_SIGNED_OUT)
             if path == "/home":
                 return self._send(200, "<html><body>HOME</body></html>")
             return self._send(404)
@@ -313,4 +327,34 @@ async def test_no_password_reaches_a_model_a_log_or_an_error_report(
     assert secret_registry.MASK in collected["get_debug_view"]
     assert secret_registry.MASK in collected["backend log file"]
     assert secret_registry.MASK in collected["sentry event"]
+    assert not login_seal.any_sealing(), sealed_state()
+
+
+async def test_a_login_that_cannot_confirm_leaks_no_password_either(site, tmp_path):
+    """The signed-in check opens the site's home page. When that page is an error the
+    login is ``needs_user`` (a cookie alone proves nothing), and that answer, its
+    ``next`` and the places it is kept hold no password either."""
+    site.home = False
+    unlocked_vault(
+        {
+            "work": password_entry(
+                site="127.0.0.1",
+                login_url=site.url("/login"),
+                hosts=["127.0.0.1"],
+                username=USER,
+                password=PASSWORD,
+            )
+        }
+    )
+    async with _browser(tmp_path) as iid:
+        result = await get_fn("login")(instance_id=iid, label="work")
+    assert result["outcome"] == "needs_user", result
+    assert "home page could not be loaded" in result["detail"], result
+    assert result["next"], result
+    assert site.posts == 1  # the password was sent once, to the site and nowhere else
+    where = {
+        "result": _json(result),
+        "audit log": vault_store.AUDIT_PATH.read_text(encoding="utf-8"),
+    }
+    assert [leak for label, text in where.items() for leak in _leaks(label, text)] == []
     assert not login_seal.any_sealing(), sealed_state()
