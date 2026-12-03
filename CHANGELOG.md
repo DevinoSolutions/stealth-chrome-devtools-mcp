@@ -4,9 +4,9 @@
 
 ### A cloner aspect that cannot find its element now fails instead of returning an error record (T-19644)
 
-`extract_element_structure`, `extract_element_events` and `extract_element_assets` (and their `_to_file` forms) used to answer a selector that matched nothing with a normal result, `{"error": "Element not found"}`, and the `_to_file` tools wrote that record to disk and reported a save. They now raise a tool error, `Element not found: <selector>`, like `extract_element_styles` and the DOM tools already did. `extract_element_animations` raised already; its message now names the selector too (`Element not found: #hero`, was `Element not found`).
+`extract_element_structure`, `extract_element_events` and `extract_element_assets` (and their `_to_file` forms) used to answer a selector that matched nothing with a normal result, `{"error": "Element not found"}`, and the `_to_file` tools wrote that record to disk and reported a save. They now raise a tool error, `Element not found: <selector>`, and `extract_element_styles` now names the selector too, so all five aspects raise `Element not found: <selector>`, as the DOM tools do. `extract_element_animations` raised already; its message now names the selector too (`Element not found: #hero`, was `Element not found`).
 
-- A caller that tested the result for an `error` key must catch the tool error instead. The complete-clone tools are unchanged: they still embed one failing aspect as `{"error": "..."}` under its own key and keep the other aspects.
+- A caller that tested the result for an `error` key must catch the tool error instead. The complete-clone tools still embed one failing aspect as `{"error": "..."}` under its own key and keep the other aspects; that record's shape is unchanged, and its text now ends with the selector (`Element not found: #hero`).
 - `extract_related_files` takes no selector and its script has no not-found guard, so it is unchanged in practice; it reads its answer through the same code and would raise on an error record.
 
 ## 2.1.71

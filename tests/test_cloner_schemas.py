@@ -406,7 +406,7 @@ class TestCanonicalEngine:
 
     async def test_styles_raises_when_unresolved(self):
         tab = FakeTab(cdp_responses=_cdp_responses(), select_result=None)
-        with pytest.raises(ToolError, match=r"^Element not found$"):
+        with pytest.raises(ToolError, match=r"^Element not found: #demo$"):
             await _cdc.cdp_element_cloner.extract_element_styles(tab, selector="#demo")
 
     @pytest.mark.parametrize(
