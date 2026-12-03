@@ -37,6 +37,7 @@ import contextlib
 import gzip
 import http.server
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -76,8 +77,24 @@ def _world(monkeypatch, tmp_path):
     monkeypatch.setattr(bt, "read_proof", lambda path=None: SECRET)
     monkeypatch.setattr(backend_registry, "SERVER_STATE_FILE", tmp_path / "server.json")
     _forget_every_listener()
+    # T23694_OS_MODE=machine|all runs this whole file as on macOS for an account that
+    # is not root: the machine's table raises AccessDenied (``machine``), and the
+    # per-process query does as well (``all``). Whatever else, nothing may fail open,
+    # and no backend that proves itself may be refused.
+    mode = _OS_MODE
+    if mode in ("machine", "all"):
+        _os_cannot_say(monkeypatch, machine=True, process=mode == "all")
     yield
     _forget_every_listener()
+
+
+_OS_MODE = os.environ.get("T23694_OS_MODE", "")
+needs_the_table = pytest.mark.skipif(
+    bool(_OS_MODE), reason="reads the machine's table, which this mode denies"
+)
+needs_a_process_to_remember = pytest.mark.skipif(
+    _OS_MODE == "all", reason="the OS names no process, so every use is proved again"
+)
 
 
 def _forget_every_listener() -> None:
@@ -106,6 +123,7 @@ class Listener:
 
     answer: object
     seen: list[Seen] = field(default_factory=list)
+    bind_port: int = 0  # 0: any free port
 
     def __post_init__(self) -> None:
         outer = self
@@ -138,7 +156,9 @@ class Listener:
             def log_message(self, *args):
                 return
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = http.server.ThreadingHTTPServer(
+            ("127.0.0.1", self.bind_port), Handler
+        )
         self.port = self.server.server_port
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -175,7 +195,7 @@ def listeners():
 
 def _proof_from_the_real_middleware(path: str, port: int):
     """What ``BearerTokenMiddleware`` answers ``GET <proof path>`` on a socket bound to
-    ``port``: ``(status, body)``."""
+    ``port``: ``(status, headers, body)``."""
 
     async def never(scope, receive, send):
         raise AssertionError("the proof route is answered by the middleware")
@@ -199,7 +219,8 @@ def _proof_from_the_real_middleware(path: str, port: int):
     asyncio.run(
         bt.BearerTokenMiddleware(never, token=TOKEN, proof=SECRET)(scope, receive, send)
     )
-    return sent[0]["status"], sent[1]["body"]
+    headers = {k.decode(): v.decode() for k, v in sent[0]["headers"]}
+    return sent[0]["status"], headers, sent[1]["body"]
 
 
 def _json(payload: object) -> bytes:
@@ -217,13 +238,27 @@ class Backend:
         bt.UNAUTHORIZED_BODY,
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, pid: object = True) -> None:
+        """``pid``: ``True`` for the real middleware's own pid in the proof (a backend
+        of this release), ``False`` for none (one from before 2.1.72), or a number the
+        backend claims to be, signed with the real secret."""
         self.tool_calls = 0
+        self.pid = pid
 
     def __call__(self, method, path, body, port, authorization):
         if path.startswith(bt.PROOF_PATH):
-            status, proof = _proof_from_the_real_middleware(path, port)
-            return status, {"Content-Type": "text/plain"}, proof
+            status, headers, proof = _proof_from_the_real_middleware(path, port)
+            headers = {"Content-Type": "text/plain", **headers}
+            nonce = path.split("nonce=", 1)[1]
+            if self.pid is False:
+                headers.pop(bt.PID_HEADER, None)
+                headers.pop(bt.PID_PROOF_HEADER, None)
+            elif self.pid is not True:
+                headers[bt.PID_HEADER] = str(self.pid)
+                headers[bt.PID_PROOF_HEADER] = bt.pid_proof_of(
+                    SECRET, port, nonce, self.pid
+                )
+            return status, headers, proof
         if authorization != BEARER:
             return self.UNAUTHORIZED
         return self._serve(method, path, body)
@@ -306,7 +341,7 @@ SQUATTERS = [
 
 
 SQUATTER_SCRIPT = """
-import http.server, sys
+import http.server, socket, sys
 log = sys.argv[2]
 class H(http.server.BaseHTTPRequestHandler):
     def _go(self):
@@ -323,16 +358,18 @@ class H(http.server.BaseHTTPRequestHandler):
     do_GET = do_POST = do_DELETE = _go
     def log_message(self, *a):
         pass
+host = sys.argv[4] if len(sys.argv) > 4 else "127.0.0.1"
 class S(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
-srv = S(("127.0.0.1", int(sys.argv[1])), H)
+    address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+srv = S((host, int(sys.argv[1])), H)
 open(sys.argv[3], "w").write("up")
 srv.serve_forever()
 """
 
 
 @contextlib.contextmanager
-def _squatter_process(port: int, tmp_path):
+def _squatter_process(port: int, tmp_path, host: str = "127.0.0.1"):
     """ANOTHER process that binds ``port`` (call it after the listener there is closed)
     and records the ``Authorization`` of every request, answering 200 to all of them.
     Yields a function returning the tokens it was sent."""
@@ -340,7 +377,7 @@ def _squatter_process(port: int, tmp_path):
     script.write_text(SQUATTER_SCRIPT)
     log.write_text("")
     child = subprocess.Popen(
-        [sys.executable, "-I", str(script), str(port), str(log), str(ready)],
+        [sys.executable, "-I", str(script), str(port), str(log), str(ready), host],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -586,6 +623,7 @@ def test_a_backend_that_proves_itself_is_sent_the_token_on_every_path(
     assert [s for s in backend.seen if s.path.startswith("/mcp") and s.method == "POST"]
 
 
+@needs_a_process_to_remember
 def test_the_backend_is_proved_once_across_probes_beats_and_calls(
     listeners, monkeypatch
 ):
@@ -603,6 +641,7 @@ def test_the_backend_is_proved_once_across_probes_beats_and_calls(
     assert len(backend.proofs) == 1
 
 
+@needs_a_process_to_remember
 def test_each_port_is_its_own_proof(listeners):
     first, _ = _backend(listeners)
     second, _ = _backend(listeners)
@@ -648,6 +687,7 @@ def test_a_squatter_on_the_port_of_a_backend_whose_process_still_lives_gets_no_t
         assert tokens() == []
 
 
+@needs_a_process_to_remember
 def test_a_pid_that_is_not_the_proven_process_is_not_trusted(listeners, monkeypatch):
     from stealth_chrome_devtools_mcp.embedded import backend_trust
 
@@ -660,40 +700,383 @@ def test_a_pid_that_is_not_the_proven_process_is_not_trusted(listeners, monkeypa
     assert backend_trust.token_headers(backend.url) == {}
 
 
-def test_when_the_os_cannot_say_nothing_is_trusted_and_nothing_is_sent(
-    listeners, monkeypatch
-):
-    """Fails closed: no process named, so the proof is made and the token is still
-    withheld, and the backend's own 401 follows (alive, refusing only us)."""
+def _a_port_nobody_listens_on() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def test_a_port_nobody_listens_on_is_a_connection_that_cannot_be_made(monkeypatch):
+    """The CI red on ecfce31d: a cold start polls a port that nothing has bound yet,
+    and in a state directory that has no ``backend.proof`` yet. The proof's "no
+    secret" answer is made BEFORE any network, so that dead port was reported as a
+    refusal (a stranger) and ended the readiness wait at once. Nobody listening is not
+    a stranger: it is ``ConnectError``, which the wait retries."""
     from stealth_chrome_devtools_mcp.embedded import backend_trust
 
-    backend, _ = _backend(listeners)
-    assert backend_probe.ready(backend.url, 2.0)
-    sent = len(backend.tokens)
+    monkeypatch.setattr(bt, "read_proof", lambda path=None: None)
+    url = f"http://127.0.0.1:{_a_port_nobody_listens_on()}/mcp/"
+    with pytest.raises(httpx.ConnectError):
+        backend_trust.vouch_url(url)
+    assert backend_trust.refusal_for(url) is None
+
+
+def test_the_cold_start_poll_waits_for_a_backend_that_binds_late(
+    listeners, monkeypatch
+):
+    """Real sockets, in the order a real start has: the port is dead and the proof
+    secret does not exist, then the backend writes it and binds. The poll must get
+    through to a ready backend, and the token must go only after the proof."""
+    backend = Backend()
+    port = _a_port_nobody_listens_on()
+    up = threading.Event()
+    monkeypatch.setattr(
+        bt, "read_proof", lambda path=None: SECRET if up.is_set() else None
+    )
+    made: list[Listener] = []
+
+    def bind_later() -> None:
+        time.sleep(0.6)
+        up.set()  # the backend writes backend.proof, THEN binds
+        made.append(Listener(backend, bind_port=port))
+
+    threading.Thread(target=bind_later, daemon=True).start()
+    try:
+        ready = asyncio.run(
+            backend_probe.await_ready(f"http://127.0.0.1:{port}/mcp/", 20.0)
+        )
+    finally:
+        for one in made:
+            one.close()
+    assert ready is True
+    seen = made[0].seen
+    assert seen and seen[0].path.startswith(bt.PROOF_PATH) and not seen[0].authorization
+    first_token = next(i for i, s in enumerate(seen) if s.authorization)
+    assert any(s.path.startswith(bt.PROOF_PATH) for s in seen[:first_token])
+
+
+def test_a_refusal_that_clears_inside_the_grace_does_not_end_the_cold_start_wait(
+    listeners,
+):
+    """A backend being replaced answers the proof with its predecessor's secret for a
+    moment. That is a refusal now and a ready backend a second later, so the wait
+    goes on (and sends no token meanwhile); only one that persists is given up on."""
+    backend = Backend()
+    replaced_at = time.monotonic() + 1.5
+
+    def answer(method, path, body, port, authorization):
+        if time.monotonic() < replaced_at:
+            return 404, {}, b"not here yet"
+        return backend(method, path, body, port, authorization)
+
+    seat = listeners(answer)
+    assert asyncio.run(backend_probe.await_ready(seat.url, 20.0)) is True
+    first_token = next(i for i, s in enumerate(seat.seen) if s.authorization)
+    assert all(not s.authorization for s in seat.seen[:first_token])
+    assert any(s.path.startswith(bt.PROOF_PATH) for s in seat.seen[:first_token])
+
+
+def _os_cannot_say(monkeypatch, *, machine: bool = True, process: bool = True) -> None:
+    """The OS refusing to answer, as macOS does an account that is not root (the
+    machine's table) and as any OS may a process it will not describe."""
 
     def denied(*_a, **_k):
         raise psutil.AccessDenied(0)
 
-    monkeypatch.setattr(psutil.Process, "net_connections", denied)
-    monkeypatch.setattr(psutil, "net_connections", denied)
-    assert backend_trust.token_headers(backend.url) == {}
-    assert backend_probe.probe(backend.url, 2.0) == backend_probe.VERDICT_UNAUTHORIZED
-    refusal = backend_trust.refusal_for(backend.url)
-    assert refusal and "`stealthy restart`" in refusal
-    assert f"port {backend.port}" in refusal and "nothing was sent" in refusal
-    assert len(backend.tokens) == sent
+    if machine:
+        monkeypatch.setattr(psutil, "net_connections", denied)
+    if process:
+        monkeypatch.setattr(psutil.Process, "net_connections", denied)
 
 
-def test_a_listener_that_changes_hands_during_the_proof_is_refused(
+def test_when_the_os_cannot_say_a_proving_backend_is_proved_again_at_every_use(
     listeners, monkeypatch
 ):
+    """The OS silent, for the machine and for the process: nothing can be remembered, so
+    each use is proved first, is sent the token for that use only, and is never refused
+    for the OS's silence (macOS, an account that is not root)."""
     from stealth_chrome_devtools_mcp.embedded import backend_trust
 
     backend, _ = _backend(listeners)
-    named = iter([backend_trust._Pin(1, 1.0), backend_trust._Pin(2, 1.0)])
-    monkeypatch.setattr(backend_trust, "_listener_of", lambda _port: next(named))
+    assert backend_probe.ready(backend.url, 2.0)
+    _os_cannot_say(monkeypatch)
+    assert backend_trust.token_headers(backend.url) == {}  # the old entry is no good
+    start = len(backend.seen)
+    for _ in range(3):
+        assert backend_probe.probe(backend.url, 2.0) == backend_probe.VERDICT_ALIVE
+    # every use is its own proof, then the token for that use (the call and its cleanup)
+    kinds = [
+        "proof" if s.path.startswith(bt.PROOF_PATH) else s.method
+        for s in backend.seen[start:]
+    ]
+    assert kinds == ["proof", "POST", "DELETE"] * 3
+    assert all(s.authorization for s in backend.seen[start:] if s.method != "GET")
+    assert backend_trust.refusal_for(backend.url) is None
+    assert backend_trust.token_headers(backend.url) == {}  # nothing is left over
+
+
+def test_when_the_os_cannot_say_a_listener_that_does_not_prove_gets_nothing(
+    listeners, monkeypatch, tmp_path
+):
+    """The same silence is no way past the proof: a stranger is still refused."""
+    backend, _ = _backend(listeners)
+    backend.close()
+    _os_cannot_say(monkeypatch)
+    with _squatter_process(backend.port, tmp_path) as tokens:
+        backend_probe.probe(backend.url, 2.0)
+        _clients(backend.url)
+        assert tokens() == []
+
+
+@needs_the_table
+def test_a_backend_from_before_the_pid_in_the_proof_is_named_by_the_table(
+    listeners,
+):
+    """No pid in the proof (2.1.71): the machine's table names the one listener, and it
+    is remembered like any other."""
+    from stealth_chrome_devtools_mcp.embedded import backend_trust
+
+    old = listeners(Backend(pid=False))
+    assert backend_probe.ready(old.url, 2.0)
+    assert backend_trust.vouched(old.url)
+    proofs = len(old.proofs)
+    backend_probe.probe(old.url, 2.0)
+    assert len(old.proofs) == proofs  # remembered: not proved again
+
+
+@needs_a_process_to_remember
+def test_the_pid_the_backend_signs_is_the_process_that_is_remembered(listeners):
+    from stealth_chrome_devtools_mcp.embedded import backend_trust
+
+    backend, _ = _backend(listeners)
+    assert backend_probe.ready(backend.url, 2.0)
+    pin = backend_trust._vouched[("127.0.0.1", backend.port)]
+    assert pin.pid == psutil.Process().pid  # the listener lives in this process
+
+
+@needs_a_process_to_remember
+def test_a_pid_that_does_not_listen_is_refused_though_the_proof_holds(
+    listeners, tmp_path
+):
+    """A listener that holds the secret but names another process (here, one that
+    is alive and listens nowhere) is not shown to be the listener: refused, no token."""
+    sleeper = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        stdin=subprocess.DEVNULL,
+    )
+    try:
+        liar = listeners(Backend(pid=sleeper.pid))
+        assert backend_probe.probe(liar.url, 2.0) == backend_probe.VERDICT_UNAUTHORIZED
+        assert liar.tokens == []
+    finally:
+        sleeper.kill()
+        sleeper.wait(10)
+
+
+@needs_the_table
+def test_a_pid_with_a_forged_signature_is_no_pid(listeners):
+    """The pid has to be signed under the secret: an unsigned or mis-signed one is
+    ignored, and the machine's table decides as for a backend that gave none."""
+    from stealth_chrome_devtools_mcp.embedded import backend_trust
+
+    class Forger(Backend):
+        def __call__(self, method, path, body, port, authorization):
+            status, headers, payload = super().__call__(
+                method, path, body, port, authorization
+            )
+            if path.startswith(bt.PROOF_PATH):
+                headers[bt.PID_HEADER] = "1"
+                headers[bt.PID_PROOF_HEADER] = "0" * 64
+            return status, headers, payload
+
+    seat = listeners(Forger())
+    assert backend_probe.ready(seat.url, 2.0)
+    assert backend_trust._vouched[("127.0.0.1", seat.port)].pid == os.getpid()
+
+
+@needs_the_table
+def test_a_listener_that_changes_hands_during_the_proof_is_refused(
+    listeners, monkeypatch, tmp_path
+):
+    """Another process starts listening on the dialled address while the proof runs
+    (the table shows two): refused, and nothing is sent."""
+    backend, _ = _backend(listeners)
+    real = psutil.net_connections
+    calls: list[int] = []
+
+    def with_a_second_listener(kind="inet"):
+        calls.append(1)
+        rows = real(kind=kind)
+        if len(calls) == 1:
+            return rows
+        extra = [
+            c._replace(pid=os.getpid() + 1)
+            for c in rows
+            if c.status == psutil.CONN_LISTEN and c.laddr.port == backend.port
+        ]
+        return rows + extra
+
+    monkeypatch.setattr(psutil, "net_connections", with_a_second_listener)
     assert backend_probe.probe(backend.url, 2.0) == backend_probe.VERDICT_UNAUTHORIZED
     assert backend.tokens == []
+    assert "also listens" in (backend_trust_refusal(backend.url) or "")
+
+
+def backend_trust_refusal(url: str) -> str | None:
+    from stealth_chrome_devtools_mcp.embedded import backend_trust
+
+    return backend_trust.refusal_for(url)
+
+
+@needs_the_table
+def test_a_listener_the_os_will_not_name_on_the_dialled_address_is_not_trusted(
+    listeners, monkeypatch
+):
+    """Linux names the owner of a socket only for an account that may look; a LISTEN
+    row with no pid on the address we dial is not attributable, and fails closed."""
+    backend, _ = _backend(listeners)
+    real = psutil.net_connections
+
+    def unnamed(kind="inet"):
+        return [
+            c._replace(pid=None) if c.laddr and c.laddr.port == backend.port else c
+            for c in real(kind=kind)
+        ]
+
+    monkeypatch.setattr(psutil, "net_connections", unnamed)
+    assert backend_probe.probe(backend.url, 2.0) == backend_probe.VERDICT_UNAUTHORIZED
+    assert backend.tokens == []
+
+
+@needs_the_table
+def test_a_listener_that_appears_between_the_looks_is_not_refused(
+    listeners, monkeypatch
+):
+    """The table is read before the backend is in it and the proof reaches it after:
+    the looks disagree because the backend came up, not because a stranger took the
+    port (the six "operating system did not name one process" lines of the CI run)."""
+    backend, _ = _backend(listeners)
+    real = psutil.net_connections
+    calls: list[int] = []
+
+    def late(kind="inet"):
+        calls.append(1)
+        return [] if len(calls) == 1 else real(kind=kind)
+
+    monkeypatch.setattr(psutil, "net_connections", late)
+    assert backend_probe.probe(backend.url, 2.0) == backend_probe.VERDICT_DEAD
+    assert backend.tokens == [] and backend_trust_refusal(backend.url) is None
+    assert backend_probe.probe(backend.url, 2.0) == backend_probe.VERDICT_ALIVE
+    assert backend.tokens  # waited for, and proved on the next look
+
+
+def _ipv6_loopback_works() -> bool:
+    try:
+        with socket.socket(socket.AF_INET6) as probe:
+            probe.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(not _ipv6_loopback_works(), reason="no IPv6 loopback")
+def test_a_listener_on_an_address_we_do_not_dial_does_not_refuse_the_backend(
+    listeners, tmp_path, monkeypatch
+):
+    """Any local account can bind ``[::1]:P`` beside the backend's ``127.0.0.1:P``. It
+    can never receive a connection we make, and counting it refused a healthy backend
+    for good (and, 120 s later, the 401 rule evicted it)."""
+    backend, _ = _backend(listeners)
+    ready = tmp_path / "up"
+    log = tmp_path / "seen.log"
+    script = tmp_path / "squat.py"
+    script.write_text(SQUATTER_SCRIPT)
+    log.write_text("")
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            str(script),
+            str(backend.port),
+            str(log),
+            str(ready),
+            "::1",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not ready.exists():
+            assert child.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        assert backend_probe.probe(backend.url, 2.0) == backend_probe.VERDICT_ALIVE
+        _clients(backend.url)
+        assert backend.tokens
+        assert log.read_text() == ""  # the squatter was never connected to
+        assert backend_trust_refusal(backend.url) is None
+    finally:
+        child.kill()
+        child.wait(10)
+
+
+@needs_the_table
+def test_a_listener_on_the_dialled_address_beside_the_backend_refuses_it(
+    listeners, tmp_path
+):
+    """The other side of the same rule: a second process on the WILDCARD of the same
+    family can receive our connection, so the backend is not shown to be the only
+    listener and nothing is sent (where the OS lets it bind beside the backend)."""
+    backend, _ = _backend(listeners)
+    ready = tmp_path / "up"
+    log = tmp_path / "seen.log"
+    script = tmp_path / "squat.py"
+    script.write_text(SQUATTER_SCRIPT)
+    log.write_text("")
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-I",
+            str(script),
+            str(backend.port),
+            str(log),
+            str(ready),
+            "0.0.0.0",
+        ],  # noqa: S104  PERMANENT(a test squatter on the wildcard)
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            if child.poll() is not None or time.monotonic() > deadline:
+                pytest.skip("this OS does not let a wildcard bind beside the backend")
+            time.sleep(0.05)
+        assert (
+            backend_probe.probe(backend.url, 2.0) == backend_probe.VERDICT_UNAUTHORIZED
+        )
+        assert backend.tokens == []
+    finally:
+        child.kill()
+        child.wait(10)
+
+
+def test_the_cold_start_poll_is_capped_at_its_deadline_and_says_why_it_failed(
+    dribbler,
+):
+    """One proof is given what is LEFT of the wait, not the poll's 10 s, and a listener
+    too slow to prove itself ends the wait with that said (not a bare timeout)."""
+    one = dribbler(0.3)
+    started = time.monotonic()
+    assert asyncio.run(backend_probe.await_ready(one.url, 3.0)) is False
+    assert time.monotonic() - started < 4.5
+    from stealth_chrome_devtools_mcp.embedded import backend_trust
+
+    sentence = backend_trust.refusal_for(one.url)
+    assert sentence and "too slowly" in sentence
+    assert f"port {one.port}" in sentence and "`stealthy restart`" in sentence
 
 
 def test_a_proof_that_cannot_be_made_leaves_the_chain_to_the_backends_own_401(
@@ -713,6 +1096,7 @@ def test_a_proof_that_cannot_be_made_leaves_the_chain_to_the_backends_own_401(
     assert backend.tokens == []
 
 
+@needs_a_process_to_remember
 def test_a_failed_heartbeat_makes_the_next_one_prove_the_listener_again(listeners):
     from stealth_chrome_devtools_mcp.embedded import backend_trust
 
@@ -728,20 +1112,21 @@ def test_a_failed_heartbeat_makes_the_next_one_prove_the_listener_again(listener
         beat.close()
 
 
+@needs_a_process_to_remember
 def test_the_bridge_transport_sends_the_token_to_a_proved_listener_only(listeners):
-    from stealth_chrome_devtools_mcp.embedded import backend_trust
 
     backend, _ = _backend(listeners)
 
     async def go():
         async with backend_client.http_client(None) as client:
-            await client.get(backend.url)  # not proved yet: no token
-            assert await backend_trust.avouch(backend.url) is None
+            await client.get(backend.url)  # proves the listener itself first
             await client.get(backend.url)
 
     asyncio.run(go())
     asked = [s for s in backend.seen if not s.path.startswith(bt.PROOF_PATH)]
-    assert [s.authorization for s in asked] == [None, BEARER]
+    assert [s.authorization for s in asked] == [BEARER, BEARER]
+    assert backend.seen[0].path.startswith(bt.PROOF_PATH)  # the proof came first
+    assert len(backend.proofs) == 1  # and once: the process is what is remembered
 
 
 # ------------------------------------------------- the same sentence as the proof's own
@@ -792,16 +1177,6 @@ def test_a_listener_that_dribbles_its_proof_is_given_up_on_at_the_deadline(dribb
     with pytest.raises(httpx.ReadTimeout):
         backend_trust.vouch_url(one.url, "the listener", 1.0)
     assert time.monotonic() - started < 4.0
-
-
-def test_the_cold_start_poll_keeps_its_own_deadline_against_a_dribbler(
-    dribbler, monkeypatch
-):
-    monkeypatch.setattr(backend_probe, "_POLL_ATTEMPT_SECONDS", 1.0)
-    one = dribbler(0.3)
-    started = time.monotonic()
-    assert asyncio.run(backend_probe.await_ready(one.url, 3.0)) is False
-    assert time.monotonic() - started < 9.0
 
 
 # --------------------------------------------------- no client reads an environment proxy

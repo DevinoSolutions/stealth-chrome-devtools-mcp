@@ -140,6 +140,10 @@ _POLL_START_SECONDS = 0.1
 _POLL_MAX_SECONDS = 1.0
 #: The per-attempt transport budget inside the polling loop.
 _POLL_ATTEMPT_SECONDS = 10.0
+#: How long a listener that will not prove itself is waited on before the wait gives
+#: up on it (T-23694): a cold start races its own registry record, a replaced
+#: backend its old one, and neither is a stranger.
+_REFUSAL_GRACE_SECONDS = 5.0
 
 _HEADERS = {
     "Accept": "application/json, text/event-stream",
@@ -222,10 +226,13 @@ def probe(url: str, timeout: float, *, client_name: str = LIVENESS_CLIENT) -> st
             if not _WITHHOLD.get():
                 # the token goes only if it passes
                 backend_trust.vouch(client, url, seconds=timeout)
-            resp = client.post(url, json=_request(client_name), headers=_headers(url))
+            headers = _headers(url)  # once: a proof made for one use covers both calls
+            resp = client.post(url, json=_request(client_name), headers=headers)
             verdict = _verdict_of(resp)
             if verdict == VERDICT_ALIVE:
-                _discard_session(client.delete, url, resp.headers.get("mcp-session-id"))
+                _discard_session(
+                    client.delete, url, resp.headers.get("mcp-session-id"), headers
+                )
     except Exception as exc:
         _logger.debug("liveness probe attempt failed", exc_info=exc)
     if not _WITHHOLD.get():
@@ -420,25 +427,42 @@ async def await_ready(
     port = urlsplit(url).port
     deadline = time.monotonic() + deadline_seconds
     interval = _POLL_START_SECONDS
+    refused_since: float | None = None
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(_POLL_ATTEMPT_SECONDS), trust_env=False
     ) as client:
-        while time.monotonic() < deadline:
+        while (left := deadline - time.monotonic()) > 0:
             refused = False
+            attempt = min(_POLL_ATTEMPT_SECONDS, left)  # never past the deadline
             try:
                 if not _WITHHOLD.get() and await backend_trust.avouch(
-                    url, budget_seconds=_POLL_ATTEMPT_SECONDS
+                    url, budget_seconds=attempt
                 ):
-                    _logger.error("%s", backend_trust.refusal_for(url))
-                    return False  # a listener that cannot prove itself is not coming
+                    # The token is not sent, but the wait goes on: the listener may
+                    # be a backend that is still writing its registry record or
+                    # replacing an old one, and a stranger is told after the grace.
+                    refused_since = refused_since or time.monotonic()
+                    if time.monotonic() - refused_since > _REFUSAL_GRACE_SECONDS:
+                        _logger.error("%s", backend_trust.refusal_for(url))
+                        return False
+                    if _launched_backend_is_gone(port, refused=False):
+                        return False
+                    await anyio.sleep(interval)
+                    interval = min(interval * 1.5, _POLL_MAX_SECONDS)
+                    continue
+                refused_since = None
+                headers = _headers(url)  # once, as in :func:`probe`
                 resp = await client.post(
-                    url, json=_request(client_name), headers=_headers(url)
+                    url, json=_request(client_name), headers=headers, timeout=attempt
                 )
                 verdict = _verdict_of(resp)
                 _note(url, verdict)
                 if verdict == VERDICT_ALIVE:
                     await _discard_session_async(
-                        client.delete, url, resp.headers.get("mcp-session-id")
+                        client.delete,
+                        url,
+                        resp.headers.get("mcp-session-id"),
+                        headers,
                     )
                     backend_exit.ready(port)
                     return True
@@ -450,6 +474,10 @@ async def await_ready(
                 return False
             await anyio.sleep(interval)
             interval = min(interval * 1.5, _POLL_MAX_SECONDS)
+    if sentence := backend_trust.refusal_for(url):
+        # The wait ended on a listener that never proved itself (a refusal inside the
+        # grace, or one too slow to prove): say that, not only that time ran out.
+        _logger.error("%s", sentence)
     return False
 
 
@@ -480,7 +508,10 @@ def _launched_backend_is_gone(port: int | None, *, refused: bool) -> bool:
 
 
 def _discard_session(
-    delete: Callable[..., object], url: str, session_id: str | None
+    delete: Callable[..., object],
+    url: str,
+    session_id: str | None,
+    headers: dict[str, str],
 ) -> None:
     """Terminate the throwaway session the probe just minted.
 
@@ -492,18 +523,21 @@ def _discard_session(
     if not session_id:
         return
     try:
-        delete(url, headers={**_headers(url), "mcp-session-id": session_id})
+        delete(url, headers={**headers, "mcp-session-id": session_id})
     except Exception:
         _logger.debug("probe session cleanup failed", exc_info=True)
 
 
 async def _discard_session_async(
-    delete: Callable[..., Awaitable[object]], url: str, session_id: str | None
+    delete: Callable[..., Awaitable[object]],
+    url: str,
+    session_id: str | None,
+    headers: dict[str, str],
 ) -> None:
     """:func:`_discard_session`, awaited — same contract, same reasons."""
     if not session_id:
         return
     try:
-        await delete(url, headers={**_headers(url), "mcp-session-id": session_id})
+        await delete(url, headers={**headers, "mcp-session-id": session_id})
     except Exception:
         _logger.debug("probe session cleanup failed", exc_info=True)
