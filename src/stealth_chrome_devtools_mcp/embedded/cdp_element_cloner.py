@@ -601,7 +601,7 @@ class CDPElementCloner:
             }
 
             js_code = self._load_js_file("extract_structure.js", selector, options)
-            return js_aspect_answer.parsed(await tab.evaluate(js_code))
+            return js_aspect_answer.parsed(await tab.evaluate(js_code), selector)
         except ToolError:
             raise
         except Exception as e:
@@ -631,7 +631,7 @@ class CDPElementCloner:
             }
 
             js_code = self._load_js_file("extract_events.js", selector, options)
-            return js_aspect_answer.parsed(await tab.evaluate(js_code))
+            return js_aspect_answer.parsed(await tab.evaluate(js_code), selector)
         except ToolError:
             raise
         except Exception as e:
@@ -668,22 +668,7 @@ class CDPElementCloner:
                 "max_keyframes": max_keyframes,
             }
             js_code = self._load_js_file("extract_animations.js", selector, options)
-            facts = js_aspect_answer.parsed(await tab.evaluate(js_code))
-            if "error" in facts:
-                # The collector reports its own miss inside the JSON, and this
-                # aspect RAISES it rather than handing the record back.
-                #
-                # It is the only one of the five that does. The other four JS
-                # scripts still answer an unresolved selector with
-                # ``{"error": "Element not found"}`` and their aspects still
-                # RETURN it — a tool return in the shape convention 2 bans,
-                # outside any named KEEP. F-872 deliberately did not change it:
-                # that is an error-convention decision (F-858's unfinished
-                # business), not a transport one, and folding it into a
-                # transport fix would hide a behaviour change. Named as a
-                # follow-up in
-                # audit/stage2/finding_F872_cloner_nested_bidi_nodes.md §6.
-                raise ToolError(str(facts["error"]))
+            facts = js_aspect_answer.parsed(await tab.evaluate(js_code), selector)
             return animation_analysis.analyze(facts, options)
         except ToolError:
             raise
@@ -729,7 +714,7 @@ class CDPElementCloner:
                 "$FETCH_EXTERNAL", "true" if fetch_external else "false"
             )
 
-            asset_data = js_aspect_answer.parsed(await tab.evaluate(js_code))
+            asset_data = js_aspect_answer.parsed(await tab.evaluate(js_code), selector)
 
             if fetch_external and isinstance(asset_data, dict):
                 asset_data["external_assets"] = {}
@@ -788,7 +773,7 @@ class CDPElementCloner:
             )
             js_code = js_code.replace("$MAX_DEPTH", str(max_depth))
 
-            file_data = js_aspect_answer.parsed(await tab.evaluate(js_code))
+            file_data = js_aspect_answer.parsed(await tab.evaluate(js_code), selector)
 
             if follow_imports and max_depth > 0 and isinstance(file_data, dict):
                 await self._fetch_and_analyze_files(file_data)

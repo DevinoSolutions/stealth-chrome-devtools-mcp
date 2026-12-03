@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### A cloner aspect that cannot find its element now fails instead of returning an error record (T-19644)
+
+`extract_element_structure`, `extract_element_events` and `extract_element_assets` (and their `_to_file` forms) used to answer a selector that matched nothing with a normal result, `{"error": "Element not found"}`, and the `_to_file` tools wrote that record to disk and reported a save. They now raise a tool error, `Element not found: <selector>`, like `extract_element_styles` and the DOM tools already did. `extract_element_animations` raised already; its message now names the selector too (`Element not found: #hero`, was `Element not found`).
+
+- A caller that tested the result for an `error` key must catch the tool error instead. The complete-clone tools are unchanged: they still embed one failing aspect as `{"error": "..."}` under its own key and keep the other aspects.
+- `extract_related_files` takes no selector and its script has no not-found guard, so it is unchanged in practice; it reads its answer through the same code and would raise on an error record.
+
 ## 2.1.71
 
 ### `stealthy vault add amazon.ca`: a login by its site (T-22231)

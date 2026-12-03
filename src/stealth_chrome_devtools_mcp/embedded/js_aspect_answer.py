@@ -71,8 +71,15 @@ def unexpected_type(value: object) -> ToolError:
     return ToolError(f"Unexpected return type: {type(value)} (raw: {value!s:.400})")
 
 
-def parsed(raw: object) -> dict[str, object]:
-    """One aspect script's ``tab.evaluate`` answer, as a plain Python dict."""
+def parsed(raw: object, selector: str | None = None) -> dict[str, object]:
+    """One aspect script's ``tab.evaluate`` answer, as a plain Python dict.
+
+    A script that cannot find its element answers ``{"error": "Element not
+    found"}`` INSIDE its JSON (T-19644). That is a failure, so it RAISES here —
+    the one place every aspect reads its answer — instead of travelling back to
+    the caller as a success result. ``selector`` rides in the message when the
+    aspect has one, as the dom tools' own not-found does.
+    """
     if isinstance(raw, uc.cdp.runtime.ExceptionDetails):
         raise js_error(raw)
     if not isinstance(raw, str):
@@ -80,4 +87,7 @@ def parsed(raw: object) -> dict[str, object]:
     answer = json.loads(raw)
     if not isinstance(answer, dict):
         raise unexpected_type(answer)
+    if "error" in answer:
+        named = f": {selector}" if selector else ""
+        raise ToolError(f"{answer['error']}{named}")
     return answer

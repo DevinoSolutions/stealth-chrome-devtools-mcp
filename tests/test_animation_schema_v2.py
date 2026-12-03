@@ -332,7 +332,9 @@ class TestTransport:
         # Q4 asked this aspect to keep PARITY with the other five. Under F-858
         # all six raise ToolError, so parity is now a raise carrying the
         # collector's own words — not the collector payload handed back verbatim.
-        with pytest.raises(ToolError, match=r"^Element not found$"):
+        # T-19644: and the selector, as every JS aspect now reads its answer
+        # through the one ``js_aspect_answer.parsed``.
+        with pytest.raises(ToolError, match=r"^Element not found: #hero$"):
             await extract({"error": "Element not found"})
 
     async def test_selector_is_required(self):
