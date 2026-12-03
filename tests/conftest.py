@@ -767,3 +767,18 @@ def _no_account_key_store(monkeypatch):
     from stealth_chrome_devtools_mcp.embedded import device_key
 
     monkeypatch.setattr(device_key, "store_name", lambda: None)
+
+
+@pytest.fixture
+def trust_every_listener(monkeypatch):
+    """The stub listener a test stands up is taken for this user's backend (T-23694).
+
+    Since the bearer token goes only to a listener that has been through
+    ``backend_trust.vouch``, a test whose stub has no proof route would be refused
+    before it reached what it pins. This is the one place that says so, for the tests
+    that are about something else; ``test_backend_trust.py`` is about the proof, and
+    runs without it, against real listeners.
+    """
+    from stealth_chrome_devtools_mcp.embedded import backend_trust
+
+    monkeypatch.setattr(backend_trust, "vouched", lambda _url: True)

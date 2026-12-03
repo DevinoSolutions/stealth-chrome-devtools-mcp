@@ -79,7 +79,7 @@ from stealth_chrome_devtools_mcp.embedded import backend_registry
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
     import httpx
@@ -659,7 +659,7 @@ def prove(client: httpx.Client, base_url: str, who: str = "the listener") -> str
     request that carries the token, a password or a key; ``httpx.HTTPError`` from a
     refused connection is the caller's to handle (a dead listener is not a
     stranger)."""
-    why = _unproven(client, base_url)
+    why = unproven(client, base_url)
     if why is None:
         return None
     return (
@@ -687,7 +687,7 @@ _PROOF_BODY_CAP = 256
 _ENCODED = (
     "it answered the proof request with an encoded body (a Content-Encoding header), "
     "which a proof, 64 plain hex characters, never is; anything that does so is not "
-    "this user's backend"
+    "this user's backend, and `stealthy restart` starts one that is"
 )
 
 
@@ -712,14 +712,41 @@ def _read_capped(reply: httpx.Response) -> bytes | None:
     return body
 
 
-def _unproven(client: httpx.Client, base_url: str) -> str | None:
-    secret = read_proof()
+_NO_SECRET = (
+    f"this shell has no backend proof secret to check it against "
+    f"({PROOF_FILE_NAME} is made when a backend starts; `stealthy restart` "
+    "starts one)"
+)
+
+#: What a listener with no proof route at all answers: a backend of an older RELEASE.
+#: An older preview (a token, no proof) answers its own 401 and is refused.
+_NO_ROUTE_STATUS = 404
+
+
+def _bad_reply(reply: httpx.Response, secret: str | None) -> str | None:
+    """Why ``reply`` cannot be a proof, from its status and headers alone (before a
+    byte of its body is read), or ``None``."""
     if not secret:
-        return (
-            f"this shell has no backend proof secret to check it against "
-            f"({PROOF_FILE_NAME} is made when a backend starts; `stealthy restart` "
-            "starts one)"
-        )
+        return _NO_SECRET
+    if reply.status_code != 200:  # noqa: PLR2004  PERMANENT(HTTP OK)
+        return _NO_PROOF.format(status=reply.status_code)
+    return _ENCODED if _encoded(reply) else None
+
+
+def unproven(
+    client: httpx.Client,
+    base_url: str,
+    *,
+    no_route: Callable[[], str | None] | None = None,
+) -> str | None:
+    """Why ``base_url``'s listener is not this user's backend, or ``None`` when it
+    proved itself. ``no_route`` is ``backend_trust.vouch``'s: asked what to make of a
+    listener that answers 404 (and then BEFORE the secret is looked for, because an
+    old release makes no proof for a shell to hold one of); without it a 404 is a
+    refusal like any other status and a shell with no secret asks nothing."""
+    secret = read_proof()
+    if not secret and no_route is None:
+        return _NO_SECRET
     nonce = secrets.token_hex(16)
     parts = urllib.parse.urlsplit(base_url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -729,10 +756,10 @@ def _unproven(client: httpx.Client, base_url: str) -> str | None:
     with client.stream(
         "GET", url.geturl(), headers={"Accept-Encoding": "identity"}
     ) as reply:
-        if reply.status_code != 200:  # noqa: PLR2004  PERMANENT(HTTP OK)
-            return _NO_PROOF.format(status=reply.status_code)
-        if _encoded(reply):
-            return _ENCODED
+        if reply.status_code == _NO_ROUTE_STATUS and no_route is not None:
+            return no_route()
+        if bad := _bad_reply(reply, secret):
+            return bad
         body = _read_capped(reply)
     # Bytes against bytes: ``compare_digest`` raises ``TypeError`` on a ``str`` with a
     # non-ASCII character, and a listener that is not ours writes what it likes. A body

@@ -46,6 +46,9 @@ from stealth_chrome_devtools_mcp.embedded import (
     singleton,
 )
 
+# T-23694: the stubs here have no proof route, so the listener is taken as proved
+pytestmark = pytest.mark.usefixtures("trust_every_listener")
+
 IMPORT_ERROR = "ImportError: MemoryStore requires py-key-value-aio[memory]"
 _CRASH = (
     "import sys\n"

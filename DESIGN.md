@@ -438,6 +438,13 @@ machine, or another OS user: anything that could reach the port could `initializ
   `Heartbeat` GET (the readiness poll, the identity gate behind `_same_identity_backend_ready`, `doctor`/`status`, the watchdog
   heartbeat, the self-heal re-probe). `tools/probe_backend_memory.py` reads an isolated home's file. The header is read from the file
   when the client or request is built; a client with no readable file sends none and gets the 401.
+* **None of them sends it to a listener that has not proved itself (T-23694).** The registry can outlive its backend, so a recorded
+  port may be bound by a stranger, and the token would be the first thing it collected. `backend_trust.py` is the ONE home of "may the
+  token go to this listener": it runs the proof above once per (port, recorded pid), remembers it while that process lives, and
+  `token_headers` / `bearer_auth` attach the token to nothing else. A proof that does not verify is refused with the proof's own
+  sentence (nothing is sent; the stdio proxy answers the client's calls with it as an MCP error, `stealthy call` exits 3). A 404 (an
+  older release, no proof route) is trusted only on the OS's word that the recorded pid is alive, runs this package and listens on
+  that port, with one warning naming `stealthy restart`; otherwise it is refused with a sentence naming the port, the pid and the cure.
 * **What a 401 does.** The middleware runs after FastMCP's guard, so a foreign Host is still `421` and a foreign Origin `403` before the
   token is looked at. A missing token, another scheme and a wrong value are the same 401 (constant-time compare, no hint, one throttled
   WARNING). The health route is behind it too. `backend_probe.ready` reads a 401 as "not ready", but the reuse gate and the heartbeat read OUR backend's own 401 (its body and `www-authenticate`) as alive and refusing only this client

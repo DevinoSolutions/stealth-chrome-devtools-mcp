@@ -53,6 +53,9 @@ from stealth_chrome_devtools_mcp.embedded.backend_probe import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+# T-23694: the stubs here have no proof route, so the listener is taken as proved
+pytestmark = pytest.mark.usefixtures("trust_every_listener")
+
 BEATS = 20
 TIMEOUT = 5.0
 

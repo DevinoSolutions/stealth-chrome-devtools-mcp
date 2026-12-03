@@ -80,7 +80,7 @@ import logging
 import time
 from typing import TYPE_CHECKING, Protocol
 
-from stealth_chrome_devtools_mcp.embedded import backend_probe
+from stealth_chrome_devtools_mcp.embedded import backend_probe, backend_trust
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -787,6 +787,13 @@ async def drive(  # noqa: PLR0913  PERMANENT(function interface)
                 and exited.port == waited_on["port"]
             ):
                 refusal = exited.describe()
+            if refusal is None:
+                # T-23694: a listener that could not prove itself on the port the
+                # last heal waited on is answered with its own sentence, which names
+                # the cure; the token was never sent to it.
+                refusal = backend_trust.refusal_for(
+                    url_for(waited_on["port"] or current)
+                )
             await pending.wait_refusing(client_write, delay, refusal)
             # The wait IS the flap remedy, so the streak has been served.
             streak = 0
