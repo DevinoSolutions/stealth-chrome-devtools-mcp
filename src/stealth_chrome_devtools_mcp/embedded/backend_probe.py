@@ -483,6 +483,16 @@ async def await_ready(
                 _logger.debug("backend readiness probe attempt failed", exc_info=True)
                 _note(url, VERDICT_DEAD)
                 refused = isinstance(exc, httpx.ConnectError)
+                if isinstance(
+                    exc, (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)
+                ):
+                    # The listener took the connection and dropped it before any
+                    # answer: nothing was refused and nobody answered, so this says
+                    # nothing about whose backend it was. Keep the launch record (a
+                    # dying child of ours ends exactly this way) and poll again.
+                    await anyio.sleep(interval)
+                    interval = min(interval * 1.5, _POLL_MAX_SECONDS)
+                    continue
             if _launched_backend_is_gone(port, refused=refused):
                 return False
             await anyio.sleep(interval)

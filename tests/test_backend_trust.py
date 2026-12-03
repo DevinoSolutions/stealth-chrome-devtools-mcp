@@ -1440,3 +1440,54 @@ def test_a_refusal_inside_the_grace_keeps_the_record_of_the_backend_we_launched(
     assert ready is False
     assert took < 8.0
     assert backend_exit.latest() is not None  # and the client can say why
+
+
+def test_a_connection_dropped_mid_request_keeps_the_record_of_the_backend_we_launched(
+    monkeypatch,
+):
+    """A listener that takes the connection and resets it before any answer said
+    nothing about whose backend it was (our own dying child ends exactly so). Reading
+    that as "someone else's backend answered" dropped the launch record, and the wait
+    then ran to its deadline: found as a one-in-two failure of the pin above, whenever
+    the stranger's close landed inside a request."""
+    import socket
+    import struct
+    import threading
+
+    from stealth_chrome_devtools_mcp.embedded import backend_exit
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(8)
+    port = server.getsockname()[1]
+    resets: list[int] = []
+
+    def reset_twice_then_leave() -> None:
+        for _ in range(2):
+            conn, _addr = server.accept()
+            conn.recv(1)  # the request has started; now break it without an answer
+            conn.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0)
+            )
+            conn.close()
+            resets.append(1)
+        server.close()  # now nothing listens
+
+    threading.Thread(target=reset_twice_then_leave, daemon=True).start()
+    monkeypatch.setitem(
+        backend_exit._watched, port, backend_exit._Launch(None, None, 0)
+    )
+    monkeypatch.setitem(backend_exit._verdict, "failure", None)
+
+    async def wait() -> tuple[bool, float]:
+        started = time.monotonic()
+        ready = await asyncio.wait_for(
+            backend_probe.await_ready(f"http://127.0.0.1:{port}/mcp/", 60.0), 15.0
+        )
+        return ready, time.monotonic() - started
+
+    ready, took = asyncio.run(wait())
+    assert len(resets) == 2
+    assert ready is False
+    assert took < 10.0
+    assert backend_exit.latest() is not None
