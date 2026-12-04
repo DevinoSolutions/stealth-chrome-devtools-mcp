@@ -93,27 +93,36 @@ into this module, and the sequence is the fix:
 (T-23749).** A framework re-render removes the node the tool holds. Chrome then
 either refuses the call (``No node with given id found``) or — measured, with
 ``el.replaceWith(el.cloneNode(true))`` — keeps resolving the removed node and
-TAKES the write: ``select
-.selectedIndex = 2`` and ``DOM.setFileInputFiles`` both succeeded on it, the
-read-back counted the option and the file on a node no one can see, and the tool
-answered success while the select and the input the page held stayed untouched.
-So both tools ask ``element_resolution.require_connected`` (the page's own
-``isConnected``, the one connectivity read) before they write, and
-``element_resolution.act_on_current`` re-resolves and re-runs the attempt while
-the element has left. What may be re-run is decided per tool, by whether a second
-write could be heard twice:
+TAKES the write: ``select.selectedIndex = 2`` and ``DOM.setFileInputFiles`` both
+succeeded on it, the read-back counted the option and the file on a node no one
+can see, and the tool answered success while the select and the input the page
+held stayed untouched. ``element_resolution.act_on_current`` re-resolves and runs
+the attempt again while the element has left. What may be run again is decided
+per tool, by whether the first run could already have been HEARD:
 
-* ``select_option`` is re-run even when the write already landed on the dead
-  node (its connectivity is asked again after the write): selecting an option
-  SETS a value, the dead node is not in a document to hear anything again, and
-  the successor moves once (``apply_js`` fires ``input``/``change`` only when the
-  selection moved).
-* ``upload_file`` is re-run only BEFORE ``DOM.setFileInputFiles`` has succeeded
-  (it is atomic: a refusal attached nothing, and the connectivity read before it
-  rules out a dead node). After it succeeded nothing is sent again: the page may
-  already have uploaded on ``change``, and a successor would fire it a second
-  time. A departure then is ``element_resolution.read_after_input``'s
-  ``ToolError``, saying the files went in and were not repeated.
+* ``select_option`` asks and writes in ONE page script (:data:`_APPLY_SELECT_JS`,
+  built on ``click_target.CONNECTIVITY_JS``): a control that has left answers the
+  connectivity token and was not written, which is the only thing run again. A
+  departure AFTER the write is not one: the node was in the document when it was
+  written, so the page's own ``change`` handler replacing it (a list re-sorted on
+  change, an action select re-rendered at its placeholder, a dependent dropdown
+  re-rendered with other options) is the page doing what it does on every
+  change. Running the select again there would fire that handler a second time
+  per re-render (measured: three times on a re-sorted list, the action run three
+  times). So the answer is the script's own read-back, and the write is never
+  repeated. The check cannot be a separate read before the script: a re-render
+  between the two lands the write on a dead node whose own listeners still
+  fire (a removed node hears ``dispatchEvent``), and the successor is then
+  written as well.
+* ``upload_file`` is run again only BEFORE ``DOM.setFileInputFiles`` has
+  succeeded (it is atomic: a refusal attached nothing). That write is a CDP
+  command, not a page script, so there is no way to ask and write in one task: a
+  connectivity read precedes it (which rules out a node that had already left)
+  and the read-back after it is what catches one that left in between. After
+  the write succeeded nothing is sent again: the page may already have uploaded
+  on ``change``, and a successor would fire it a second time. A departure then is
+  ``element_resolution.read_after_input``'s ``ToolError``, saying the files went
+  in and were not repeated.
 
 **No message here ever carries an option's text or value, and none carries a file
 path or name.** A ``<select>`` is frequently a list of account numbers and an
@@ -123,7 +132,9 @@ at once. Every message, and every field of both records, is a selector, a count
 or an index. Same discipline as F-869's storage reader, F-873's text and F-876's
 overlay, for the same reason.
 
-A leaf: ``tool_errors`` only, and the element arrives as an argument.
+Imports ``click_target`` (the one connectivity script), ``page_natives`` and
+``element_resolution.ElementDisconnected`` and nothing that imports this module;
+the element arrives as an argument.
 """
 
 from __future__ import annotations
@@ -131,6 +142,8 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+from stealth_chrome_devtools_mcp.embedded import click_target, page_natives
+from stealth_chrome_devtools_mcp.embedded.element_resolution import ElementDisconnected
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 if TYPE_CHECKING:
@@ -209,7 +222,10 @@ READ_SELECT_JS = """(select) => {
 #: option list to compare, which is the payload this module's bound exists to
 #: avoid — and the caller is not misled, because the selection is still read back
 #: and reported.
-_APPLY_SELECT_JS = """(select) => {
+_APPLY_SELECT_JS = (
+    """(select) => {
+    __CONNECTIVITY__
+    if (connectivity(select) !== "__YES__") return "__NO__";
     const state = () => ({
         selected_index: select.selectedIndex,
         selected_count: select.selectedOptions.length,
@@ -233,7 +249,10 @@ _APPLY_SELECT_JS = """(select) => {
         select.dispatchEvent(new Event('change', {bubbles: true}));
     }
     return JSON.stringify(Object.assign({applied: true, stale: false}, state()));
-}"""
+}""".replace("__CONNECTIVITY__", click_target.CONNECTIVITY_JS)
+    .replace("__YES__", click_target.CONNECTED_YES)
+    .replace("__NO__", click_target.CONNECTED_NO)
+)
 
 #: The ONE ``FileList`` read. No file NAME is read back: the count, the
 #: ``multiple`` flag and the total size answer every question the verdict and the
@@ -294,8 +313,21 @@ async def read_select(element: Element, selector: str) -> dict[str, object]:
 async def apply_selection(
     element: Element, selector: str, index: int, value: str
 ) -> dict[str, object]:
-    """Select option *index*, fire the events, and read the control back."""
-    answer = await element.apply(apply_js(index, value))
+    """Select option *index*, fire the events, and read the control back.
+
+    ONE page script asks whether the control is still in its document and, in the
+    same task, writes: nothing can re-render between the two. A control that has
+    left answers the connectivity token WITHOUT having been written, which is
+    the only thing raised as :class:`ElementDisconnected` (the caller re-resolves
+    and runs again). What the page does AFTER the write -- its own ``change``
+    handler replacing the control -- is the page's business and is answered from
+    the read-back below, never run a second time.
+    """
+    answer = await page_natives.run(element, apply_js(index, value), user_gesture=True)
+    if answer == click_target.CONNECTED_NO:
+        raise ElementDisconnected(
+            f"'{selector}' left the page before anything was selected"
+        )
     return _parsed(answer, selector, "the selection")
 
 

@@ -1012,8 +1012,8 @@ class FakeSelect(AppliesOverCdp):
     ``disconnected`` is the page having REMOVED the control while a reference to
     it lives on (T-23749, measured in real Chrome): ``Element.apply`` keeps
     resolving it, the write is taken on a node no one can see and is answered as
-    a success. Only the connectivity read (``apply`` of the shared fragment, sent
-    by ``page_natives.run``) says so.
+    a success. Only the shared connectivity fragment says so; the write script
+    carries it and answers the token WITHOUT writing.
     """
 
     #: One ``<option>`` as ``(value, text)``, ``(value, text, label)`` or
@@ -1143,6 +1143,10 @@ class FakeSelect(AppliesOverCdp):
         resolved against the old list addresses a different option in the new
         one.
         """
+        if self._connectivity_state(js_function) == CONNECTED_NO:
+            # The script asks first and writes only for a node in a document: a
+            # removed node answers the token and was never written.
+            return CONNECTED_NO
         match = re.search(r"const want = (\{.*?\});", js_function, re.DOTALL)
         want = json.loads(match.group(1)) if match else {}
         index = want.get("index", -1)
@@ -1163,12 +1167,12 @@ class FakeSelect(AppliesOverCdp):
 
     async def apply(self, js_function: str, *args: Any, **kwargs: Any) -> Any:
         self.apply_calls.append(js_function)
+        if "dispatchEvent" in js_function:
+            return self._apply(js_function)
         if "isConnected" in js_function:
             return self._connectivity_answer(js_function)
         if self._answer is not _UNSET:
             return self._answer
-        if "dispatchEvent" in js_function:
-            return self._apply(js_function)
         return self._read()
 
 

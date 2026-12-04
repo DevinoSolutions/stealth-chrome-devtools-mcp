@@ -16,6 +16,8 @@ CDP connection.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from e2e_helpers import (
@@ -26,7 +28,11 @@ from e2e_helpers import (
     sandbox_kwargs,
     warmup_once,
 )
-from stealth_chrome_devtools_mcp.embedded import dom_handler, element_resolution
+from stealth_chrome_devtools_mcp.embedded import (
+    control_state,
+    dom_handler,
+    element_resolution,
+)
 
 pytestmark = integration_pytestmark()
 
@@ -143,5 +149,137 @@ async def test_get_element_state_reads_the_element_the_page_holds_now(
 
         assert state["attributes"]["id"] == "select-fidelity"
         assert len(log) == 2, log
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+# ---------------------------------------------------------------------------
+# a control whose OWN change handler replaces it (T-23749 review, H1)
+# ---------------------------------------------------------------------------
+#
+# ``rerender_on_change.html``: every handler is delegated from the document and
+# runs synchronously inside the ``change`` dispatch, so the control the tool
+# wrote to has left the page when the write returns. The tool must write once,
+# answer from the write's own read-back, and never run the select again against
+# the successor (which fires the page's handler a second time per re-render).
+
+RERENDER = "rerender_on_change.html"
+
+
+async def _rerender_session(fixture_app_server):
+    iid = (await get_fn("spawn_browser")(headless=True, **sandbox_kwargs()))[
+        "instance_id"
+    ]
+    await navigate_and_settle(iid, f"{fixture_app_server}/{RERENDER}")
+    return iid
+
+
+async def _heard(iid) -> dict:
+    return json.loads(await eval_js(iid, "JSON.stringify(window.log)"))
+
+
+async def test_select_option_on_a_list_that_re_sorts_on_change_changes_one_row(
+    fixture_app_server, tmp_empty_root
+):
+    """RED on c60982bb, measured: the re-sort moved the first row out from under
+    the selector ``#list select``, the tool selected again on whatever was first
+    now, changed all three rows and raised "left the page ... before anything
+    was selected"."""
+    iid = await _rerender_session(fixture_app_server)
+    try:
+        record = await get_fn("select_option")(
+            instance_id=iid, selector="#list select", value="z"
+        )
+
+        assert (await _heard(iid))["sort"] == ["a"], "the page heard one change"
+        assert record["selected_index"] == 2 and record["changed"] is True
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_select_option_on_an_action_select_runs_the_action_once(
+    fixture_app_server, tmp_empty_root
+):
+    """RED on c60982bb, measured: the action ran three times and the tool
+    raised."""
+    iid = await _rerender_session(fixture_app_server)
+    try:
+        record = await get_fn("select_option")(
+            instance_id=iid, selector="#act", value="add"
+        )
+
+        assert (await _heard(iid))["act"] == 1
+        assert record["selected_index"] == 1 and record["changed"] is True
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_select_option_on_a_dependent_select_answers_what_it_selected(
+    fixture_app_server, tmp_empty_root
+):
+    """The change handler re-renders the control with OTHER options. RED on
+    c60982bb, measured: the second run looked for ``x`` among the new options and
+    raised "no option ... matches ... Nothing was changed." after the change had
+    fired."""
+    iid = await _rerender_session(fixture_app_server)
+    try:
+        record = await get_fn("select_option")(
+            instance_id=iid, selector="#dep", value="x"
+        )
+
+        assert (await _heard(iid))["dep"] == 1
+        assert record["selected_index"] == 1 and record["changed"] is True
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_select_option_on_a_select_re_rendered_keeping_its_value_says_changed(
+    fixture_app_server, tmp_empty_root
+):
+    """RED on c60982bb, measured: the successor already held ``y``, so the
+    second run moved nothing and the tool answered ``changed: false`` for a call
+    that had made the change."""
+    iid = await _rerender_session(fixture_app_server)
+    try:
+        record = await get_fn("select_option")(
+            instance_id=iid, selector="#keep", value="y"
+        )
+
+        assert (await _heard(iid))["keep"] == 1
+        assert record["selected_index"] == 1 and record["changed"] is True
+        assert await eval_js(iid, "document.querySelector('#keep').value") == "y"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_select_option_does_not_write_to_a_node_replaced_after_the_options_were_read(
+    fixture_app_server, tmp_empty_root, monkeypatch
+):
+    """The page re-renders in the gap between the read of the options and the
+    write. A removed node still hears ``dispatchEvent`` (``bound`` counts the
+    node's own listener), so a connectivity read made BEFORE that gap lets the
+    write land on a dead node and the successor is written as well: ``bound``
+    is 2 on c60982bb. The write script asks and writes in one task, so the dead
+    node is never written and the successor is, once."""
+    iid = await _rerender_session(fixture_app_server)
+    real = control_state.read_select
+    state = {"done": False}
+
+    async def read_then_rerender(element, selector):
+        facts = await real(element, selector)
+        if not state["done"]:
+            state["done"] = True
+            await eval_js(iid, "window.rerenderBound()")
+        return facts
+
+    monkeypatch.setattr(control_state, "read_select", read_then_rerender)
+    try:
+        record = await get_fn("select_option")(
+            instance_id=iid, selector="#bsel", value="y"
+        )
+
+        assert (await _heard(iid))["bound"] == 1, "one write, on the live node"
+        assert await eval_js(iid, "document.querySelector('#bsel').value") == "y"
+        assert record["selected_index"] == 1
     finally:
         await get_fn("close_instance")(instance_id=iid)
