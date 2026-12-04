@@ -1566,3 +1566,47 @@ async def test_a_page_that_stays_on_the_hosts_and_asks_for_no_password_says_what
         "needs_user",
         "the page did not ask for a password after the username",
     )
+
+
+async def test_a_page_that_went_to_another_domains_host_is_named_and_not_called_signed_in(
+    web, no_form_notes
+):
+    """T-23723 round 3 (en.wikipedia.org signs in on auth.wikimedia.org): the reason
+    names the host and says what a login for it needs; "already signed in" is not the
+    reason here and is not said."""
+    web(
+        {"https://auth.wikimedia.org/": {"state": BOTH}},
+        {HOME: "https://auth.wikimedia.org/"},
+    )
+    answer = await login_pin._walk(None, "amazon.ca")
+    assert answer == {
+        "found": False,
+        "reason": "the page moved to auth.wikimedia.org, a host outside the site; "
+        "amazon.ca signs in on another domain's host, so a login for it needs its "
+        "sign-in page given with `--login-url https://...`",
+    }
+
+
+async def test_a_walk_that_ran_out_of_time_gets_no_explanation(
+    web, no_form_notes, monkeypatch
+):
+    web({HOME: {}})
+    monkeypatch.setattr(login_discover, "WAIT_S", 30.0)
+    monkeypatch.setattr(login_discover, "POLL_S", 0.01)
+    monkeypatch.setattr(login_discover, "SITE_BUDGET_S", 0.2)
+    answer = await login_pin._walk(None, "amazon.ca")
+    assert answer == {
+        "found": False,
+        "reason": "no sign-in form was found (the search took longer than 0.2 s)",
+    }
+
+
+def test_only_a_site_that_offered_no_form_link_or_button_may_be_signed_in():
+    walked = login_pin._unfound
+    assert "already signed in" in walked("amazon.ca", login_discover.NO_FORM)["reason"]
+    for reason in (
+        "the link could not be loaded (net::ERR)",
+        "no sign-in form was reached within 3 steps",
+        login_discover.Blocked("accounts.amazon.ca"),
+    ):
+        assert "already signed in" not in walked("amazon.ca", reason)["reason"]
