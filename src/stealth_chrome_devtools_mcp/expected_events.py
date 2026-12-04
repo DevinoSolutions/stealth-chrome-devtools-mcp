@@ -168,8 +168,9 @@ event can arrive in (see "one rule, two paths" below):
     the stream's memory-object reader inside ``async with`` and wraps the whole
     body in ``except Exception: logger.exception("Error in standalone SSE writer")``.
     Whoever ends the session closes that very reader — ``terminate()``, reached by
-    a client's DELETE (the stdio proxy's exit; the old watchdog's probe), by the
-    idle timeout, or by ``session_hygiene``'s sweep on a session with no stream —
+    a client's DELETE (the stdio proxy's exit; the old watchdog's probe) or by the
+    session's own server ending (backend shutdown), never by the SDK's idle
+    timeout, which is paused while a GET stream is open —
     and the writer's next ``__anext__`` raises ``ClosedResourceError``, which the
     SDK logs at ERROR with its traceback. Nothing was lost: the stream is what was
     being closed, and the writer's ``finally`` then cleans up after itself. Our

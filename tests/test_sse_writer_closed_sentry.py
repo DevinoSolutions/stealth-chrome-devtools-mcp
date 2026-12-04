@@ -3,7 +3,7 @@
 Sentry STEALTH-CHROME-DEVTOOLS-MCP-H7 (1 656 events, 2.1.68-2.1.70): the MCP
 SDK's ``StreamableHTTPServerTransport._handle_get_request`` starts a
 ``standalone_sse_writer`` task that iterates the session's GET-stream reader. When
-the session ends (``terminate()``: a client's DELETE, the idle timeout) that reader
+the session ends (``terminate()``: a client's DELETE, backend shutdown) that reader
 is closed under it, the next ``__anext__`` raises ``anyio.ClosedResourceError``, and
 the SDK logs ``Error in standalone SSE writer`` at ERROR with the traceback. Our
 logging integration turned every one into an event, though the stream is exactly what
