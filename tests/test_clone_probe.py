@@ -982,6 +982,7 @@ class TestAGoneBrowserIsClosedNotProbedForever:
         rig = _ManagerRig()
         rig.add(_listed_browser())
         rig.failure = REFUSED
+        rig.own_answers = False  # our own connection to it fails too
         rig.misses[CLONE] = [True] * 100
         mine = _this_process()
         _recorded(monkeypatch, mine["pid"], started=mine["started"])
@@ -1002,6 +1003,93 @@ class TestAGoneBrowserIsClosedNotProbedForever:
         assert len(rig.judged_with) == probed  # never probed again
         assert len(log.at("error")) == errors  # nor reported
         assert rig.closed == [CLONE]
+
+    async def test_our_own_connection_still_answering_keeps_a_refusing_clone_open(
+        self, log, monkeypatch
+    ):
+        """The slow rule closes a process that is still alive: a browser this
+        backend can still drive is up, whatever a fresh connect says."""
+        rig = _ManagerRig()
+        rig.add(_listed_browser())
+        rig.failure = REFUSED
+        rig.own_answers = True
+        rig.misses[CLONE] = [True] * 100
+        mine = _this_process()
+        _recorded(monkeypatch, mine["pid"], started=mine["started"])
+
+        await _live_rounds(rig, rig.probe(), 40)  # 80 min of refusals
+
+        assert rig.closed == []
+        assert any("still unresponsive" in m for m in log.at("error"))  # as today
+        assert len(rig.own_asked) > 1  # the capture's, and the witness asked again
+
+    async def test_our_own_connection_not_answering_in_time_is_not_shown_dead(
+        self, log, monkeypatch
+    ):
+        rig = _ManagerRig()
+        rig.add(_listed_browser())
+        rig.failure = REFUSED
+        rig.misses[CLONE] = [True] * 40
+        mine = _this_process()
+        _recorded(monkeypatch, mine["pid"], started=mine["started"])
+        monkeypatch.setattr(clone_probe, "ANSWER_SECONDS", 0.05)
+
+        async def hangs(_browser) -> None:
+            await asyncio.Event().wait()
+
+        rig.own = hangs
+
+        await _live_rounds(rig, rig.probe(), 14)
+
+        assert rig.closed == []  # hung is not dead
+
+    async def test_two_refusals_twenty_minutes_apart_are_not_a_run(
+        self, log, monkeypatch
+    ):
+        """The window is a span of clock, not of probes: a stall or a suspend between
+        two refusals is time in which nothing was observed."""
+        rig = _Rig()
+        rig.add(_browser())
+        rig.failure = REFUSED
+        rig.own_answers = False
+        rig.misses[CLONE] = [True, True, True]
+        mine = _this_process()
+        _recorded(monkeypatch, mine["pid"], started=mine["started"])
+        probe = rig.probe()
+
+        rig.now = 0.0
+        await probe.check([CLONE], rig.canary)
+        rig.now = clone_probe.GONE_AFTER_SECONDS
+        await probe.check([CLONE], rig.canary)
+
+        assert rig.closed == []  # 2 probed rounds: under GONE_ROUNDS
+
+        rig.now = clone_probe.GONE_AFTER_SECONDS + STEP
+        await probe.check([CLONE], rig.canary)
+        assert rig.closed == [CLONE]  # the third probed round completes the run
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "TimeoutError at connect",  # the connect timed out: nothing was refused
+            "OSError at connect",  # several addresses failed: not one refusal
+            "ConnectionResetError at connect",
+            "ConnectionRefusedError at createTarget",  # refused after connecting
+        ],
+    )
+    async def test_only_the_probes_own_refusal_text_counts(
+        self, log, monkeypatch, text
+    ):
+        rig = _Rig()
+        rig.add(_browser())
+        rig.failure = text
+        rig.own_answers = False
+        rig.misses[CLONE] = [True] * 40
+        _recorded(monkeypatch, _dead_pid())
+
+        await _live_rounds(rig, rig.probe(), 40)
+
+        assert rig.closed == []
 
     async def test_a_browser_the_manager_sees_ended_is_not_probed_at_all(
         self, log, monkeypatch
