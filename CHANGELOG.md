@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.73
 
 ### A proxy scheme is checked at the tool call, not per connection (T-23747)
 
