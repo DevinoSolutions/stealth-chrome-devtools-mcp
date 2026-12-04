@@ -38,12 +38,10 @@ def now_ms() -> float:
 @dataclass
 class Timeline:
     """``events``: ``(epoch_ms, what)`` per scan, read and press. ``calls``:
-    ``(start_ms, end_ms)`` of every CDP call. ``first_seen_ms``: when the scan
-    that first found the widget ended (the age gate counts from there)."""
+    ``(start_ms, end_ms)`` of every CDP call."""
 
     events: list[tuple[float, str]] = field(default_factory=list)
     calls: list[tuple[float, float]] = field(default_factory=list)
-    first_seen_ms: float | None = None
 
     def note(self, what: str) -> None:
         self.events.append((now_ms(), what))
@@ -51,20 +49,25 @@ class Timeline:
     def call(self, start_ms: float, end_ms: float) -> None:
         self.calls.append((start_ms, end_ms))
 
-    def held_ms(self, until_ms: float) -> float:
+    def held_ms(self, ready_ms: float, until_ms: float) -> float:
         """Milliseconds the page held the monitor's CDP calls, beyond what a
-        healthy page takes, between the widget being found and ``until_ms``.
+        healthy page takes, between the checkbox being ready and ``until_ms``.
 
-        Before the widget is found nothing waits on the monitor (the click
-        cannot come before ``first_seen + FIRST_CLICK_AGE``), so those calls
-        are not counted."""
-        if self.first_seen_ms is None:
-            return 0.0
-        return sum(
-            max(0.0, end - start - HEALTHY_CALL_MS)
-            for start, end in self.calls
-            if start >= self.first_seen_ms and end <= until_ms
-        )
+        The window opens at ready, not at the scan that found the widget: a scan
+        already in flight when the checkbox became clickable must finish before
+        the monitor can see it, so a page that held THAT scan delayed the click as
+        much as one that held a later call (a macOS canary's click came 1289 ms
+        after ready, 492 ms of it that scan and 500 ms a read, with 0 ms excused
+        because the scan began before the widget was found). A call that
+        straddles ready counts only the part after it, and never more than its
+        excess over a healthy call."""
+        total = 0.0
+        for start, end in self.calls:
+            if end <= ready_ms or end > until_ms:
+                continue
+            excess = max(0.0, end - start - HEALTHY_CALL_MS)
+            total += min(excess, end - max(start, ready_ms))
+        return total
 
     def since(self, ready_ms: float) -> str:
         return "; ".join(
