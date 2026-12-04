@@ -347,6 +347,33 @@ class AppliesOverCdp:
     #: Frames the page lists but ``Page.createIsolatedWorld`` no longer knows.
     gone_frames: frozenset[str] = frozenset()
 
+    #: The page having REMOVED the node while a reference to it lives on: every
+    #: read of it still succeeds, and the connectivity read answers ``no``.
+    disconnected = False
+
+    def _connectivity_state(self, js_function: str) -> str | None:
+        """The token the script's connectivity fragment evaluates to, if it has one.
+
+        ``None`` when the script does not carry the shipped fragment, so it
+        has no ``connectivity`` to call. The state itself is the page's: ``no``
+        for a node in no document and ``yes`` for one in a document.
+        """
+        if _CONNECTIVITY_SHAPE not in _squash(js_function):
+            return None
+        return CONNECTED_NO if self.disconnected else CONNECTED_YES
+
+    def _connectivity_answer(self, js_function: str) -> Any:
+        """What a script that only asks connectivity returns.
+
+        The token, and only for a script that RETURNS the fragment's answer.
+        Anything else -- a script that computes it and returns something of its
+        own, one without the fragment -- answers nothing (``None``).
+        """
+        state = self._connectivity_state(js_function)
+        if state is None or "returnconnectivity(elem);" not in _squash(js_function):
+            return None
+        return state
+
     @property
     def tab(self) -> _ApplyTab:
         # ONE tab per node, as a real ``Element`` has: what a read remembers about
@@ -571,17 +598,6 @@ class FakeClickTarget(AppliesOverCdp):
         """Whether *js_function* reads *member* in a way a named control shadows."""
         return member in self.form_controls and f"elem.{member}" in js_function
 
-    def _connectivity_state(self, js_function: str) -> str | None:
-        """The token the script's connectivity fragment evaluates to, if it has one.
-
-        ``None`` when the script does not carry the shipped fragment, so it
-        has no ``connectivity`` to call. The state itself is the page's: ``no``
-        for a node in no document and ``yes`` for one in a document.
-        """
-        if _CONNECTIVITY_SHAPE not in _squash(js_function):
-            return None
-        return CONNECTED_NO if self.disconnected else CONNECTED_YES
-
     def _aim(self, js_function: str) -> Any:
         squashed = _squash(js_function)
         state = (
@@ -658,18 +674,6 @@ class FakeClickTarget(AppliesOverCdp):
         if self.detached:
             raise left_the_document()
         return self
-
-    def _connectivity_answer(self, js_function: str) -> Any:
-        """What a script that only asks connectivity returns.
-
-        The token, and only for a script that RETURNS the fragment's answer.
-        Anything else -- a script that computes it and returns something of its
-        own, one without the fragment -- answers nothing (``None``).
-        """
-        state = self._connectivity_state(js_function)
-        if state is None or "returnconnectivity(elem);" not in _squash(js_function):
-            return None
-        return state
 
     def _visible(self, js_function: str) -> Any:
         """``getComputedStyle``'s ``display/visibility/opacity`` test, as Chrome runs it.
@@ -964,7 +968,7 @@ def _probe_kinds(js_function: str) -> list[str]:
     return json.loads(match.group(1)) if match else []
 
 
-class FakeSelect:
+class FakeSelect(AppliesOverCdp):
     """A nodriver ``Element`` double for a ``<select>``, PAGE-BACKED (F-877).
 
     ``FakeTextField``'s and ``FakeClickTarget``'s sibling, one control over. It
@@ -1004,6 +1008,12 @@ class FakeSelect:
     dispatched, with this double as its argument. It exists so a pin can model
     the page that resets the control inside its own ``change`` handler — which
     a read-back taken *before* the events could not see.
+
+    ``disconnected`` is the page having REMOVED the control while a reference to
+    it lives on (T-23749, measured in real Chrome): ``Element.apply`` keeps
+    resolving it, the write is taken on a node no one can see and is answered as
+    a success. Only the connectivity read (``apply`` of the shared fragment, sent
+    by ``page_natives.run``) says so.
     """
 
     #: One ``<option>`` as ``(value, text)``, ``(value, text, label)`` or
@@ -1022,10 +1032,12 @@ class FakeSelect:
         answer: Any = _UNSET,
         selected: tuple[int, ...] | None = None,
         read_cap: int | None = None,
+        disconnected: bool = False,
     ) -> None:
         self.tag = tag
         self.multiple = multiple
         self.read_cap = read_cap
+        self.disconnected = disconnected
         self.options = [self._option(i, raw) for i, raw in enumerate(options)]
         #: ``selectedOptions``' indices, ascending. ``selected=`` states the set
         #: directly — the only way to express a real multi-selection — while
@@ -1151,6 +1163,8 @@ class FakeSelect:
 
     async def apply(self, js_function: str, *args: Any, **kwargs: Any) -> Any:
         self.apply_calls.append(js_function)
+        if "isConnected" in js_function:
+            return self._connectivity_answer(js_function)
         if self._answer is not _UNSET:
             return self._answer
         if "dispatchEvent" in js_function:
@@ -1158,7 +1172,7 @@ class FakeSelect:
         return self._read()
 
 
-class FakeFileInput:
+class FakeFileInput(AppliesOverCdp):
     """A nodriver ``Element`` double for an ``<input type="file">`` (F-877).
 
     One measured rule, and it is the whole of the upload defect: when the input
@@ -1172,6 +1186,11 @@ class FakeFileInput:
     ``size`` is ``len(name)`` — a stand-in, because a hermetic double has no
     file to stat. It exists so a pin can prove ``total_bytes`` is read from the
     ``FileList`` rather than composed from the request.
+
+    ``disconnected`` is the page having removed the input while a reference to it
+    lives on (T-23749, measured in real Chrome): ``DOM.setFileInputFiles``
+    SUCCEEDS on it and the files land on a node no one can see. Only the
+    connectivity read says so.
     """
 
     def __init__(
@@ -1181,8 +1200,10 @@ class FakeFileInput:
         tag: str = "input",
         accepts: bool = True,
         answer: Any = _UNSET,
+        disconnected: bool = False,
     ) -> None:
         self.multiple = multiple
+        self.disconnected = disconnected
         self.files = list(files)
         self.tag = tag
         self.accepts = accepts
@@ -1202,6 +1223,8 @@ class FakeFileInput:
 
     async def apply(self, js_function: str, *args: Any, **kwargs: Any) -> Any:
         self.apply_calls.append(js_function)
+        if "isConnected" in js_function:
+            return self._connectivity_answer(js_function)
         if self._answer is not _UNSET:
             return self._answer
         return json.dumps(

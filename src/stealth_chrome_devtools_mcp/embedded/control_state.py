@@ -89,6 +89,32 @@ into this module, and the sequence is the fix:
   can answer, because Chrome's decision to keep one file of two is made by the
   write.
 
+**The control can be replaced between resolving it and writing to it
+(T-23749).** A framework re-render removes the node the tool holds. Chrome then
+either refuses the call (``No node with given id found``) or — measured, with
+``el.replaceWith(el.cloneNode(true))`` — keeps resolving the removed node and
+TAKES the write: ``select
+.selectedIndex = 2`` and ``DOM.setFileInputFiles`` both succeeded on it, the
+read-back counted the option and the file on a node no one can see, and the tool
+answered success while the select and the input the page held stayed untouched.
+So both tools ask ``element_resolution.require_connected`` (the page's own
+``isConnected``, the one connectivity read) before they write, and
+``element_resolution.act_on_current`` re-resolves and re-runs the attempt while
+the element has left. What may be re-run is decided per tool, by whether a second
+write could be heard twice:
+
+* ``select_option`` is re-run even when the write already landed on the dead
+  node (its connectivity is asked again after the write): selecting an option
+  SETS a value, the dead node is not in a document to hear anything again, and
+  the successor moves once (``apply_js`` fires ``input``/``change`` only when the
+  selection moved).
+* ``upload_file`` is re-run only BEFORE ``DOM.setFileInputFiles`` has succeeded
+  (it is atomic: a refusal attached nothing, and the connectivity read before it
+  rules out a dead node). After it succeeded nothing is sent again: the page may
+  already have uploaded on ``change``, and a successor would fire it a second
+  time. A departure then is ``element_resolution.read_after_input``'s
+  ``ToolError``, saying the files went in and were not repeated.
+
 **No message here ever carries an option's text or value, and none carries a file
 path or name.** A ``<select>`` is frequently a list of account numbers and an
 absolute path names the operating user; a raised ``ToolError`` reaches the

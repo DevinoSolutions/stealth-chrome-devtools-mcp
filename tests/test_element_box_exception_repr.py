@@ -333,7 +333,10 @@ class TestNoPageContentInTheException:
             'Failed to get element state: could not find position for <input
              id="pwhidden" type="password" value="SECRET-VALUE-MARKER" ...>'
         """
-        from stealth_chrome_devtools_mcp.embedded import dom_handler as dom_handler_mod
+        from stealth_chrome_devtools_mcp.embedded import (
+            dom_handler as dom_handler_mod,
+        )
+        from stealth_chrome_devtools_mcp.embedded import element_resolution
 
         element = make_element(QuadlessTab(quads=[]))
 
@@ -343,7 +346,9 @@ class TestNoPageContentInTheException:
         async def _refresh(_tab, _element):
             return True
 
-        monkeypatch.setattr(dom_handler_mod, "resolve_element", _resolve)
+        # T-23749: the state read resolves through ``act_on_current``, which is
+        # ``element_resolution``'s, so that is the name the seam is cut at.
+        monkeypatch.setattr(element_resolution, "resolve_element", _resolve)
         monkeypatch.setattr(dom_handler_mod, "refresh_element", _refresh)
 
         with pytest.raises(ToolError) as caught:
@@ -453,7 +458,10 @@ class TestNoPageContentInTheException:
         rule refuses. So the client, the ring and **Sentry** all had it.
         """
         from stealth_chrome_devtools_mcp import observability
-        from stealth_chrome_devtools_mcp.embedded import dom_handler as dom_handler_mod
+        from stealth_chrome_devtools_mcp.embedded import (
+            dom_handler as dom_handler_mod,
+        )
+        from stealth_chrome_devtools_mcp.embedded import element_resolution
 
         logger_name = "fastmcp.server.server"
         element = make_element(QuadlessTab(quads=[]))
@@ -464,7 +472,9 @@ class TestNoPageContentInTheException:
         async def _refresh(_tab, _element):
             return True
 
-        monkeypatch.setattr(dom_handler_mod, "resolve_element", _resolve)
+        # T-23749: the state read resolves through ``act_on_current``, which is
+        # ``element_resolution``'s, so that is the name the seam is cut at.
+        monkeypatch.setattr(element_resolution, "resolve_element", _resolve)
         monkeypatch.setattr(dom_handler_mod, "refresh_element", _refresh)
 
         try:

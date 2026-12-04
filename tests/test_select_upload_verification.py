@@ -360,9 +360,12 @@ async def test_the_options_are_read_before_they_are_selected():
 
     await DOMHandler.select_option(tab, SELECT, value="two")
 
-    assert len(element.apply_calls) == 2, element.apply_calls
-    assert "dispatchEvent" not in element.apply_calls[0]
-    assert "dispatchEvent" in element.apply_calls[1]
+    # The connectivity reads (T-23749) are page_natives', in the isolated world;
+    # what this pins is the order of the control's own two scripts.
+    own = [c for c in element.apply_calls if "isConnected" not in c]
+    assert len(own) == 2, element.apply_calls
+    assert "dispatchEvent" not in own[0]
+    assert "dispatchEvent" in own[1]
 
 
 async def test_options_replaced_between_the_read_and_the_write_raise():
