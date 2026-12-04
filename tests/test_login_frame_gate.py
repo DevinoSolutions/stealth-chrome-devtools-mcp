@@ -278,6 +278,7 @@ async def test_a_form_in_a_frame_on_a_host_not_allowed_says_so_and_how_to_allow_
     monkeypatch,
 ):
     login_flow._LABEL.set("newegg")
+    login_flow._SITE.set("")
     tab = _page(monkeypatch, FRAME)
     outcome, detail = await login_flow._framed_elsewhere(tab, HOSTS, STATE)
     assert outcome == "needs_user"
@@ -293,6 +294,7 @@ async def test_a_form_in_a_frame_on_a_host_not_allowed_says_so_and_how_to_allow_
 
 async def test_a_frame_of_another_process_is_judged_by_its_targets_url(monkeypatch):
     login_flow._LABEL.set("newegg")
+    login_flow._SITE.set("")
     tab = _page(monkeypatch, FRAME, remote=True)
     outcome, detail = await login_flow._framed_elsewhere(tab, HOSTS, STATE)
     assert outcome == "needs_user"
@@ -301,6 +303,7 @@ async def test_a_frame_of_another_process_is_judged_by_its_targets_url(monkeypat
 
 async def test_the_command_names_every_host_because_host_replaces_them(monkeypatch):
     login_flow._LABEL.set("work")
+    login_flow._SITE.set("")
     two = ["a.example.com", "partner.example.com"]
     tab = _page(monkeypatch, FRAME)
     _outcome, detail = await login_flow._framed_elsewhere(tab, [*two], STATE)
@@ -315,6 +318,7 @@ async def test_a_site_only_login_is_told_the_host_to_record_not_a_sign_in_page(
     """T-23723: the command is `edit --host`, whatever the login is. It no longer hands
     a site-only login the page it is on as a `--login-url`."""
     login_flow._LABEL.set("shop")
+    login_flow._SITE.set("example.com")
     tab = _page(monkeypatch, FRAME)
     hosts = [*login_flow.vault_site.default_hosts("example.com"), "partner.example.com"]
     _outcome, detail = await login_flow._framed_elsewhere(tab, hosts, STATE)
@@ -687,3 +691,146 @@ def test_the_action_of_a_form_on_another_domain_gets_no_ready_made_command():
         gate, "the form's action", "https://pay.example.com/post"
     )
     assert own.endswith("--host partner.example.com --host pay.example.com`")
+
+
+# ---------- T-23723 review round 2: an unknown site fails closed, and `run` sets it
+
+
+def _through_run(monkeypatch, entry, frame_url):
+    """``login_flow.run`` with everything that touches Chrome replaced, and the sealed
+    step reduced to the gate's own check of a frame at ``frame_url``: what is real is
+    what ``_run`` hands the gate (its label and site) and how ``run`` words the answer.
+    Nothing here sets ``_LABEL`` or ``_SITE``."""
+    import contextlib
+
+    from stealth_chrome_devtools_mcp.embedded import (
+        debug_port_guard,
+        login_launch,
+        login_seal,
+        vault_site,
+        vault_store,
+    )
+
+    seen = {}
+
+    async def nothing(*_args):
+        return None
+
+    async def closed(*_args):
+        return True
+
+    @contextlib.asynccontextmanager
+    async def watch(_browser):
+        yield
+
+    async def sealed(_tab, stored):
+        hosts = vault_site.hosts_of(stored)
+        seen["site"] = login_flow._gate(hosts).site
+        tab = _page(monkeypatch, frame_url)
+        return await login_flow._framed_elsewhere(tab, hosts, STATE)
+
+    monkeypatch.setattr(vault_store, "entry", lambda _label: entry)
+    monkeypatch.setattr(vault_store, "audit", lambda *_a, **_k: None)
+    monkeypatch.setattr(login_launch, "check", nothing)
+    monkeypatch.setattr(login_flow, "_open_sealed_tab", nothing)
+    monkeypatch.setattr(login_flow, "_sealed_login", sealed)
+    monkeypatch.setattr(login_flow, "_finish", closed)
+    monkeypatch.setattr(login_seal, "begin", lambda *_a: None)
+    monkeypatch.setattr(debug_port_guard, "watch", watch)
+    monkeypatch.setattr(debug_port_guard, "closed_windows", lambda _b: 0)
+
+    class Manager:
+        async def get_instance(self, _instance_id):
+            return {
+                "browser": type("B", (), {"config": type("C", (), {"port": 9})()})(),
+                "options": None,
+            }
+
+    async def go():
+        return await login_flow.run(Manager(), "inst-1", "shop", "agent"), seen
+
+    return go()
+
+
+def _fresh(coro):
+    """Run ``coro`` with every context variable at its default, as in a process where
+    nothing has set them."""
+    import asyncio
+    import contextvars
+
+    return asyncio.get_running_loop().create_task(coro, context=contextvars.Context())
+
+
+async def test_run_gives_a_site_only_login_its_site_so_a_foreign_frame_gets_no_command(
+    monkeypatch,
+):
+    entry = {"kind": "password", "site": "example.com", "frozen": None}
+    entry["hosts"] = SITE_HOSTS
+    other, seen = await _fresh(
+        _through_run(monkeypatch, entry, "https://login.other-domain.test/signin")
+    )
+    assert seen["site"] == "example.com"
+    assert other["outcome"] == "needs_user"
+    assert "not a host of example.com, so no ready-made command" in other["detail"]
+    assert "--host login.other-domain.test" not in other["detail"]
+    assert other["next"] == "`stealthy login why shop`"
+
+
+async def test_run_gives_a_site_only_login_the_command_for_a_frame_host_of_its_site(
+    monkeypatch,
+):
+    """The other half of the pin above, and the one a deleted ``_SITE.set`` turns red:
+    with the site unknown, not even a host of the site is handed a command."""
+    entry = {"kind": "password", "site": "example.com", "frozen": None}
+    entry["hosts"] = SITE_HOSTS
+    own, _seen = await _fresh(_through_run(monkeypatch, entry, FRAME))
+    assert (
+        "if that is this site's own host, a person can allow it with" in own["detail"]
+    )
+    assert own["next"].endswith("--host partner.example.com --host secure.example.com`")
+
+
+async def test_run_tells_a_login_with_a_sign_in_page_that_its_hosts_are_exact(
+    monkeypatch,
+):
+    entry = {
+        "kind": "password",
+        "site": "example.com",
+        "login_url": "https://partner.example.com/sign-in",
+        "hosts": HOSTS,
+        "frozen": None,
+    }
+    result, seen = await _fresh(
+        _through_run(monkeypatch, entry, "https://login.other-domain.test/signin")
+    )
+    assert seen["site"] == ""
+    assert "--host login.other-domain.test" in result["next"]
+
+
+async def test_a_gate_whose_site_is_unknown_offers_no_command_for_any_host():
+    """Nothing set ``_SITE`` (a path that does not go through ``_run``): the answer is
+    the refusal without a command, for another domain's host and for a host of the
+    site alike, and it says the site is not known."""
+
+    async def unset():
+        assert login_flow._SITE.get() is None
+        gate = login_flow._gate(SITE_HOSTS)
+        assert gate.site is None
+        return [
+            login_flow.login_frames.moved_to(gate, "https://accounts.example.com/x"),
+            login_flow.login_frames.moved_to(gate, "https://pay.other-domain.test/x"),
+            login_flow.login_frames._refused(
+                gate, "the form's action", "https://pay.example.com/post"
+            ),
+        ]
+
+    [own, other, action] = await _fresh(unset())
+    for _outcome, detail in (own, other):
+        assert "this login's site is not known, so no ready-made command" in detail
+        assert "--host accounts.example.com" not in detail
+        assert "--host pay.other-domain.test" not in detail
+    assert "this login's site is not known" in action
+    assert "--host pay.example.com" not in action
+    # and the default of the answer itself, with no site given, is the same refusal
+    _o, bare = login_flow.login_frames.not_allowed("shop", SITE_HOSTS, "evil.test")
+    assert "--host evil.test" not in bare

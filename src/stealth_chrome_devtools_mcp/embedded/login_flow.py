@@ -165,8 +165,11 @@ _SAID_CAP = 1500
 
 #: The label of the login being run, for the command a person is told to type.
 _LABEL: contextvars.ContextVar[str] = contextvars.ContextVar("login_label", default="")
-#: Its site when it names only that, else empty: whose host a command may name.
-_SITE: contextvars.ContextVar[str] = contextvars.ContextVar("login_site", default="")
+#: Its site when it names only that, ``""`` when its hosts are exact, ``None`` while
+#: unknown (a command is then offered for no host).
+_SITE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "login_site", default=None
+)
 
 
 class LoginTimedOutError(ToolError):

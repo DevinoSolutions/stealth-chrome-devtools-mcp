@@ -76,14 +76,15 @@ class Gate(NamedTuple):
     """The login's host gate: the hosts a password may be typed on, the label (for the
     command a person is told to run), the reader of a frame's URL from the browser, the
     gate on a URL, the note of where the main frame landed and the ``site`` of a login
-    that names only its site (``""`` for any other, whose hosts are exact)."""
+    that names only its site (``""`` for any other, whose hosts are exact; ``None``
+    when unknown, so no host is named in a command)."""
 
     hosts: list[str]
     label: str
     url_in: UrlIn
     allowed: Callable[[str, list[str]], bool]
     land: Callable[[list[str], str], None]
-    site: str = ""
+    site: str | None = None
 
 
 def _host(url: str) -> str:
@@ -112,26 +113,28 @@ def command_address(url: str) -> str | None:
     return f"{parts.scheme}://{host}{f':{port}' if port else ''}{path}"
 
 
-def _of_site(site: str, host: str) -> bool:
+def _of_site(site: str | None, host: str) -> bool:
     """Whether a ready-made command may name ``host``: any host for a login with exact
-    hosts (``site`` empty), only a host of the site for one that names only its site."""
-    return not site or vault_site.host_in_site(host, site)
+    hosts (``site`` empty), only a host of the site for one that names only its site,
+    none while the site is unknown (``None``)."""
+    return site is not None and (not site or vault_site.host_in_site(host, site))
 
 
-def _foreign(label: str, hosts: list[str], site: str) -> str:
+def _foreign(label: str, hosts: list[str], site: str | None) -> str:
     """What a person is told about a host of another domain than a site-only login's:
     no ready-made command (the product does not hand out one that admits another
     domain), that allowing it is the person's own decision, and the form of the
     command, with the host to name."""
+    whose = f"it is not a host of {site}" if site else "this login's site is not known"
     return (
-        f"it is not a host of {site}, so no ready-made command is offered: allowing "
+        f"{whose}, so no ready-made command is offered: allowing "
         "another domain's host is a decision for a person, who can run "
         f"`{vault_site.allow_command(label, hosts, vault_site.ANY_HOST)}` naming it"
     )
 
 
 def not_allowed(
-    label: str, hosts: list[str], host: str, site: str = "", step: str = ""
+    label: str, hosts: list[str], host: str, site: str | None = None, step: str = ""
 ) -> tuple[str, str]:
     """The ``needs_user`` outcome of a login that met ``host``, a host this login does
     not allow: the sign-in a walk was taken to (:class:`login_discover.Blocked`), or,
