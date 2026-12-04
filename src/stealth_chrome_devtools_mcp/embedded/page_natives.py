@@ -492,6 +492,27 @@ SELECTOR_PARSES_JS = """(selector) => {
 }"""
 
 
+async def run_in_world(tab: Tab, js_function: str) -> object:
+    """Send a script that needs no node to the world of the frame *tab* last read.
+
+    For disposing what an earlier :func:`run` armed on that frame's ``window``
+    when the node that armed it can no longer be resolved (Chrome dropped it, or
+    the call was cancelled). ``None`` when no read has remembered a frame, or the
+    script threw; a failed command propagates as raised.
+    """
+    frame_id = getattr(tab, _FRAME_HINT, None)
+    if frame_id is None:
+        return None
+    result, thrown = await tab.send(
+        cdp.runtime.call_function_on(
+            js_function,
+            execution_context_id=await frame_world(tab, frame_id),
+            return_by_value=True,
+        )
+    )
+    return None if thrown is not None or result is None else result.value
+
+
 async def selector_parses(tab: Tab, selector: str) -> bool:
     """Whether Chrome's selector parser accepts *selector* as CSS.
 

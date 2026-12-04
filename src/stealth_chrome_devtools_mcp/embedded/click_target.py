@@ -288,10 +288,9 @@ PROBE_KEY = "stealth.click.probe"
 #: at ``__KINDS__``. ``inside`` is ``composedPath`` containing the element, or
 #: the host of a CLOSED shadow root that holds it (``composedPath`` stops at the
 #: host there, so nothing inside can ever be named from outside). ``files`` is the
-#: element's own ``FileList`` length at the event (``null`` for a node with none):
-#: ``upload_file`` arms it for the ``input``/``change`` Chrome fires when
-#: ``DOM.setFileInputFiles`` lands (T-23749). Any probe a failed earlier use left
-#: armed is disposed first.
+#: element's own ``FileList`` length and ``multiple`` at the event (``null`` for a
+#: node with none): ``upload_file``'s ``input``/``change`` (T-23749). Any probe a
+#: failed earlier use left armed is disposed first.
 ARM_PROBE_JS = """(elem) => {
     const key = Symbol.for('__KEY__');
     if (typeof window[key] === 'function') window[key]();
@@ -304,8 +303,8 @@ ARM_PROBE_JS = """(elem) => {
         n = shadow(r, 'host');
     }
     const log = [];
-    const filesOf = () => {
-        try { return native(HTMLInputElement, 'files').call(elem).length; }
+    const input = (name) => {
+        try { return native(HTMLInputElement, name).call(elem); }
         catch (err) { return null; }
     };
     const handler = (e) => {
@@ -316,7 +315,8 @@ ARM_PROBE_JS = """(elem) => {
             inside: path.indexOf(elem) !== -1 ||
                 closedHosts.some((h) => path.indexOf(h) !== -1),
             tag: String((t && (t.tagName || t.nodeName)) || '').toLowerCase(),
-            files: filesOf(),
+            files: input('files') && input('files').length,
+            multiple: input('multiple'),
             id: String((t && t.id) || ''),
             classes: Array.prototype.slice.call((t && t.classList) || []).map(String)
         });

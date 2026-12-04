@@ -183,12 +183,17 @@ async def upload_file(
 
     Returns:
         Dict[str, Any]: {"selector", "requested", "attached", "multiple",
-            "total_bytes"} — "attached" and "total_bytes" are read from the
-            input's own FileList after the attach, never from the request. No
-            path or file name is echoed back. Raises if the input ends up
+            "total_bytes", "replaced"} — "attached", "multiple" and
+            "total_bytes" are read from the input's own FileList after the
+            attach, never from the request. "replaced" is true when the page's
+            own change handler swapped the input for another as it took the
+            files (the upload worked): "attached" and "multiple" are then what
+            the input held when the page heard them, and "total_bytes" is null.
+            No path or file name is echoed back. Raises if the input ends up
             holding a different number of files than were sent, which is what an
             input without `multiple` does with more than one path: Chrome keeps
-            the first and reports no error.
+            the first and reports no error. Raises, and does not send again, if
+            the files landed on an input the page had already replaced.
     """
     timeout = rt._clamp_timeout(timeout, default=10_000)
     paths = [file_paths] if isinstance(file_paths, str) else list(file_paths)

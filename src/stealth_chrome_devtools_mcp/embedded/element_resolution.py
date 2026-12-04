@@ -711,6 +711,21 @@ async def require_connected(element: Element) -> None:
         raise ElementDisconnected("the element is no longer in its document")
 
 
+async def require_connected_or(element: Element, failure: Exception) -> None:
+    """:func:`require_connected`, where only a DEPARTURE replaces *failure*.
+
+    For a caller that already holds an error of its own and asks whether the node
+    has left: a departure is raised (to be re-resolved), and a connectivity read
+    that fails for any other reason leaves *failure*, unchanged, as the answer.
+    """
+    try:
+        await require_connected(element)
+    except ElementDisconnected:
+        raise
+    except Exception:  # noqa: BLE001  PERMANENT(any read failure that is no departure leaves the caller's own error as the answer)
+        raise failure from None
+
+
 async def refresh_element(
     tab: Tab, element: Element | None, *, read_connectivity: bool = True
 ) -> bool:

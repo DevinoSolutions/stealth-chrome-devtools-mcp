@@ -129,10 +129,18 @@ per tool, by whether the first run could already have been HEARD:
   - the input is still in its document: its ``FileList``, as before;
   - it left, and the probe heard the event: the event reached ``window``, so the
     write landed on a node that was in the document and the page took the files
-    once. The answer is the probe's own count, marked ``replaced``;
+    once. The answer is the probe's own ``files`` and ``multiple`` (the input's,
+    at the event; ``total_bytes`` stays ``None``: it would be a read per file),
+    marked ``replaced``, and ``verify_attached`` still compares the count with
+    the request;
   - it left, and the probe heard nothing: the write landed on a node the page had
     already replaced. The page's listeners ON that node may have heard it, so it
     is a ``ToolError`` saying the files were sent and not repeated.
+
+The probe is disposed on every path, through the frame's world
+(``page_natives.run_in_world``) and not through the node: a send Chrome refused,
+a read that finds the node dropped and a cancellation all leave the node
+unresolvable, and a probe left on ``window`` would record every later event.
 
 **No message here ever carries an option's text or value, and none carries a file
 path or name.** A ``<select>`` is frequently a list of account numbers and an
@@ -149,6 +157,7 @@ the element arrives as an argument.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import TYPE_CHECKING
 
@@ -532,24 +541,35 @@ async def attach_files(
     require_file_input(element, selector)
     await require_connected(element)
     await click_target.arm_probe(element, ["input", "change"])
+    sent = False
     try:
         await element.send_file(*paths)
-    except BaseException:
-        await click_target.disarm_probe(element)
-        raise
-    try:
+        sent = True
         heard = await click_target.read_probe(element)
-    except ProtocolException as exc:
+    except BaseException as exc:
+        # Disposed through the frame's world, not through the node: a node Chrome
+        # dropped, or a call cancelled mid-read, cannot be resolved to dispose by.
+        with contextlib.suppress(Exception):
+            await page_natives.run_in_world(element.tab, click_target.READ_PROBE_JS)
+        if not (sent and isinstance(exc, ProtocolException)):
+            raise
         _only_a_departure(exc)
         heard = []
-    reached = [h.get("files") for h in heard if h.get("inside")]
+    reached = [h for h in heard if h.get("inside") and isinstance(h.get("files"), int)]
     try:
         await require_connected(element)
         return await read_files(element, selector)
     except ProtocolException as exc:
         _only_a_departure(exc)
-    if reached and isinstance(reached[0], int):
-        return {"count": reached[0], "replaced": True}
+    if reached:
+        # The page took the files and replaced the control: what it HELD when it
+        # heard them (the count and `multiple` the event recorded), never what
+        # was asked.
+        return {
+            "count": reached[0]["files"],
+            "multiple": reached[0].get("multiple"),
+            "replaced": True,
+        }
     raise ToolError(
         "the element left the page after the files had been sent to it, so it "
         "could not be read back; the send was not repeated"
@@ -592,15 +612,13 @@ def upload_record(
     selector: str, requested: int, facts: dict[str, object]
 ) -> dict[str, object]:
     """What ``upload_file`` answers with — counts and bytes, never a path."""
-    record: dict[str, object] = {
+    return {
         "selector": selector,
         "requested": requested,
         "attached": _count(facts, "count"),
-        "multiple": bool(facts["multiple"]) if "multiple" in facts else None,
+        "multiple": facts["multiple"]
+        if isinstance(facts.get("multiple"), bool)
+        else None,
         "total_bytes": _count(facts, "total_bytes") if "total_bytes" in facts else None,
+        "replaced": bool(facts.get("replaced")),
     }
-    if facts.get("replaced"):
-        # The page took the files and swapped the control for another; the
-        # counts above are what the input held when the page heard them.
-        record["replaced"] = True
-    return record
