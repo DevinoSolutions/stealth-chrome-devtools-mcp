@@ -37,8 +37,8 @@ replied to the caller with the validation message, and the two teardown races
 belong to CPython and to nodriver. What they cost is the only thing Sentry is
 for — an issue list a maintainer can read.
 
-The six classes
----------------
+The seven classes
+-----------------
 Each is a NAME and ONE rule, and the rule is applied to both of the shapes an
 event can arrive in (see "one rule, two paths" below):
 
@@ -159,6 +159,28 @@ event can arrive in (see "one rule, two paths" below):
     caller's"; the rule trusts the site and reads only the outermost link, so a
     ``CallerError`` an other exception was raised OVER is not this class.
 
+``sse-writer-closed``
+    Logger :data:`STREAMABLE_HTTP_LOGGER`, the message
+    :data:`SSE_WRITER_MESSAGE` exactly, chain entirely an anyio
+    ``ClosedResourceError`` (T-23931, Sentry -H7, 1 656 events on 2.1.68-2.1.70).
+    ``mcp/server/streamable_http.py``'s ``standalone_sse_writer`` (:765 in mcp
+    1.30.0) is the task that feeds a session's standing GET stream: it iterates
+    the stream's memory-object reader inside ``async with`` and wraps the whole
+    body in ``except Exception: logger.exception("Error in standalone SSE writer")``.
+    Whoever ends the session closes that very reader — ``terminate()``, reached by
+    a client's DELETE (the stdio proxy's exit; the old watchdog's probe), by the
+    idle timeout, or by ``session_hygiene``'s sweep on a session with no stream —
+    and the writer's next ``__anext__`` raises ``ClosedResourceError``, which the
+    SDK logs at ERROR with its traceback. Nothing was lost: the stream is what was
+    being closed, and the writer's ``finally`` then cleans up after itself. Our
+    own code is not the closer in the wrong order: ``session_hygiene`` only
+    terminates a session whose ``GET_STREAM_KEY`` is absent, i.e. one that has no
+    writer to surprise. The rule is the logger AND the message AND the type: any
+    other ERROR from the same logger (``Error in standalone SSE response``,
+    ``Error in message router``, a replay failure) and any other exception out of
+    this writer keeps shipping, and a group is not accepted, because this
+    ``except`` has no task group of its own to wrap one.
+
 One rule, two paths
 -------------------
 ``before_send`` may or may not be handed the live exception: the logging
@@ -236,6 +258,7 @@ if TYPE_CHECKING:  # the SDK is imported lazily by our caller; these are types
 ERROR_CONVENTION = "error-convention"
 CLIENT_DISCONNECT = "client-disconnect"
 PROACTOR_TEARDOWN = "proactor-teardown"
+SSE_WRITER_CLOSED = "sse-writer-closed"
 NODRIVER_DEAD_BROWSER = "nodriver-dead-browser"
 CALLER_INPUT = "caller-input"
 CALLER_ERROR = "caller-error"
@@ -396,12 +419,18 @@ STREAM_LOG_FRAMES = (
     Frame("mcp.server.session", "send_log_message"),
 )
 
-#: The loggers the four logger-gated classes name, verbatim.
+#: The loggers the logger-gated classes name, verbatim.
 ASYNCIO_LOGGER = "asyncio"
 MCP_SESSION_LOGGER = "mcp.server.lowlevel.server"
 #: Where ``StreamableHTTPSessionManager``'s ``run_server`` logs a session that
 #: crashed — ``logger.exception(f"Session {session_id} crashed")``.
 SESSION_MANAGER_LOGGER = "mcp.server.streamable_http_manager"
+#: Where the SDK's streamable-HTTP transport logs a failure of its GET stream's
+#: writer task, and the whole message ``standalone_sse_writer`` logs it with.
+#: ``==`` on the message, like :data:`STREAM_EXCEPTION_MESSAGE`: the neighbouring
+#: ``Error in standalone SSE response`` is a different failure of a different task.
+STREAMABLE_HTTP_LOGGER = "mcp.server.streamable_http"
+SSE_WRITER_MESSAGE = "Error in standalone SSE writer"
 #: The logger fastmcp reports a failed tool call on: ``FastMCP.fastmcp.tools.
 #: tool_manager`` in 2.11, ``fastmcp.tools.tool_manager`` in 2.14 (F-943), and
 #: ``FastMCP.call_tool``'s own module since fastmcp 3 removed the
@@ -482,7 +511,7 @@ def classify(
 
 
 # ---------------------------------------------------------------------------
-# The six rules
+# The seven rules
 # ---------------------------------------------------------------------------
 def _error_convention(facts: EventFacts) -> bool:
     """Ours as the REPORTED exception, over nothing but ours and budget links."""
@@ -517,6 +546,20 @@ def _proactor_teardown(facts: EventFacts) -> bool:
         facts.logger == ASYNCIO_LOGGER
         and facts.message.startswith(PROACTOR_TEARDOWN_PREFIX)
         and _all_are(facts.links, CONNECTION_RESET)
+    )
+
+
+def _sse_writer_closed(facts: EventFacts) -> bool:
+    """The SDK's GET-stream writer finding its own stream closed under it.
+
+    Logger, whole message and exception type — see ``sse-writer-closed`` in the
+    module docstring. Frames are not asked: the message is that one handler's
+    and it is the only ``ClosedResourceError`` source worth naming here.
+    """
+    return (
+        facts.logger == STREAMABLE_HTTP_LOGGER
+        and facts.message == SSE_WRITER_MESSAGE
+        and _all_are(facts.links, STREAM_CLOSED)
     )
 
 
@@ -561,11 +604,12 @@ def _caller_error(facts: EventFacts) -> bool:
 #: ``caller-error``, and the earlier row names it; the other rules are disjoint by
 #: construction (each names either a different exception kind or a different
 #: logger) — and a table is what makes them ENUMERABLE, so
-#: a seventh class is one row and cannot be a seventh branch somewhere else.
+#: an eighth class is one row and cannot be an eighth branch somewhere else.
 RULES: "tuple[tuple[str, Callable[[EventFacts], bool]], ...]" = (
     (ERROR_CONVENTION, _error_convention),
     (CLIENT_DISCONNECT, _client_disconnect),
     (PROACTOR_TEARDOWN, _proactor_teardown),
+    (SSE_WRITER_CLOSED, _sse_writer_closed),
     (NODRIVER_DEAD_BROWSER, _nodriver_dead_browser),
     (CALLER_INPUT, _caller_input),
     (CALLER_ERROR, _caller_error),
