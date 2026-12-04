@@ -202,9 +202,9 @@ def test_the_gate_of_a_login_never_changes_while_it_runs():
     landed on a subdomain)."""
     hosts = vault_site.hosts_of({"kind": "password", "site": "amazon.ca"})
     assert type(hosts) is list
-    login_flow._land(hosts, "https://accounts.amazon.ca/signin")
-    login_flow._land(hosts, "https://www.amazon.ca/")
-    login_flow._land(hosts, "https://accounts.amazon.ca/signin")
+    login_flow.land(hosts, "https://accounts.amazon.ca/signin")
+    login_flow.land(hosts, "https://www.amazon.ca/")
+    login_flow.land(hosts, "https://accounts.amazon.ca/signin")
     assert hosts == ["amazon.ca", "www.amazon.ca"]
     assert not login_flow.origin_allowed("https://accounts.amazon.ca/x", hosts)
 
@@ -334,3 +334,50 @@ def test_a_host_is_compared_in_the_form_a_url_has_it():
 def test_a_site_must_be_written_as_punycode_not_unicode():
     assert vault_site.site_problem(PUNYCODE) is None
     assert vault_site.site_problem("bücher.de") is not None
+
+
+# ------------------------------------------------------- T-23723 review
+
+
+def test_the_walks_gate_keeps_only_hosts_an_entry_can_store_and_says_the_rest():
+    """Chrome keeps ``_`` in a host name; ``hosts_problem`` refuses it. The walk must
+    not hand it on as a host to record."""
+    gate = vault_site.DiscoveryHosts("amazon.ca")
+    gate.land("https://my_sso.amazon.ca/x")
+    gate.land("https://accounts.amazon.ca/signin")
+    gate.land("https://my_sso.amazon.ca/y")  # once
+    assert gate.seen == ["accounts.amazon.ca"]
+    assert gate.unrecordable == ["my_sso.amazon.ca"]
+    assert vault_site.hosts_problem(gate.seen) is None
+
+
+@pytest.mark.parametrize("site", ["www.github.io", "www.co.uk", "www.herokuapp.com"])
+def test_a_site_is_judged_without_its_www_so_www_hides_no_public_suffix(site):
+    """``www.`` is dropped by every user of a site (the gate, the walk), so the
+    public-suffix judgement is of the name they use: ``www.github.io`` is
+    ``github.io``, every name under which is someone else's."""
+    assert vault_site.site_problem(site) is not None
+    assert vault_site.site_problem(site.removeprefix("www.")) is not None
+    with pytest.raises(vault_site.SiteError):
+        vault_site.hosts_of({"kind": "password", "site": site})
+
+
+def test_a_registrable_site_with_www_is_still_a_site():
+    assert vault_site.site_problem("www.amazon.ca") is None
+    assert vault_site.site_problem("www.you.github.io") is None
+    assert vault_site.site_problem("www.") is not None  # nothing after it
+
+
+def test_the_one_command_that_names_a_host_is_additive_and_has_a_form_for_a_host_to_name():
+    both = ["amazon.ca", "www.amazon.ca"]
+    assert vault_site.allow_command("amazon", both, "accounts.amazon.ca") == (
+        "stealthy login edit amazon --host amazon.ca --host www.amazon.ca "
+        "--host accounts.amazon.ca"
+    )
+    assert vault_site.allow_command("amazon", both, vault_site.ANY_HOST) == (
+        "stealthy login edit amazon --host amazon.ca --host www.amazon.ca --host HOST"
+    )
+    # a piece a shell would read as more than a name: the bare command
+    assert vault_site.allow_command("amazon", ["a$b.ca"], "x.ca") == (
+        "stealthy login edit amazon"
+    )

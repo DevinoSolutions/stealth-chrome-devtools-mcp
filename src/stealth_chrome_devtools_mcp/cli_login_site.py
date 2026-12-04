@@ -91,10 +91,12 @@ def _resolve(args: argparse.Namespace) -> None:
     args.site_only = not (args.login_url or args.via)
     args.recorded = None  # the hosts a walk to the sign-in form found, once it has run
     if args.site_only and args.host:
+        have = vault_site.default_hosts(args.site) if args.site else []
+        edit = vault_site.allow_command("LABEL", have, vault_site.ANY_HOST)
         raise _RefusedError(
             "--host applies to a login that has a sign-in page (--login-url); a login "
             "that names only its site records its hosts (`stealthy login pin`, "
-            "`stealthy login edit LABEL --host HOST`)",
+            f"`{edit}`)",
             code=2,
         )
     if args.label is None and args.site:

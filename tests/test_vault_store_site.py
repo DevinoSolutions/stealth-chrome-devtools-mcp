@@ -250,3 +250,13 @@ def test_a_newegg_style_entry_with_pinned_hosts_is_unchanged_by_the_migration():
     vault_store.add_entry("shop", site_entry(site="shop.example"))
     assert stored()["newegg"] == newegg
     assert vault_site.hosts_of(vault_store.entry("newegg")) == ["secure.newegg.com"]
+
+
+@pytest.mark.parametrize("site", ["www.github.io", "www.co.uk"])
+def test_a_www_in_front_of_a_public_suffix_is_refused_as_the_suffix_is(site):
+    """T-23723 review: ``www.github.io`` is judged as ``github.io``; its gate would
+    have admitted every ``*.github.io`` host."""
+    with pytest.raises(ValueError, match="public suffix"):
+        vault_store.validate({"w": site_entry(site=site)})
+    with pytest.raises(ValueError, match="public suffix"):
+        vault_store.validate({"w": site_entry(site=site, hosts=["a.github.io"])})

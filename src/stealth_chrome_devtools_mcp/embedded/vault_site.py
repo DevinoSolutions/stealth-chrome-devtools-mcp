@@ -75,8 +75,15 @@ class SiteError(ValueError):
 
 
 def site_problem(site: object) -> str | None:
-    """Why *site* cannot be a login's site when it has no sign-in URL, else ``None``."""
-    if not isinstance(site, str) or not HOST_RE.fullmatch(site):
+    """Why *site* cannot be a login's site when it has no sign-in URL, else ``None``.
+
+    ``www.`` is dropped first, here and nowhere else: every user of a site (the gate,
+    the entry's hosts, the walk) drops it, so the public-suffix judgement must be of the
+    name they use (``www.github.io`` is ``github.io``, which belongs to no one)."""
+    if not isinstance(site, str):
+        return SITE_RULE
+    site = site.removeprefix(_WWW)
+    if not HOST_RE.fullmatch(site):
         return SITE_RULE
     labels = site.split(".")
     if len(labels) < _MIN_LABELS:
@@ -109,6 +116,29 @@ def https_host(url: str) -> str | None:
     if parts.username is not None or parts.password is not None:
         return None
     return parts.hostname
+
+
+#: A host name safe to put in a command a person is told to run: no character a shell
+#: reads as anything but a name.
+SAFE_HOST = re.compile(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?")
+#: What :func:`allow_command` writes for a host that is not known yet.
+ANY_HOST = "HOST"
+
+
+def allow_command(label: str, hosts: list[str], host: str) -> str:
+    """The ONE command a person runs to let a login be typed on ``host`` as well as
+    where it may be now, for everything that prints one (a refusal, ``vault add``,
+    ``login pin``). ``--host`` REPLACES the allowed hosts, so the current ones are named
+    too (a site-only login's are its site, ``www.`` and what a person recorded). Every
+    piece is checked shell-safe first (:data:`SAFE_HOST`; a label is a vault label): a
+    page that is not gets the bare command, which a person completes at a terminal.
+    ``host`` may be :data:`ANY_HOST`: the same additive form, for a host to be named."""
+    named = f"stealthy login edit {label or 'LABEL'}"
+    allowed = hosts if host == ANY_HOST else [*hosts, host]
+    if not all(SAFE_HOST.fullmatch(name) for name in allowed):
+        return named
+    names = " ".join(f"--host {name}" for name in dict.fromkeys([*hosts, host]))
+    return f"{named} {names}"
 
 
 def default_hosts(site: str) -> list[str]:
@@ -156,22 +186,29 @@ class DiscoveryHosts(list[str]):
     where the site's own sign-in goes; the list itself holds ``site`` and ``www.site``.
     ``login_flow`` tells it where the page is (:meth:`land`) and it keeps each https
     host of the site the walk read, in order (:attr:`seen`): those are the hosts that
-    get recorded, and the person is shown them. A login never uses this gate."""
+    get recorded, and the person is shown them. A host the entry could not store
+    (Chrome keeps ``_``; :data:`HOST_RE` does not) is kept apart (:attr:`unrecordable`)
+    so the person is told, and it is never in ``seen``. A login never uses this gate."""
 
     def __init__(self, site: str) -> None:
         base = site.removeprefix(_WWW)
         super().__init__(default_hosts(base))
         self.site = base
         self.seen: list[str] = []
+        self.unrecordable: list[str] = []
 
     def __contains__(self, host: object) -> bool:
         return isinstance(host, str) and host_in_site(host, self.site)
 
     def land(self, url: str) -> None:
-        """Note the page the tab is on: an ``https`` host of the site is kept."""
+        """Note the page the tab is on: an ``https`` host of the site is kept, or, when
+        it is not a name an entry can store, noted as :attr:`unrecordable`."""
         host = https_host(url)
-        if host is not None and host in self and host not in self.seen:
-            self.seen.append(host)
+        if host is None or host not in self:
+            return
+        kept = self.seen if HOST_RE.fullmatch(host) else self.unrecordable
+        if host not in kept:
+            kept.append(host)
 
 
 def gate_text(site: str, hosts: list[str] | None = None) -> str:

@@ -16,7 +16,7 @@ import pytest
 from nodriver import cdp
 from nodriver.core.connection import ProtocolException
 
-from stealth_chrome_devtools_mcp.embedded import login_flow, login_form
+from stealth_chrome_devtools_mcp.embedded import login_cause, login_flow, login_form
 
 TOP = "https://partner.example.com/sign-in"
 FRAME = "https://secure.example.com/identity/signin"
@@ -341,16 +341,14 @@ HOSTILE_HOSTS = [
 def test_a_host_with_shell_characters_gets_the_bare_command(host):
     """Chrome's host parser keeps ``$`` and backticks: the host is checked too, and a
     command is never built from one it would let through."""
-    command = login_flow.login_frames.allow_command(
-        "shop", ["partner.example.com"], host
-    )
+    command = login_flow.vault_site.allow_command("shop", ["partner.example.com"], host)
     assert command == "stealthy login edit shop"
 
 
 def test_the_command_is_built_from_hosts_only_never_from_a_page_address():
     """The command a person is told to run names hosts, so a page's query, fragment or
     path (which a page chooses) cannot reach it."""
-    command = login_flow.login_frames.allow_command(
+    command = login_flow.vault_site.allow_command(
         "shop", ["example.com", "www.example.com"], "secure.example.com"
     )
     assert command == (
@@ -610,3 +608,82 @@ async def test_the_survey_never_carries_a_value_a_name_or_an_id():
     script = login_form._SURVEY_JS
     for forbidden in ("el.value", "el.id", "el.name", "innerText", "outerHTML", "href"):
         assert forbidden not in script.split("const out", 1)[1], forbidden
+
+
+# ------------------- T-23723 review: no command that admits another domain's host
+
+SITE_HOSTS = ["example.com", "www.example.com", "partner.example.com"]
+
+
+async def test_a_site_only_login_is_not_handed_a_command_that_admits_another_domain(
+    monkeypatch,
+):
+    """A form framed from another domain's host: no ready-made command (an agent or a
+    person pasting ``next`` would admit a stranger), the host named, and the generic
+    form of the command, which is a person's decision."""
+    login_flow._LABEL.set("shop")
+    login_flow._SITE.set("example.com")
+    tab = _page(monkeypatch, "https://login.other-domain.test/signin")
+    token = login_flow.login_trace.start("shop")
+    try:
+        outcome, detail = await login_flow._framed_elsewhere(tab, SITE_HOSTS, STATE)
+        fixed = login_cause.fix("host_not_allowed", "shop", detail)
+    finally:
+        login_flow.login_trace.end(token)
+    assert outcome == "needs_user"
+    assert detail == (
+        "the sign-in form is in a frame on login.other-domain.test, which this login "
+        "does not allow, so nothing was typed; it is not a host of example.com, so no "
+        "ready-made command is offered: allowing another domain's host is a decision "
+        "for a person, who can run `stealthy login edit shop --host example.com "
+        "--host www.example.com --host partner.example.com --host HOST` naming it"
+    )
+    assert "--host login.other-domain.test" not in detail
+    assert login_cause.of(outcome, detail) == "host_not_allowed"
+    assert fixed == "`stealthy login why shop`"  # no command of its own to carry
+
+
+async def test_a_site_only_login_keeps_its_command_for_a_frame_host_of_the_site(
+    monkeypatch,
+):
+    login_flow._LABEL.set("shop")
+    login_flow._SITE.set("example.com")
+    tab = _page(monkeypatch, FRAME)  # secure.example.com
+    outcome, detail = await login_flow._framed_elsewhere(tab, SITE_HOSTS, STATE)
+    assert outcome == "needs_user"
+    assert "if that is this site's own host, a person can allow it with " in detail
+    assert detail.endswith(
+        "`stealthy login edit shop --host example.com --host www.example.com "
+        "--host partner.example.com --host secure.example.com`"
+    )
+
+
+async def test_a_login_with_exact_hosts_is_told_what_it_always_was(monkeypatch):
+    """No site (a login with a sign-in page): the frame host gets the command, with no
+    caveat added to the sentence."""
+    login_flow._LABEL.set("newegg")
+    login_flow._SITE.set("")
+    tab = _page(monkeypatch, "https://login.other-domain.test/signin")
+    _outcome, detail = await login_flow._framed_elsewhere(tab, HOSTS, STATE)
+    assert "a person can allow it with `stealthy login edit newegg --host " in detail
+    assert "if that is this site's own host" not in detail
+
+
+def test_the_action_of_a_form_on_another_domain_gets_no_ready_made_command():
+    gate = login_flow.login_frames.Gate(
+        SITE_HOSTS,
+        "shop",
+        login_flow.url_in,
+        login_flow.origin_allowed,
+        login_flow.land,
+        "example.com",
+    )
+    clause = login_flow.login_frames._refused(
+        gate, "the form's action", "https://pay.other-domain.test/post"
+    )
+    assert "not a host of example.com" in clause
+    assert "--host pay.other-domain.test" not in clause
+    own = login_flow.login_frames._refused(
+        gate, "the form's action", "https://pay.example.com/post"
+    )
+    assert own.endswith("--host partner.example.com --host pay.example.com`")
