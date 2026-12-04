@@ -12,7 +12,7 @@ or hide a freeze; ``Browser.getVersion`` over it runs only after a passed direct
 and a failure there is its own warning and relaunches nothing.
 
 **Scope:** ``browser_pid_registry.on_persistent_profile`` is probed and healed;
-**T-1665:** a clone is probed too, by :mod:`clone_probe`, capture only.
+**T-1665:** a clone is probed too, by :mod:`clone_probe` (T-23932: gone ones closed).
 
 **The heal** holds the F-961 per-directory gate throughout (a concurrent
 ``spawn_browser(session=…)`` waits and is handed the relaunched browser), closes
