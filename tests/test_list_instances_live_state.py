@@ -365,7 +365,7 @@ async def test_an_open_incident_is_on_its_instances_entry_and_only_there(
         browsers={i: FakeBrowser(tabs=[tab]) for i, tab in tabs.items()},
     )
     [before_a, before_b] = await call_tool(srv, "list_instances")
-    clones = CloneProbe(None, None, None, None)
+    clones = CloneProbe(None, None, None, None, close=None)
     clones.records["a"] = Incident(
         "record", datetime(2026, 10, 30, 23, 22, 37, tzinfo=UTC), 0.0, rounds=55
     )

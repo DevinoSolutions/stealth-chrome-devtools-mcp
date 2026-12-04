@@ -11,23 +11,25 @@ is taken at the first miss.
 
 **Capture only, but for a browser that is GONE (T-23932).** A clone that misses a
 probe is never healed or relaunched here: it is the caller's browser. The one
-exception is a browser that is no longer there: ``ConnectionRefusedError`` at connect
-on :data:`GONE_ROUNDS` rounds in a row AND the recorded browser pid no longer the
-process that was started (``pid_alive``: not running, or recycled by another
-process), on a DISPOSABLE clone (``auto_clone`` in the pid record) only. A browser
-that is gone can never answer, so the clone is closed through THE close path
-(``BrowserManager.close_instance``, which also removes its clone directory), after
-which it is neither probed nor reported again. A clone whose pid is still the
-recorded browser (a frozen one, one still starting) and every named or default
-session keep the capture-only behaviour. ``browser_health`` hands
-:meth:`CloneProbe.check` the live instances that are not persistent, and each is
-probed and judged by THE one judgement (``BrowserHealth._judged``, injected: the
-direct probe, then F-1007's idle canary and browser-process answer). A miss on a
-STARVED host is a WARNING that consumes nothing, within
-``scheduling_lag.ExcuseBudget``'s ceiling like the persistent path. The round shares
-ONE idle canary (it is the host's scheduling lag, not a clone's) and runs at most
-:data:`PROBES_AT_ONCE` clones at a time, so N clones cost one canary process and four
-websockets, and our own probes do not load the host the canary reads.
+exception is a DISPOSABLE clone (``auto_clone`` in its pid record) whose DevTools port
+REFUSES the connection (``ConnectionRefusedError`` at connect, which Chrome does not
+do while it runs). Two rules, each over rounds that ALL refused: after
+:data:`GONE_ROUNDS` of them when the recorded browser pid is no longer the process
+that was started (``pid_alive``: not running, or recycled), and after
+:data:`GONE_AFTER_SECONDS` of them whatever the pid says (a wrapper, a zombie, a
+recycled number: no browser we can ever drive again). The clone is then closed through
+the ``close`` seam (``BrowserHealth``'s: the ``close_instance`` TOOL, the one close
+that also drops the hooks, interception data and captcha monitor), after which it is
+neither probed nor reported again. A frozen clone (a timeout: its port is open), any
+other failure, and every named or default session keep the capture-only behaviour.
+``browser_health`` hands :meth:`CloneProbe.check` the live instances that are not
+persistent, and each is probed and judged by THE one judgement
+(``BrowserHealth._judged``, injected: the direct probe, then F-1007's idle canary and
+browser-process answer). A miss on a STARVED host is a WARNING that consumes nothing,
+within ``scheduling_lag.ExcuseBudget``'s ceiling like the persistent path. The round
+shares ONE idle canary (it is the host's scheduling lag, not a clone's) and runs at
+most :data:`PROBES_AT_ONCE` clones at a time, so N clones cost one canary process and
+four websockets, and our own probes do not load the host the canary reads.
 On the FIRST other miss of an incident, one ERROR line records, counts and states only:
 
 * ``fresh_cdp`` / ``own_cdp``: ``Browser.getVersion`` over a NEW connection and over
@@ -115,6 +117,11 @@ REFUSED = "ConnectionRefusedError at connect"
 #: or restarting its listener, not one that is gone (~4 min at the 120 s round).
 GONE_ROUNDS = 3
 
+#: How long a clone's refusals must run, unbroken, before it is gone WHATEVER its
+#: recorded pid says: some 10 rounds at the 120 s round, far past any start-up. Read on
+#: the injected clock, so it does not repeat ``browser_health.PROBE_INTERVAL_SECONDS``.
+GONE_AFTER_SECONDS = 1200.0
+
 #: What :func:`listener_state` says when the attribute it reads is not there.
 _NO_LISTENER_ATTRIBUTE = "unknown(no _listener_task)"
 
@@ -123,8 +130,6 @@ class InstanceSource(Protocol):
     """What a round needs of the manager (only ``browser`` is read)."""
 
     async def get_instance(self, instance_id: str) -> Mapping[str, Browser] | None: ...
-
-    async def close_instance(self, instance_id: str) -> bool: ...
 
 
 def _task_state(task: asyncio.Task[object] | None) -> str:
@@ -192,10 +197,12 @@ class CloneProbe:
         fresh_check: Callable[[str | None], Awaitable[None]],
         own_check: Callable[[Browser], Awaitable[None]],
         *,
+        close: Callable[[str, str | None], Awaitable[object]],
         paused: Callable[[str], int] = dynamic_hook_system.paused_in_flight,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._manager = manager  # get_instance is read when a round runs, not here
+        self._close = close  # the close_instance TOOL: close + its cleanup (T-23932)
         self._judge = judge  # (failure, starved) of one probe, or (None, None)
         self._fresh_check = fresh_check
         self._own_check = own_check
@@ -205,7 +212,8 @@ class CloneProbe:
         self._slots = asyncio.Semaphore(PROBES_AT_ONCE)
         self._ticks = itertools.count(1)
         self._started: dict[str, int] = {}  # instance id -> tick of its last start
-        self._refused: dict[str, int] = {}  # instance id -> rounds REFUSED in a row
+        #: instance id -> (rounds REFUSED in a row, ``clock()`` of the first of them)
+        self._refused: dict[str, tuple[int, float]] = {}
         #: instance id -> its current incident (the record taken at its first miss).
         self.records: dict[str, Incident] = {}
 
@@ -318,38 +326,49 @@ class CloneProbe:
         )
 
     async def _reaped(self, instance_id: str, failure: str) -> bool:
-        """T-23932: close a clone whose browser is gone, through the one close path.
+        """T-23932: close a clone whose browser is gone, through the ``close`` seam.
         True when it did (the clone is then nobody's to probe or report)."""
         if failure != REFUSED:
             self._refused.pop(instance_id, None)
             return False
-        rounds = self._refused[instance_id] = self._refused.get(instance_id, 0) + 1
-        if rounds < GONE_ROUNDS or (why := self._gone(instance_id)) is None:
+        now = self._clock()
+        count, since = self._refused.get(instance_id, (0, now))
+        self._refused[instance_id] = (count + 1, since)
+        if (
+            count + 1 < GONE_ROUNDS
+            or (why := self._gone(instance_id, now - since)) is None
+        ):
             return False
-        closed = await self._manager.close_instance(instance_id)
+        answer = await self._close(instance_id, None)
+        closed = answer.get("closed") is True if isinstance(answer, Mapping) else True
         for table in (self.records, self._refused, self._started):
             table.pop(instance_id, None)
         self._excuses.reset(instance_id)
         debug_logger.log_warning(
             _COMPONENT,
             "probe",
-            f"{instance_id}: its browser is gone ({REFUSED} on {rounds} rounds in a "
-            f"row, {why}); {'closed' if closed else 'not closed'} and no longer "
+            f"{instance_id}: its browser is gone ({REFUSED} on {count + 1} rounds in "
+            f"a row, {why}); {'closed' if closed else 'not closed'} and no longer "
             f"probed (T-23932)",
         )
         return True
 
     @staticmethod
-    def _gone(instance_id: str) -> str | None:
+    def _gone(instance_id: str, refused_for: float) -> str | None:
         """Why the browser of a DISPOSABLE clone is shown gone, else ``None``. Only a
         pid record with ``auto_clone`` (the profile that dies with its browser) is
-        asked: a named session, ``default``, ``fleet`` and a clone with no record
-        read ``None`` here. Gone is the recorded pid not running, or no longer the
-        process started at the recorded time (``pid_alive``, the registry's own
-        identity rule); a pid that cannot be asked about is NOT shown gone."""
+        asked: a named session, ``default``, ``fleet`` and a clone with no record read
+        ``None`` here. Gone is a refusal that ran :data:`GONE_AFTER_SECONDS`, or the
+        recorded pid not running or no longer the process started at the recorded time
+        (``pid_alive``, the registry's identity rule); a pid that cannot be asked about
+        is NOT shown gone."""
         entry = process_cleanup.browser_processes.get(instance_id)
-        pid = entry.get("pid") if entry else None
-        if not entry or entry.get("auto_clone") is not True or not isinstance(pid, int):
+        if not entry or entry.get("auto_clone") is not True:
+            return None
+        if refused_for >= GONE_AFTER_SECONDS:
+            return f"refused for {refused_for / 60:.0f} min whatever its pid says"
+        pid = entry.get("pid")
+        if not isinstance(pid, int):
             return None
         started = entry.get("create_time")
         recorded = started if isinstance(started, float) else None

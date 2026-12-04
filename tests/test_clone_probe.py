@@ -29,15 +29,18 @@ import pytest
 from nodriver.core import connection as nodriver_connection
 from nodriver.core.connection import Connection
 
+from fakes import FakeBrowser
 from stealth_chrome_devtools_mcp.embedded import (
     backend_eviction,
     browser_health,
     clone_probe,
     pid_alive,
 )
+from stealth_chrome_devtools_mcp.embedded.browser_manager import BrowserManager
 from stealth_chrome_devtools_mcp.embedded.dynamic_hook_system import (
     DynamicHookSystem,
 )
+from stealth_chrome_devtools_mcp.embedded.models import BrowserInstance
 from stealth_chrome_devtools_mcp.embedded.process_cleanup import process_cleanup
 
 CLONE = "i-clone"
@@ -138,11 +141,11 @@ class _Rig:
             return None, None
         return self.failure, self.starved
 
-    async def close_instance(self, instance_id: str) -> bool:
-        """``BrowserManager.close_instance``: the instance leaves the manager."""
+    async def close(self, instance_id: str, session: str | None = None) -> dict:
+        """The ``close_instance`` TOOL BrowserHealth hands over: the instance leaves."""
         self.closed.append(instance_id)
         self.instances.pop(instance_id, None)
-        return True
+        return {"closed": True}
 
     async def fresh(self, url: str | None) -> None:
         self.fresh_asked.append(url)
@@ -163,7 +166,11 @@ class _Rig:
     the_canary = object()
 
     def probe(self, **overrides) -> clone_probe.CloneProbe:
-        kwargs = {"paused": lambda _iid: self.paused, "clock": lambda: self.now}
+        kwargs = {
+            "close": self.close,
+            "paused": lambda _iid: self.paused,
+            "clock": lambda: self.now,
+        }
         kwargs.update(overrides)
         return clone_probe.CloneProbe(self, self.judge, self.fresh, self.own, **kwargs)
 
@@ -726,7 +733,9 @@ class TestPausedFetchCount:
         rig.misses[CLONE] = [True]
         monkeypatch.setattr(dynamic_hook_system, "_paused_in_flight", {CLONE: 7})
 
-        probe = clone_probe.CloneProbe(rig, rig.judge, rig.fresh, rig.own)
+        probe = clone_probe.CloneProbe(
+            rig, rig.judge, rig.fresh, rig.own, close=rig.close
+        )
         await probe.check([CLONE], rig.canary)
 
         assert "paused_fetch: 7" in log.at("error")[0]
@@ -923,11 +932,92 @@ async def _live_rounds(rig, probe, count, *, first=0.0):
         await probe.check(list(rig.instances), rig.canary)
 
 
+class _ManagerRig(_Rig):
+    """The REAL ``BrowserManager.get_instance``: it drops a browser whose process ended
+    (``process_exit.browser_is_alive``), so a clone still listed has a live process."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.manager = BrowserManager()
+        self.instances = self.manager._instances  # what the judge reads
+
+    def add(self, browser, instance_id: str = CLONE) -> dict[str, object]:
+        self.instances[instance_id] = {
+            "browser": browser,
+            "instance": BrowserInstance(
+                instance_id=instance_id,
+                headless=True,
+                viewport={"width": 1280, "height": 720},
+            ),
+        }
+        return self.instances[instance_id]
+
+    async def get_instance(self, instance_id: str):
+        return await self.manager.get_instance(instance_id)
+
+
+def _listed_browser() -> FakeBrowser:
+    browser = FakeBrowser(alive=True)
+    browser.websocket_url = "ws://127.0.0.1:1/devtools/browser/clone"
+    return browser
+
+
+@pytest.fixture()
+def records(monkeypatch):
+    """An empty pid registry: the tests' records are the only ones there."""
+    monkeypatch.setattr(process_cleanup, "browser_processes", {})
+
+
+@pytest.mark.usefixtures("records")
 class TestAGoneBrowserIsClosedNotProbedForever:
-    """2.1.68: a disposable clone was probed for 1178 min / 588 rounds with
-    ``ConnectionRefusedError at connect``, never reaped, reported every 30 min."""
+    """2.1.68: a disposable clone was probed for 1544 min / 695 rounds with
+    ``ConnectionRefusedError at connect``, still listed, never closed, and reported
+    every 30 min (``_goes_on``)."""
+
+    async def test_a_listed_clone_with_a_live_pid_and_a_refused_port_is_closed(
+        self, log, monkeypatch
+    ):
+        """The state production reaches: the manager lists it (its process is up),
+        the pid is the recorded browser, and the port refuses round after round."""
+        rig = _ManagerRig()
+        rig.add(_listed_browser())
+        rig.failure = REFUSED
+        rig.misses[CLONE] = [True] * 100
+        mine = _this_process()
+        _recorded(monkeypatch, mine["pid"], started=mine["started"])
+        probe = rig.probe()
+
+        await _live_rounds(rig, probe, 10)  # 0 .. 1080 s of refusals: N - 1 rounds
+        assert rig.closed == []
+        assert any("still unresponsive" in m for m in log.at("error"))  # as before
+
+        await _live_rounds(rig, probe, 1, first=10 * STEP)  # 1200 s
+        assert rig.closed == [CLONE]
+        [warning] = [m for m in log.at("warning") if "is gone" in m]
+        assert "refused for 20 min" in warning and "no longer probed" in warning
+        assert probe.records == {} and probe.open_incidents() == {}
+
+        errors, probed = len(log.at("error")), len(rig.judged_with)
+        await _live_rounds(rig, probe, 40, first=11 * STEP)
+        assert len(rig.judged_with) == probed  # never probed again
+        assert len(log.at("error")) == errors  # nor reported
+        assert rig.closed == [CLONE]
+
+    async def test_a_browser_the_manager_sees_ended_is_not_probed_at_all(
+        self, log, monkeypatch
+    ):
+        rig = _ManagerRig()
+        rig.add(FakeBrowser(alive=False))  # its process has exited
+        rig.failure = REFUSED
+        rig.misses[CLONE] = [True] * 5
+
+        await _live_rounds(rig, rig.probe(), 5)
+
+        assert rig.judged_with == [] and rig.closed == []
+        assert log.at("error") == []  # the manager's own discard owns this case
 
     async def test_it_is_closed_after_the_third_refused_round(self, log, monkeypatch):
+        """The fast rule, for a pid that is gone while the manager still lists it."""
         rig = _Rig()
         rig.add(_browser())
         rig.failure = REFUSED
@@ -983,7 +1073,12 @@ class TestAGoneBrowserIsClosedNotProbedForever:
         ].websocket_url = f"ws://127.0.0.1:{port}/devtools/browser/gone"
         _recorded(monkeypatch, _dead_pid())
         probe = clone_probe.CloneProbe(
-            rig, health._judged, rig.fresh, rig.own, clock=lambda: rig.now
+            rig,
+            health._judged,
+            rig.fresh,
+            rig.own,
+            close=rig.close,
+            clock=lambda: rig.now,
         )
 
         await _live_rounds(rig, probe, 3)
@@ -992,20 +1087,25 @@ class TestAGoneBrowserIsClosedNotProbedForever:
         assert f"clone probe failed ({REFUSED})" in capture
         assert rig.closed == [CLONE]
 
-    async def test_a_frozen_clone_is_left_to_the_capture_as_before(
-        self, log, monkeypatch
+    @pytest.mark.parametrize("pid_is", ["dead", "live"])
+    async def test_a_timeout_streak_of_any_length_is_left_to_the_capture(
+        self, log, monkeypatch, pid_is
     ):
-        rig = _Rig()
-        rig.add(_browser())
-        rig.misses[CLONE] = [True] * 10  # TimeoutError at evaluate: it is THERE
-        _recorded(monkeypatch, _dead_pid())  # even with no pid to blame
+        rig = _ManagerRig()
+        rig.add(_listed_browser())
+        rig.misses[CLONE] = [True] * 100  # TimeoutError at evaluate: the port is open
+        mine = _this_process()
+        pid = _dead_pid() if pid_is == "dead" else mine["pid"]
+        _recorded(
+            monkeypatch, pid, started=mine["started"] if pid_is == "live" else None
+        )
 
-        await _live_rounds(rig, rig.probe(), 10)
+        await _live_rounds(rig, rig.probe(), 100)  # over three hours
 
         assert rig.closed == []
         assert any("still unresponsive" in m for m in log.at("error"))
 
-    async def test_a_refusal_with_the_browser_still_running_is_not_gone(
+    async def test_a_refusal_with_the_browser_still_running_is_not_gone_early(
         self, log, monkeypatch
     ):
         rig = _Rig()
@@ -1015,23 +1115,46 @@ class TestAGoneBrowserIsClosedNotProbedForever:
         mine = _this_process()
         _recorded(monkeypatch, mine["pid"], started=mine["started"])
 
-        await _live_rounds(rig, rig.probe(), 10)
+        await _live_rounds(rig, rig.probe(), 10)  # 1080 s: under the slow rule
 
         assert rig.closed == []
         assert any("still unresponsive" in m for m in log.at("error"))
 
+    @pytest.mark.parametrize("pid_is", ["dead", "live"])
     async def test_refusals_that_are_not_in_a_row_are_not_counted_together(
+        self, log, monkeypatch, pid_is
+    ):
+        """Two refusals, a timeout, two more: never three (fast) nor 20 min (slow)."""
+        rig = _Rig()
+        rig.add(_browser())
+        rig.failure = REFUSED
+        mine = _this_process()
+        pid = _dead_pid() if pid_is == "dead" else mine["pid"]
+        _recorded(
+            monkeypatch, pid, started=mine["started"] if pid_is == "live" else None
+        )
+        probe = rig.probe()
+        rig.misses[CLONE] = [True, True]
+        await _live_rounds(rig, probe, 2)
+        rig.failure, rig.misses[CLONE] = "TimeoutError at evaluate", [True]
+        await _live_rounds(rig, probe, 1, first=2 * STEP)
+        rig.failure, rig.misses[CLONE] = REFUSED, [True, True]
+        await _live_rounds(rig, probe, 2, first=3 * STEP)
+        assert rig.closed == []
+
+    async def test_the_slow_rules_clock_starts_over_after_an_answer(
         self, log, monkeypatch
     ):
         rig = _Rig()
         rig.add(_browser())
         rig.failure = REFUSED
-        rig.misses[CLONE] = [True, True, False, True, True, False]
-        _recorded(monkeypatch, _dead_pid())
+        mine = _this_process()
+        _recorded(monkeypatch, mine["pid"], started=mine["started"])
+        rig.misses[CLONE] = [True] * 9 + [False] + [True] * 9
 
-        await _live_rounds(rig, rig.probe(), 6)
+        await _live_rounds(rig, rig.probe(), 19)  # 36 min in all, never 20 in a row
 
-        assert rig.closed == []  # 2 + 2 is not 3 in a row
+        assert rig.closed == []
 
     async def test_a_pid_that_cannot_be_asked_about_is_not_shown_gone(
         self, log, monkeypatch
@@ -1052,6 +1175,7 @@ class TestAGoneBrowserIsClosedNotProbedForever:
 
         assert rig.closed == []
 
+    @pytest.mark.parametrize("pid_is", ["dead", "live"])
     @pytest.mark.parametrize(
         "record",
         [
@@ -1063,16 +1187,23 @@ class TestAGoneBrowserIsClosedNotProbedForever:
         ids=["named", "named-custom-dir", "legacy", "no-record"],
     )
     async def test_nothing_that_is_not_a_disposable_clone_is_closed(
-        self, log, monkeypatch, record
+        self, log, monkeypatch, record, pid_is
     ):
-        rig = _Rig()
-        rig.add(_browser())
+        rig = _ManagerRig()
+        rig.add(_listed_browser())
         rig.failure = REFUSED
-        rig.misses[CLONE] = [True] * 8
+        rig.misses[CLONE] = [True] * 40
+        mine = _this_process()
+        pid = _dead_pid() if pid_is == "dead" else mine["pid"]
         if record is not None:
-            _recorded(monkeypatch, _dead_pid(), **record)
+            _recorded(
+                monkeypatch,
+                pid,
+                started=mine["started"] if pid_is == "live" else None,
+                **record,
+            )
 
-        await _live_rounds(rig, rig.probe(), 8)
+        await _live_rounds(rig, rig.probe(), 40)  # 80 min: past both rules
 
         assert rig.closed == []  # the same symptom, today's behaviour
         assert any("still unresponsive" in m for m in log.at("error"))
