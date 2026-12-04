@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### A proxy scheme is checked at spawn, not per connection (T-23747)
+
+`spawn_browser(proxy=...)` used to accept any scheme (`ftp://`, `bogus://`). With credentials, an unknown scheme failed on the first request, and `socks4://` with credentials failed on every connection, because the local forwarder that carries credentials speaks SOCKS5 only. Both now raise a tool error at spawn.
+
+- **Accepted:** `http://`, `https://`, `socks4://`, `socks5://`, `socks5h://` (and a bare `host:port`, which is `http://`). Anything else is refused with the scheme named and the accepted list.
+- **`socks4://` without credentials still works** (Chrome speaks it itself). `socks4://user:pass@host:port` is refused: use `socks5://`.
+- **A refused proxy is a tool error**, not a plain exception, and no proxy message (including the existing missing-port and half-credential ones, which echoed the whole URL) carries the username or password.
+
 ## 2.1.72
 
 ### A cloner aspect that cannot find its element now fails instead of returning an error record (T-19644)

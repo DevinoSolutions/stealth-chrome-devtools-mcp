@@ -58,7 +58,6 @@ from stealth_chrome_devtools_mcp.embedded.proxy_forwarder import (
 )
 from stealth_chrome_devtools_mcp.embedded.proxy_utils import (
     ProxyConfig,
-    ProxyConfigError,
     merge_proxy_server_arg,
     parse_proxy_config,
     redact_launch_arg,
@@ -404,10 +403,7 @@ class BrowserManager:
         assign-before-``start`` ordering."""
         if not options.proxy:
             return None, None, None
-        try:
-            proxy_config = parse_proxy_config(options.proxy)
-        except ProxyConfigError as error:
-            raise Exception(str(error))  # noqa: B904  plan_M4ph1
+        proxy_config = parse_proxy_config(options.proxy)  # raises ToolError
         if proxy_config.username is not None:
             return proxy_config, AuthenticatedProxyForwarder(options.proxy), None
         return proxy_config, None, proxy_config.server

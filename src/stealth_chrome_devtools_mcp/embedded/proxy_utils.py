@@ -6,10 +6,26 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
+from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
+
+# THE one allowlist of proxy schemes (T-23747). Chrome takes every one of these
+# for an unauthenticated proxy; an authenticated one goes through
+# ``AuthenticatedProxyForwarder``, which speaks HTTP(S) CONNECT and SOCKS5 only.
+PROXY_SCHEMES = ("http", "https", "socks4", "socks5", "socks5h")
 
 
-class ProxyConfigError(ValueError):
-    """Raised when a proxy URL cannot be parsed safely."""
+class ProxyConfigError(ToolError, ValueError):
+    """Raised when a proxy URL cannot be parsed safely (a ``ToolError``, so a
+    refused proxy fails the spawn call the one way every tool failure does)."""
+
+
+def _without_userinfo(raw: str) -> str:
+    """``raw`` with any ``user:pass@`` removed, so no message echoes credentials."""
+    if "@" not in raw:
+        return raw
+    head, _, tail = raw.rpartition("@")
+    scheme, sep, _ = head.partition("://")
+    return f"{scheme}{sep}{tail}" if sep else tail
 
 
 @dataclass(frozen=True)
@@ -28,24 +44,30 @@ def _format_host(hostname: str) -> str:
 
 
 def parse_proxy_config(proxy_url: str) -> ProxyConfig:
-    """Parse a proxy URL into a Chrome-compatible server string + credentials."""
+    """Parse a proxy URL into a Chrome-compatible server string + credentials.
+
+    Refuses, at spawn and by name, a scheme outside ``PROXY_SCHEMES`` and a
+    ``socks4`` proxy WITH credentials. No message carries the username or
+    password."""
 
     if not isinstance(proxy_url, str) or not proxy_url.strip():
         raise ProxyConfigError("Proxy URL is empty")
 
     raw = proxy_url.strip()
+    shown = _without_userinfo(raw)
     value = raw if "://" in raw else f"http://{raw}"
 
     try:
         parsed = urlsplit(value)
-    except Exception as error:
-        raise ProxyConfigError(f"Invalid proxy URL: {raw}") from error
+        port = parsed.port
+    except ValueError:
+        raise ProxyConfigError(f"Invalid proxy URL: {shown}") from None
 
     hostname = parsed.hostname
     if not hostname:
-        raise ProxyConfigError(f"Invalid proxy URL (missing hostname): {raw}")
-    if parsed.port is None:
-        raise ProxyConfigError(f"Invalid proxy URL (missing port): {raw}")
+        raise ProxyConfigError(f"Invalid proxy URL (missing hostname): {shown}")
+    if port is None:
+        raise ProxyConfigError(f"Invalid proxy URL (missing port): {shown}")
     # urlsplit yields "" (not None) for an empty userinfo component, e.g.
     # ":pass@host" -> username="". Normalize empty -> None so the both-or-neither
     # credential guard below actually fires on malformed userinfo instead of
@@ -53,16 +75,29 @@ def parse_proxy_config(proxy_url: str) -> ProxyConfig:
     username = parsed.username or None
     password = parsed.password or None
     if username is not None and password is None:
-        raise ProxyConfigError(f"Invalid proxy URL (username requires password): {raw}")
+        raise ProxyConfigError(
+            f"Invalid proxy URL (username requires password): {shown}"
+        )
     if password is not None and username is None:
-        raise ProxyConfigError(f"Invalid proxy URL (password requires username): {raw}")
-
-    host = _format_host(hostname)
-    netloc = host
-    netloc = f"{host}:{parsed.port}"
+        raise ProxyConfigError(
+            f"Invalid proxy URL (password requires username): {shown}"
+        )
 
     scheme = parsed.scheme or "http"
-    server = urlunsplit((scheme, netloc, "", "", ""))
+    accepted = ", ".join(f"{name}://" for name in PROXY_SCHEMES)
+    if scheme.lower() not in PROXY_SCHEMES:
+        raise ProxyConfigError(
+            f"Unsupported proxy scheme {scheme}:// - accepted schemes are {accepted}"
+        )
+    if scheme.lower() == "socks4" and username is not None:
+        raise ProxyConfigError(
+            "socks4:// proxy with a username and password is not supported: the "
+            "local forwarder that carries credentials speaks SOCKS5 only. Use "
+            "socks5:// for an authenticated SOCKS proxy, or socks4:// without "
+            "credentials"
+        )
+
+    server = urlunsplit((scheme, f"{_format_host(hostname)}:{port}", "", "", ""))
 
     return ProxyConfig(
         server=server,

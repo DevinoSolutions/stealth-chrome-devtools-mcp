@@ -114,3 +114,79 @@ class TestRedactLaunchArg:
 
     def test_non_string_coerced(self):
         assert redact_launch_arg(12345) == "12345"
+
+
+class TestProxySchemeAllowlist:
+    """T-23747: the scheme is validated at spawn, by name, never echoing creds."""
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://h.example:1",
+            "https://h.example:1",
+            "socks4://h.example:1",
+            "socks5://h.example:1",
+            "socks5h://h.example:1",
+            "SOCKS5://u:p@h.example:1",
+            "socks5://u:p@h.example:1",
+        ],
+    )
+    def test_allowed_schemes_still_parse(self, url):
+        assert parse_proxy_config(url).server.endswith("h.example:1")
+
+    @pytest.mark.parametrize("scheme", ["ftp", "bogus", "socks", "socks4a"])
+    @pytest.mark.parametrize("creds", ["", "u:p@"])
+    def test_unknown_scheme_refused_naming_scheme_and_accepted(self, scheme, creds):
+        with pytest.raises(ProxyConfigError) as info:
+            parse_proxy_config(f"{scheme}://{creds}h.example:1")
+        text = str(info.value)
+        assert f"{scheme}://" in text
+        for accepted in ("http://", "https://", "socks4://", "socks5://", "socks5h://"):
+            assert accepted in text
+
+    def test_socks4_without_credentials_allowed(self):
+        assert parse_proxy_config("socks4://h.example:1080").server == (
+            "socks4://h.example:1080"
+        )
+
+    def test_socks4_with_credentials_refused_with_reason_and_alternative(self):
+        with pytest.raises(ProxyConfigError) as info:
+            parse_proxy_config("socks4://sekret-user:sekret-pass@h.example:1080")
+        text = str(info.value)
+        assert "socks4://" in text and "SOCKS5 only" in text and "socks5://" in text
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "socks4://sekret-user:sekret-pass@h.example:1080",
+            "bogus://sekret-user:sekret-pass@h.example:1080",
+            "http://sekret-user:sekret-pass@h.example",
+            "http://sekret-user@h.example:8080",
+            "sekret-user:sekret-pass@h.example:notaport",
+            "http://sekret-user:sekret-pass@:8080",
+        ],
+    )
+    def test_no_refusal_echoes_credentials(self, url):
+        with pytest.raises(ProxyConfigError) as info:
+            parse_proxy_config(url)
+        assert "sekret" not in str(info.value)
+
+    def test_refusal_is_a_tool_error(self):
+        from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
+
+        with pytest.raises(ToolError):
+            parse_proxy_config("bogus://h.example:1")
+
+
+def test_spawn_path_raises_tool_error_not_plain_exception():
+    from stealth_chrome_devtools_mcp.embedded.browser_manager import BrowserManager
+    from stealth_chrome_devtools_mcp.embedded.models import BrowserOptions
+    from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
+
+    manager = BrowserManager.__new__(BrowserManager)
+    with pytest.raises(ToolError, match="Unsupported proxy scheme bogus://"):
+        manager._resolve_proxy(BrowserOptions(proxy="bogus://u:p@h.example:1"))
+    config, forwarder, server = manager._resolve_proxy(
+        BrowserOptions(proxy="socks4://h.example:1")
+    )
+    assert (forwarder, server) == (None, "socks4://h.example:1")
