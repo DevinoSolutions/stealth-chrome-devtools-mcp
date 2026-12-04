@@ -14,8 +14,13 @@
 <div id="depbox"></div>
 <div id="keepbox"></div>
 <div id="boundbox"></div>
+<div id="f5box"></div>
+<div id="f6box"></div>
+<div id="tickbox"></div>
 <script>
-window.log = { sort: [], act: 0, dep: 0, keep: 0, bound: 0 };
+window.log = {
+  sort: [], act: 0, dep: 0, keep: 0, bound: 0, boundFile: 0, f5: 0, f6: 0, tf: 0,
+};
 
 // sort: a change re-sorts the list (rows holding "z" last) and renders new nodes
 const rows = [{ id: "a", v: "" }, { id: "b", v: "" }, { id: "c", v: "" }];
@@ -78,6 +83,18 @@ function renderKeep() {
 }
 renderKeep();
 
+function mkFile(id, boxId, files) {
+  const f = document.createElement("input");
+  f.type = "file";
+  f.id = id;
+  if (files) f.files = files;
+  const box = document.getElementById(boxId);
+  box.innerHTML = "";
+  box.appendChild(f);
+}
+mkFile("f5", "f5box", null);
+mkFile("f6", "f6box", null);
+
 document.addEventListener("change", (e) => {
   const t = e.target;
   if (t.dataset && t.dataset.row) {
@@ -91,6 +108,16 @@ document.addEventListener("change", (e) => {
   } else if (t.id === "dep") {
     window.log.dep++;
     renderDep();
+  } else if (t.id === "f5") {
+    // a file input whose handler takes the files and puts an EMPTY input back
+    window.log.f5++;
+    mkFile("f5", "f5box", null);
+  } else if (t.id === "f6") {
+    // ... and one that puts a new input back CARRYING the files over
+    window.log.f6++;
+    mkFile("f6", "f6box", t.files);
+  } else if (t.id === "tfile") {
+    window.log.tf++;
   } else if (t.id === "keep") {
     window.log.keep++;
     keepState = t.value;
@@ -109,9 +136,27 @@ function mkBound() {
   const box = document.getElementById("boundbox");
   box.innerHTML = "";
   box.appendChild(s);
+  const f = document.createElement("input");
+  f.type = "file";
+  f.id = "bfile";
+  f.addEventListener("change", () => { window.log.boundFile++; });
+  box.appendChild(f);
 }
 mkBound();
 window.rerenderBound = mkBound;
+
+// churn: the page re-renders a select, a file input and a div every few ms
+window.startChurn = (ms) => {
+  const draw = () => {
+    document.getElementById("tickbox").innerHTML =
+      '<select id="tsel"><option value="p">p</option><option value="q">q</option></select>'
+      + '<input type="file" id="tfile"><div id="tdiv">t</div>';
+  };
+  draw();
+  window.tick = setInterval(draw, ms);
+  return true;
+};
+window.stopChurn = () => clearInterval(window.tick);
 </script>
 </body>
 </html>

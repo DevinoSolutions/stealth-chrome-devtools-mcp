@@ -541,30 +541,6 @@ async def act_on_current(  # noqa: PLR0913  PERMANENT(one message per outcome)
         ) from exc
 
 
-async def read_after_input(
-    read: Callable[..., Awaitable[_T]], element: Element, sent: str, *args: str
-) -> _T:
-    """``read(element, *args)`` once, AFTER input went out: never re-run.
-
-    For the step after a write that must not be repeated (``upload_file`` reads
-    the ``FileList`` back once ``DOM.setFileInputFiles`` succeeded). The element
-    is asked whether it is still in its document first: a node the page removed
-    keeps answering reads, with the answer of a node no one can see. A departure
-    now is no reason to send again -- the page may have acted on *sent*, and a
-    successor would hear it twice -- so it is a ``ToolError`` that says so.
-    """
-    try:
-        await require_connected(element)
-        return await read(element, *args)
-    except ProtocolException as exc:
-        if detached_element(exc) is None:
-            raise
-        raise ToolError(
-            f"the element left the page after {sent} had been sent to it, so it "
-            "could not be read back; the send was not repeated"
-        ) from exc
-
-
 async def _recover(
     what: str,
     run: Callable[[], Awaitable[_T]],

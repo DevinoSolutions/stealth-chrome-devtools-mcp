@@ -36,6 +36,7 @@ import pytest
 
 from fakes import FakeClickTarget, FakeFileInput, FakeSelect, left_the_document
 from stealth_chrome_devtools_mcp.embedded.dom_handler import DOMHandler
+from stealth_chrome_devtools_mcp.embedded.element_box import ElementBoxError
 from stealth_chrome_devtools_mcp.embedded.element_resolution import _MAX_RESOLVES
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
@@ -326,13 +327,44 @@ async def test_upload_file_never_resends_after_the_files_went_in(a_file):
     assert "No node with given id" not in str(caught.value)
 
 
-async def test_upload_file_never_resends_to_an_input_removed_as_the_files_landed(
+async def test_upload_file_answers_for_an_input_the_page_replaced_after_taking_the_files(
     a_file,
 ):
-    """Same boundary, the page's own way of saying it: the read-back answers
-    ``isConnected`` false. The files may have reached the page; they are not
-    sent to the successor, and the tool does not report them as attached."""
+    """The page's own ``change`` handler replaces the input once the files landed
+    (the usual component shape). The send reached a node that WAS in the
+    document -- the probe on ``window`` heard Chrome's ``input`` -- so the page
+    took the files once and the upload worked. RED on 3de44297: the read-back
+    found the node gone and raised "the send was not repeated" for an upload that
+    had succeeded."""
     removed = _RemovedOnSend()
+    fresh = FakeFileInput()
+    tab = _Rerendering(removed, fresh)
+
+    result = await _bounded(DOMHandler.upload_file(tab, SELECTOR, [a_file]))
+
+    assert len(removed.sent) == 1 and fresh.sent == [], "sent once, never repeated"
+    assert tab.resolutions == 1
+    assert result["attached"] == 1 and result["replaced"] is True
+    assert result["multiple"] is None and result["total_bytes"] is None
+    assert (removed.armed_count, removed.read_count) == (1, 1), "probe disposed"
+
+
+async def test_upload_file_refuses_to_report_files_sent_to_an_input_already_replaced(
+    a_file,
+):
+    """The page replaced the input AFTER the connectivity read and BEFORE the
+    files landed: Chrome took them on a node that is in no document, so the probe
+    on ``window`` heard nothing. Listeners on that node may have heard them, so
+    it is not repeated either, and the tool does not say they were attached."""
+
+    class _RemovedAfterArm(FakeFileInput):
+        async def apply(self, js_function, *args, **kwargs):
+            answer = await super().apply(js_function, *args, **kwargs)
+            if self.armed is not None:
+                self.disconnected = True
+            return answer
+
+    removed = _RemovedAfterArm()
     fresh = FakeFileInput()
     tab = _Rerendering(removed, fresh)
 
@@ -342,6 +374,21 @@ async def test_upload_file_never_resends_to_an_input_removed_as_the_files_landed
     assert len(removed.sent) == 1 and fresh.sent == []
     assert tab.resolutions == 1
     assert "the send was not repeated" in str(caught.value), str(caught.value)
+    assert (removed.armed_count, removed.read_count) == (1, 1), "probe disposed"
+
+
+async def test_upload_file_disposes_its_probe_when_the_send_is_refused(a_file):
+    """``DOM.setFileInputFiles`` refused (the node is gone from Chrome's table):
+    nothing was attached, the whole attempt is run on the successor, and the
+    probe the first attempt armed is not left listening on ``window``."""
+    gone = _ReplacedFileInput(send_gone=True)
+    fresh = FakeFileInput()
+    tab = _Rerendering(gone, fresh)
+
+    await _bounded(DOMHandler.upload_file(tab, SELECTOR, [a_file]))
+
+    assert gone.armed is None and fresh.armed is None
+    assert fresh.armed_count == fresh.read_count == 1
 
 
 async def test_upload_file_does_not_attach_to_an_input_the_page_removed(a_file):
@@ -424,3 +471,63 @@ async def test_get_element_state_that_never_settles_keeps_its_clear_error():
 
     assert "left the page after it was resolved" in str(caught.value)
     assert tab.resolutions == _MAX_RESOLVES
+
+
+async def test_get_element_state_re_resolves_when_the_page_replaced_it_before_the_box_read():
+    """Measured under churn: the element was in its document at the refresh, the
+    page replaced it, and the box read raised "The element has no layout box ...
+    display:none, an <option> and a detached node all render nothing" for an
+    element that had only been replaced. RED on 3de44297: that error, once, on
+    the first resolution."""
+
+    class _ReplacedAtBox(FakeClickTarget):
+        async def get_position(self):
+            self.disconnected = True
+            raise ElementBoxError("no box")
+
+    tab = _Rerendering(_ReplacedAtBox(tag="li", element_id="old"), _item("new"))
+
+    state = await _bounded(DOMHandler.get_element_state(tab, SELECTOR))
+
+    assert tab.resolutions == 2
+    assert state["attributes"] == {"id": "new"}
+
+
+async def test_get_element_state_of_an_element_that_renders_nothing_keeps_its_error():
+    """The element is in its document and has no box (``display:none``): that is
+    the answer, not a departure, and it is not read again."""
+
+    class _NoBox(FakeClickTarget):
+        async def get_position(self):
+            raise ElementBoxError("no box")
+
+    tab = _Rerendering(_NoBox(tag="li", element_id="hidden"), _item("other"))
+
+    with pytest.raises(ToolError) as caught:
+        await _bounded(DOMHandler.get_element_state(tab, SELECTOR))
+
+    assert "no layout box" in str(caught.value) or "no box" in str(caught.value)
+    assert tab.resolutions == 1
+
+
+async def test_get_element_state_reads_an_element_whose_layout_lags_its_insertion():
+    """Measured under churn (13 of 900 reads): the element is connected and has a
+    client rect, and the FIRST box read finds no quads; the same read a moment
+    later works. RED on 3de44297: "The element has no layout box ... display:none"
+    for an element that was on the page and visible."""
+
+    class _LateLayout(FakeClickTarget):
+        reads = 0
+
+        async def get_position(self):
+            type(self).reads += 1
+            if type(self).reads == 1:
+                raise ElementBoxError("no box")
+            return await super().get_position()
+
+    tab = _Rerendering(_LateLayout(tag="li", element_id="fresh"))
+
+    state = await _bounded(DOMHandler.get_element_state(tab, SELECTOR))
+
+    assert tab.resolutions == 1
+    assert state["attributes"] == {"id": "fresh"}

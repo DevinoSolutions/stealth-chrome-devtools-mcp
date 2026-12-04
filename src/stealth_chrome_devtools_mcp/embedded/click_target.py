@@ -287,8 +287,11 @@ PROBE_KEY = "stealth.click.probe"
 #: received — the real event target and its ``clientX/Y`` — for the event *types*
 #: at ``__KINDS__``. ``inside`` is ``composedPath`` containing the element, or
 #: the host of a CLOSED shadow root that holds it (``composedPath`` stops at the
-#: host there, so nothing inside can ever be named from outside). Any probe a
-#: failed earlier click left armed is disposed first.
+#: host there, so nothing inside can ever be named from outside). ``files`` is the
+#: element's own ``FileList`` length at the event (``null`` for a node with none):
+#: ``upload_file`` arms it for the ``input``/``change`` Chrome fires when
+#: ``DOM.setFileInputFiles`` lands (T-23749). Any probe a failed earlier use left
+#: armed is disposed first.
 ARM_PROBE_JS = """(elem) => {
     const key = Symbol.for('__KEY__');
     if (typeof window[key] === 'function') window[key]();
@@ -301,6 +304,10 @@ ARM_PROBE_JS = """(elem) => {
         n = shadow(r, 'host');
     }
     const log = [];
+    const filesOf = () => {
+        try { return native(HTMLInputElement, 'files').call(elem).length; }
+        catch (err) { return null; }
+    };
     const handler = (e) => {
         const t = e.target;
         const path = e.composedPath();
@@ -309,6 +316,7 @@ ARM_PROBE_JS = """(elem) => {
             inside: path.indexOf(elem) !== -1 ||
                 closedHosts.some((h) => path.indexOf(h) !== -1),
             tag: String((t && (t.tagName || t.nodeName)) || '').toLowerCase(),
+            files: filesOf(),
             id: String((t && t.id) || ''),
             classes: Array.prototype.slice.call((t && t.classList) || []).map(String)
         });
@@ -588,7 +596,7 @@ async def _send_mouse(
         )
 
 
-async def _arm(element: Element, kinds: list[str]) -> None:
+async def arm_probe(element: Element, kinds: list[str]) -> None:
     try:
         async with asyncio.timeout(INPUT_BUDGET_S):
             await page_natives.run(
@@ -598,11 +606,11 @@ async def _arm(element: Element, kinds: list[str]) -> None:
             )
     except BaseException:
         # An arm that timed out may still have run; dispose now, not at the next arm.
-        await _disarm(element)
+        await disarm_probe(element)
         raise
 
 
-async def _read(element: Element) -> list[dict[str, object]]:
+async def read_probe(element: Element) -> list[dict[str, object]]:
     """Dispose the probe and answer what it saw (see :data:`READ_PROBE_JS`)."""
     async with asyncio.timeout(INPUT_BUDGET_S):
         answer = await page_natives.run(element, READ_PROBE_JS, user_gesture=True)
@@ -616,7 +624,7 @@ async def _read(element: Element) -> list[dict[str, object]]:
     return [s for s in seen if isinstance(s, dict)]
 
 
-async def _disarm(element: Element) -> str | None:
+async def disarm_probe(element: Element) -> str | None:
     """Best-effort dispose after a failure; the failure's type name if it fails.
 
     A page that is gone has nothing left to dispose, and the next arm disposes
@@ -624,7 +632,7 @@ async def _disarm(element: Element) -> str | None:
     in flight.
     """
     try:
-        await _read(element)
+        await read_probe(element)
     except Exception as exc:  # noqa: BLE001  PERMANENT(cleanup must not mask the failure being raised)
         return type(exc).__name__
     return None
@@ -664,7 +672,7 @@ async def _wind_down(
     async def cleanup() -> None:
         await _let_go(tab, at, ledger)
         if disarm:
-            await _disarm(element)
+            await disarm_probe(element)
 
     work = asyncio.ensure_future(cleanup())
     try:
@@ -678,12 +686,12 @@ async def _moved(
     tab: Tab, element: Element, x: float, y: float, ledger: InputSent
 ) -> dict[str, object] | None:
     """Move to (x, y) and answer the ``mousemove`` the page received, if any."""
-    await _arm(element, ["mousemove"])
+    await arm_probe(element, ["mousemove"])
     try:
         await _send_mouse(tab, "mouseMoved", x, y, ledger)
-        seen = await _read(element)
+        seen = await read_probe(element)
     except BaseException:
-        await _disarm(element)
+        await disarm_probe(element)
         raise
     return seen[-1] if seen else None
 
@@ -947,7 +955,7 @@ async def click(
             )
         k = 1.0
     at = (x * k, y * k)
-    await _arm(element, ["mousedown"])
+    await arm_probe(element, ["mousedown"])
     try:
         await _send_mouse(tab, "mousePressed", *at, ledger)
     except BaseException as failure:
@@ -965,7 +973,7 @@ async def click(
     gone: str | None = None
     seen: list[dict[str, object]] = []
     try:
-        seen = await _read(element)
+        seen = await read_probe(element)
     except Exception as failure:  # noqa: BLE001  PERMANENT(the page may navigate on mousedown; the press already went out)
         gone = type(failure).__name__
     except BaseException:

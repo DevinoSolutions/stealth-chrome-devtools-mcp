@@ -29,6 +29,7 @@ from e2e_helpers import (
     warmup_once,
 )
 from stealth_chrome_devtools_mcp.embedded import (
+    click_target,
     control_state,
     dom_handler,
     element_resolution,
@@ -281,5 +282,118 @@ async def test_select_option_does_not_write_to_a_node_replaced_after_the_options
         assert (await _heard(iid))["bound"] == 1, "one write, on the live node"
         assert await eval_js(iid, "document.querySelector('#bsel').value") == "y"
         assert record["selected_index"] == 1
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+# ---------------------------------------------------------------------------
+# a FILE input whose own change handler replaces it (T-23749 headed proof, U1)
+# ---------------------------------------------------------------------------
+#
+# ``setFileInputFiles`` fires a trusted ``input`` then ``change`` on the node
+# (measured, Chrome 152: both bubble, ``input`` is composed). A probe armed on
+# ``window`` hears them only if the node was in a document, which is how a send
+# that reached a live control is told apart from one that landed on a node the
+# page had already replaced.
+
+
+@pytest.fixture
+def an_upload(tmp_path_factory):
+    # NOT ``tmp_path``: ``tmp_empty_root`` makes that the browser-session root.
+    path = tmp_path_factory.mktemp("uploads") / "avatar.png"
+    path.write_bytes(b"x" * 12)
+    return str(path)
+
+
+async def test_upload_file_answers_for_an_input_that_takes_the_files_and_is_replaced_empty(
+    fixture_app_server, tmp_empty_root, an_upload
+):
+    """RED on 3de44297, measured: the page heard one change and the upload had
+    worked, and the tool raised "the send was not repeated"."""
+    iid = await _rerender_session(fixture_app_server)
+    try:
+        record = await get_fn("upload_file")(
+            instance_id=iid, selector="#f5", file_paths=[an_upload]
+        )
+
+        assert (await _heard(iid))["f5"] == 1, "the page heard one change"
+        assert record["attached"] == 1 and record["replaced"] is True
+        live = await eval_js(iid, "document.querySelector('#f5').files.length")
+        assert int(live) == 0, "the page's handler put an empty input back"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_upload_file_answers_for_an_input_that_takes_the_files_and_is_replaced_carrying_them(
+    fixture_app_server, tmp_empty_root, an_upload
+):
+    """RED on 3de44297, measured: same raise, with the files still in the page's
+    new input."""
+    iid = await _rerender_session(fixture_app_server)
+    try:
+        record = await get_fn("upload_file")(
+            instance_id=iid, selector="#f6", file_paths=[an_upload]
+        )
+
+        assert (await _heard(iid))["f6"] == 1
+        assert record["attached"] == 1 and record["replaced"] is True
+        live = await eval_js(iid, "document.querySelector('#f6').files.length")
+        assert int(live) == 1
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_upload_file_is_not_repeated_for_a_send_that_landed_on_a_replaced_input(
+    fixture_app_server, tmp_empty_root, an_upload, monkeypatch
+):
+    """The page replaces the input between the connectivity read and the send:
+    Chrome takes the files on a node in no document, the probe on ``window``
+    hears nothing, and the tool says so instead of reporting an attachment. The
+    send is not repeated on the successor."""
+    iid = await _rerender_session(fixture_app_server)
+    real = click_target.arm_probe
+
+    async def arm_then_rerender(element, kinds):
+        await real(element, kinds)
+        await eval_js(iid, "window.rerenderBound()")
+
+    monkeypatch.setattr(click_target, "arm_probe", arm_then_rerender)
+    try:
+        with pytest.raises(Exception, match="the send was not repeated"):
+            await get_fn("upload_file")(
+                instance_id=iid, selector="#bfile", file_paths=[an_upload]
+            )
+
+        live = await eval_js(iid, "document.querySelector('#bfile').files.length")
+        assert int(live) == 0, "nothing was sent to the successor"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_upload_file_leaves_no_listener_on_the_window(
+    fixture_app_server, tmp_empty_root, an_upload, monkeypatch
+):
+    """The probe is disposed by the read after the send: an ``input`` the page
+    gets later is recorded by nothing (a listener left behind would have it)."""
+    iid = await _rerender_session(fixture_app_server)
+    real = click_target.read_probe
+    held = []
+
+    async def spy(element):
+        held.append(element)
+        return await real(element)
+
+    monkeypatch.setattr(click_target, "read_probe", spy)
+    try:
+        await get_fn("upload_file")(
+            instance_id=iid, selector="#bfile", file_paths=[an_upload]
+        )
+        await eval_js(
+            iid,
+            "document.querySelector('#bfile').dispatchEvent("
+            "new Event('input', {bubbles: true, composed: true}))",
+        )
+
+        assert await real(held[0]) == [], "a listener was left behind"
     finally:
         await get_fn("close_instance")(instance_id=iid)

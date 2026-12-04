@@ -108,7 +108,7 @@ class TestACancellationLandingAfterTheAnswerIsNotLost:
         reply = Reply()
         answering_natives(monkeypatch, reply, None)
         caller = await cancelled_as_the_reply_arrives(
-            reply, lambda: click_target._arm(ELEMENT, ["mousedown"])
+            reply, lambda: click_target.arm_probe(ELEMENT, ["mousedown"])
         )
         assert caller.cancelled(), "an arm cancelled as it answered went on"
 
@@ -116,7 +116,7 @@ class TestACancellationLandingAfterTheAnswerIsNotLost:
         reply = Reply()
         answering_natives(monkeypatch, reply, "[]")
         caller = await cancelled_as_the_reply_arrives(
-            reply, lambda: click_target._read(ELEMENT)
+            reply, lambda: click_target.read_probe(ELEMENT)
         )
         assert caller.cancelled(), "a read cancelled as it answered went on"
 

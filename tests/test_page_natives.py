@@ -157,8 +157,8 @@ async def test_the_click_path_sends_what_2_1_53_sent():
     assert node.read_gestures == [True]
 
     probe = _Node(answer=json.dumps([]))
-    await click_target._arm(probe, ["mousedown"])
-    await click_target._read(probe)
+    await click_target.arm_probe(probe, ["mousedown"])
+    await click_target.read_probe(probe)
     assert probe.read_gestures == [True, True]
 
 
