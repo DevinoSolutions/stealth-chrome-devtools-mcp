@@ -720,9 +720,9 @@ async def require_connected_or(element: Element, failure: Exception) -> None:
     """
     try:
         await require_connected(element)
-    except ElementDisconnected:
-        raise
-    except Exception:  # noqa: BLE001  PERMANENT(any read failure that is no departure leaves the caller's own error as the answer)
+    except Exception as exc:
+        if detached_element(exc) is not None:
+            raise
         raise failure from None
 
 
