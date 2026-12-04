@@ -291,6 +291,7 @@ async def spawn_browser(
     seed_from = rt.clone_storage.require_allowed_seed_from(
         seed_from, user_data_dir, driven=driven.holds
     )
+    require_valid_proxy(proxy)  # caller input: refuse before any clone (T-23747)
 
     # Then the HOST-shaped guard, also outside the try so it is not re-wrapped
     # (F-808): a spawn nobody could ever see must not first clone a profile dir
@@ -307,7 +308,6 @@ async def spawn_browser(
             "or pass headless=True; `stealth-chrome-devtools doctor` lists the contexts."
         )
 
-    require_valid_proxy(proxy)  # caller input: refuse before any clone (T-23747)
     # Outside the try: the handler READS `held` (why a re-attach was not taken).
     held = rt.browser_reattach.Held()
     gate = await rt.browser_reattach.directory_gate.hold(user_data_dir)  # F-961
