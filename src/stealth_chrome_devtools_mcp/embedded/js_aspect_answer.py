@@ -1,6 +1,6 @@
 """THE one home for reading a cloner JS aspect's ``tab.evaluate`` answer (F-872).
 
-Two decisions live here and nowhere else.
+Three decisions live here and nowhere else.
 
 **1. The shape a JS aspect may answer with is a STRING.** ``nodriver``'s
 ``Tab.evaluate`` sends ``SerializationOptions(serialization="deep",
@@ -23,6 +23,12 @@ is the literal string ``"Uncaught"`` for every throw there is (measured against
 real headless Chrome 2026-09-15: ReferenceError, TypeError, an explicit
 ``throw new Error(…)`` and a SyntaxError all produce it), so the diagnostic a
 caller needs is ``.exception.description``.
+
+**3. What an error record means (T-19644).** A script that cannot do its job
+answers ``{"error": ...}`` inside its JSON (``Element not found`` for an
+unresolved selector). That is a failure, so ``parsed`` raises ``ToolError`` with
+the selector appended when the aspect has one, instead of letting the record
+travel back as a success result.
 
 A leaf: it imports ``nodriver`` and ``tool_errors``, nothing else — no
 ``server``, no engine. Deliberately **not** shared with F-869's ``page_storage``
@@ -71,8 +77,15 @@ def unexpected_type(value: object) -> ToolError:
     return ToolError(f"Unexpected return type: {type(value)} (raw: {value!s:.400})")
 
 
-def parsed(raw: object) -> dict[str, object]:
-    """One aspect script's ``tab.evaluate`` answer, as a plain Python dict."""
+def parsed(raw: object, selector: str | None = None) -> dict[str, object]:
+    """One aspect script's ``tab.evaluate`` answer, as a plain Python dict.
+
+    A script that cannot find its element answers ``{"error": "Element not
+    found"}`` INSIDE its JSON (T-19644). That is a failure, so it RAISES here —
+    the one place every aspect reads its answer — instead of travelling back to
+    the caller as a success result. ``selector`` rides in the message when the
+    aspect has one, as the dom tools' own not-found does.
+    """
     if isinstance(raw, uc.cdp.runtime.ExceptionDetails):
         raise js_error(raw)
     if not isinstance(raw, str):
@@ -80,4 +93,7 @@ def parsed(raw: object) -> dict[str, object]:
     answer = json.loads(raw)
     if not isinstance(answer, dict):
         raise unexpected_type(answer)
+    if "error" in answer:
+        named = f": {selector}" if selector else ""
+        raise ToolError(f"{answer['error']}{named}")
     return answer

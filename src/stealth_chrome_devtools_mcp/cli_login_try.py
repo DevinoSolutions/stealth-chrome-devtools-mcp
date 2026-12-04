@@ -319,6 +319,7 @@ def cmd_try(args: argparse.Namespace) -> int:
     from stealth_chrome_devtools_mcp.embedded import (
         backend_client,
         backend_token,
+        backend_trust,
         singleton,
         vault_routes,
     )
@@ -334,8 +335,9 @@ def cmd_try(args: argparse.Namespace) -> int:
     port = int(backend["port"])  # type: ignore[call-overload]
     url = singleton._backend_http_url(port)
     trace_url = url.split("/mcp")[0] + vault_routes.TRACE_PATH
+    who = f"the backend on port {port}"
     with httpx.Client(trust_env=False, timeout=5.0) as probe:  # again, at the send
-        if refused := backend_token.prove(probe, url, f"the backend on port {port}"):
+        if refused := backend_token.prove(probe, url, who):  # strict, every time
             raise _RefusedError(refused, hint="`stealthy restart` starts your own")
 
     async def call(name: str, arguments: dict[str, object]) -> object:
@@ -344,11 +346,15 @@ def cmd_try(args: argparse.Namespace) -> int:
         )
 
     async def poll() -> list[dict[str, object]]:
+        # the token goes to the listener only while it is the one that proved itself
+        proved = await backend_trust.avouch(url, who)
+        if isinstance(proved, str):
+            raise backend_trust.UntrustedBackendError(proved)
         async with httpx.AsyncClient(trust_env=False, timeout=5.0) as client:
             reply = await client.get(
                 trace_url,
                 params={"label": args.label},
-                headers=backend_token.auth_headers(),
+                headers=backend_trust.token_headers(trace_url, proved),
             )
         body = reply.json()
         return body.get("steps", []) if isinstance(body, dict) else []

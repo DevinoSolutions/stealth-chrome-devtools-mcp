@@ -632,7 +632,7 @@ class TestRetiredOptionsDegrade:
         # (``select_result=None``), so its error is the FIXTURE's, not the
         # retired option's — named rather than skipped, so a transport failure
         # here could not hide behind the exemption.
-        assert result["styles"] == {"error": "Element not found"}
+        assert result["styles"] == {"error": "Element not found: #demo"}
         assert result["animations"].get("schema_version") == 2
 
     async def test_the_retired_option_is_named_in_the_aspects_warnings(self):

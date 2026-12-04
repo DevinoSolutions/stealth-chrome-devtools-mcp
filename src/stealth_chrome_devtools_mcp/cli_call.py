@@ -173,7 +173,12 @@ async def await_ready(url: str) -> None:
     from stealth_chrome_devtools_mcp.embedded import singleton
 
     if not await singleton._await_backend_http(url):
-        raise NoBackendError(f"the backend at {url} did not become ready")
+        from stealth_chrome_devtools_mcp.embedded import backend_trust
+
+        raise NoBackendError(
+            backend_trust.refusal_for(url)
+            or f"the backend at {url} did not become ready"
+        )
 
 
 # ── argument parsing ─────────────────────────────────────────────────────────
@@ -347,6 +352,7 @@ def _verdict(exc: BaseException) -> tuple[int, str]:
     from mcp.shared.exceptions import McpError
 
     from stealth_chrome_devtools_mcp.embedded.backend_client import BackendCallError
+    from stealth_chrome_devtools_mcp.embedded.backend_trust import UntrustedBackendError
 
     judgements: tuple[tuple[type | tuple[type, ...], int, Callable[..., str]], ...] = (
         (
@@ -356,6 +362,9 @@ def _verdict(exc: BaseException) -> tuple[int, str]:
         ),
         (UsageError, EXIT_USAGE, lambda exc: f"error: {exc}"),
         (NoBackendError, EXIT_NO_BACKEND, lambda exc: f"error: {exc}"),
+        # T-23694: a listener that could not prove itself was sent nothing; the
+        # sentence names the cure
+        (UntrustedBackendError, EXIT_NO_BACKEND, lambda exc: f"error: {exc}"),
         (BackendCallError, EXIT_TOOL_ERROR, str),
         (
             (httpx.HTTPError, OSError, TimeoutError),

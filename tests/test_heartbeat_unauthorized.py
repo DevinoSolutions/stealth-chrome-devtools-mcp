@@ -24,6 +24,9 @@ from stealth_chrome_devtools_mcp.embedded import (
     backend_watchdog,
 )
 
+# T-23694: the stubs here have no proof route, so the listener is taken as proved
+pytestmark = pytest.mark.usefixtures("trust_every_listener")
+
 URL = "http://127.0.0.1:1/mcp/"
 
 

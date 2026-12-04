@@ -52,6 +52,9 @@ from stealth_chrome_devtools_mcp.embedded import (
 )
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
+# T-23694: the stubs here have no proof route, so the listener is taken as proved
+pytestmark = pytest.mark.usefixtures("trust_every_listener")
+
 _SERVER_SOURCE = Path(server.__file__)
 
 
@@ -254,6 +257,7 @@ class TestEveryFirstPartyRequestShapeStillConnects:
             return httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
                 headers=client.headers,
+                auth=client.auth,
                 timeout=client.timeout,
                 follow_redirects=True,
             )

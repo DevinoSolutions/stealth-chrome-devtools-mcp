@@ -638,7 +638,13 @@ def test_two_backends_starting_together_over_an_untagged_proof_serve_the_files_s
 def test_a_probe_made_inside_withhold_token_sends_no_bearer_token(
     listeners, monkeypatch
 ):
+    from stealth_chrome_devtools_mcp.embedded import backend_trust
+
     monkeypatch.setattr(bt, "auth_headers", lambda path=None: {"authorization": "x"})
+    # The listener has been through the proof (T-23694: a probe sends the token to no
+    # other), so what is pinned here is that `withhold_token` still holds it back.
+    monkeypatch.setattr(backend_trust, "vouched", lambda _url: True)
+    monkeypatch.setattr(backend_trust, "vouch", lambda *_a, **_k: None)
     seen: list[dict[str, str]] = []
 
     class Stranger(http.server.BaseHTTPRequestHandler):

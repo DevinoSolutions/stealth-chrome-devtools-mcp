@@ -39,6 +39,9 @@ import pytest
 from stealth_chrome_devtools_mcp import cli, cli_call, cli_render
 from stealth_chrome_devtools_mcp.embedded import backend_client
 
+# T-23694: the stubs here have no proof route, so the listener is taken as proved
+pytestmark = pytest.mark.usefixtures("trust_every_listener")
+
 REPO = Path(__file__).resolve().parent.parent
 
 

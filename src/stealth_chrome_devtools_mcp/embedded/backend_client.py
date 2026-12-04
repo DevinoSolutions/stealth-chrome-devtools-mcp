@@ -54,7 +54,7 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
-from stealth_chrome_devtools_mcp.embedded import backend_token
+from stealth_chrome_devtools_mcp.embedded import backend_trust
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -191,7 +191,8 @@ def http_client(read_seconds: float | None) -> httpx.AsyncClient:
 
     The two clocks are what is decided here (plus F-962's caller header,
     see :data:`CALLER_HEADER`, and F-1018's bearer token, see
-    :mod:`backend_token`, read once when the client is built), and they are two
+    :mod:`backend_token`, which ``backend_trust.bearer_auth`` adds only to a
+    request for a listener that has proved itself, T-23694), and they are two
     because ``httpx.Timeout(connect_and_write, read=…)`` is two. Connecting
     always keeps :data:`CONNECT_TIMEOUT_SECONDS`, so a backend whose socket is
     gone is reported in seconds rather than at the end of a long read budget.
@@ -221,7 +222,9 @@ def http_client(read_seconds: float | None) -> httpx.AsyncClient:
         transport=httpx.AsyncHTTPTransport(retries=CONNECT_RETRIES),
         follow_redirects=True,
         timeout=httpx.Timeout(CONNECT_TIMEOUT_SECONDS, read=read_seconds),
-        headers={CALLER_HEADER: CALLER_ID, **backend_token.auth_headers()},
+        headers={CALLER_HEADER: CALLER_ID},
+        auth=backend_trust.bearer_auth(),
+        trust_env=False,  # loopback only: no environment proxy may carry the token
     )
 
 
@@ -252,10 +255,20 @@ async def opened(
     this one is the opposite — it is handed DOWN to the transport, which is the
     only layer that can bound a reply without abandoning it.
     """
+    from urllib.parse import urlsplit
+
     from mcp import ClientSession as Session
     from mcp.client.streamable_http import streamable_http_client
     from mcp.types import Implementation
 
+    # T-23694: the token is sent to a listener that proved itself and to no other
+    # (``http_client``'s auth looks the answer up), so the proof is made here, before
+    # the first request, and a stranger on the port is refused with its sentence.
+    proved = await backend_trust.avouch(
+        url, f"the backend on port {urlsplit(url).port}"
+    )
+    if isinstance(proved, str):
+        raise backend_trust.UntrustedBackendError(proved)
     async with (
         http_client(budget_seconds) as client,
         streamable_http_client(url, http_client=client, terminate_on_close=True) as (

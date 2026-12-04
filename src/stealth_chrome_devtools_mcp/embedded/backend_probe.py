@@ -89,7 +89,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
-from stealth_chrome_devtools_mcp.embedded import backend_token
+from stealth_chrome_devtools_mcp.embedded import backend_token, backend_trust
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator
@@ -140,6 +140,10 @@ _POLL_START_SECONDS = 0.1
 _POLL_MAX_SECONDS = 1.0
 #: The per-attempt transport budget inside the polling loop.
 _POLL_ATTEMPT_SECONDS = 10.0
+#: How long a listener that will not prove itself is waited on before the wait gives
+#: up on it (T-23694): a cold start races its own registry record, a replaced
+#: backend its old one, and neither is a stranger.
+_REFUSAL_GRACE_SECONDS = 5.0
 
 _HEADERS = {
     "Accept": "application/json, text/event-stream",
@@ -167,14 +171,18 @@ def withhold_token() -> Iterator[None]:
         _WITHHOLD.reset(reset)
 
 
-def _headers() -> dict[str, str]:
-    """What every probe request sends: the JSON-RPC content types plus F-1018's
-    bearer token (empty when there is none, which an old backend ignores and a
-    new one answers 401 - "not ready", the same fail-closed verdict), or no token
-    at all inside :func:`withhold_token`."""
+def _headers(
+    url: str, proved: backend_trust.Ticket | str | None = None
+) -> dict[str, str]:
+    """What every probe request to ``url`` sends: the JSON-RPC content types plus
+    F-1018's bearer token (empty when there is none, which an old backend ignores and
+    a new one answers 401 - "not ready", the same fail-closed verdict) - but only to a
+    listener that proved itself (T-23694: ``proved`` is what ``backend_trust.vouch``
+    returned to this caller, run by each probe before it asks) - and no token at all
+    inside :func:`withhold_token`."""
     if _WITHHOLD.get():
         return dict(_HEADERS)
-    return {**_HEADERS, **backend_token.auth_headers()}
+    return {**_HEADERS, **backend_trust.token_headers(url, proved)}
 
 
 def _request(client_name: str) -> dict[str, object]:
@@ -217,11 +225,22 @@ def probe(url: str, timeout: float, *, client_name: str = LIVENESS_CLIENT) -> st
 
     verdict = VERDICT_DEAD
     try:
-        with httpx.Client(timeout=httpx.Timeout(timeout)) as client:
-            resp = client.post(url, json=_request(client_name), headers=_headers())
+        with httpx.Client(timeout=httpx.Timeout(timeout), trust_env=False) as client:
+            # the token goes only if it passes
+            proved = (
+                None
+                if _WITHHOLD.get()
+                else backend_trust.vouch(client, url, seconds=timeout)
+            )
+            headers = _headers(
+                url, proved
+            )  # once: a proof for one use covers both calls
+            resp = client.post(url, json=_request(client_name), headers=headers)
             verdict = _verdict_of(resp)
             if verdict == VERDICT_ALIVE:
-                _discard_session(client.delete, url, resp.headers.get("mcp-session-id"))
+                _discard_session(
+                    client.delete, url, resp.headers.get("mcp-session-id"), headers
+                )
     except Exception as exc:
         _logger.debug("liveness probe attempt failed", exc_info=exc)
     if not _WITHHOLD.get():
@@ -344,12 +363,19 @@ class Heartbeat:
                 self._legacy = False  # a replaced backend may serve the route now
             return verdict
         try:
-            resp = self._connection().get(
-                self._health_url, timeout=timeout, headers=backend_token.auth_headers()
+            client = self._connection()
+            proved = backend_trust.vouch(
+                client, self._mcp_url, seconds=timeout
+            )  # cached while it holds
+            resp = client.get(
+                self._health_url,
+                timeout=timeout,
+                headers=backend_trust.token_headers(self._mcp_url, proved),
             )
         except Exception as exc:
             _logger.debug("liveness heartbeat failed", exc_info=exc)
             self.close()
+            backend_trust.forget(self._mcp_url)  # whatever answers next proves itself
             self._said_unauthorized = False  # a 401 after an outage is a new run
             return VERDICT_DEAD
         if resp.status_code == _NO_ROUTE_STATUS:
@@ -386,7 +412,7 @@ class Heartbeat:
 
         with self._lock:
             if self._client is None:
-                self._client = httpx.Client()
+                self._client = httpx.Client(trust_env=False)
             return self._client
 
 
@@ -409,20 +435,47 @@ async def await_ready(
     port = urlsplit(url).port
     deadline = time.monotonic() + deadline_seconds
     interval = _POLL_START_SECONDS
+    refused_since: float | None = None
     async with httpx.AsyncClient(
-        timeout=httpx.Timeout(_POLL_ATTEMPT_SECONDS)
+        timeout=httpx.Timeout(_POLL_ATTEMPT_SECONDS), trust_env=False
     ) as client:
-        while time.monotonic() < deadline:
+        while (left := deadline - time.monotonic()) > 0:
             refused = False
+            attempt = min(_POLL_ATTEMPT_SECONDS, left)  # never past the deadline
             try:
+                proved = (
+                    None
+                    if _WITHHOLD.get()
+                    else await backend_trust.avouch(url, budget_seconds=attempt)
+                )
+                if isinstance(proved, str):
+                    # The token is not sent, but the wait goes on: the listener may
+                    # be a backend that is still writing its registry record or
+                    # replacing an old one, and a stranger is told after the grace.
+                    refused_since = refused_since or time.monotonic()
+                    if time.monotonic() - refused_since > _REFUSAL_GRACE_SECONDS:
+                        _logger.error("%s", backend_trust.refusal_for(url))
+                        return False
+                    # Not ``_launched_backend_is_gone``: that forgets the launch record
+                    # when something ANSWERED, and what answered is a listener that has
+                    # not proved itself, which may yet be our child's replacement or may
+                    # leave the port to a dead child we should still hear about.
+                    await anyio.sleep(interval)
+                    interval = min(interval * 1.5, _POLL_MAX_SECONDS)
+                    continue
+                refused_since = None
+                headers = _headers(url, proved)  # once, as in :func:`probe`
                 resp = await client.post(
-                    url, json=_request(client_name), headers=_headers()
+                    url, json=_request(client_name), headers=headers, timeout=attempt
                 )
                 verdict = _verdict_of(resp)
                 _note(url, verdict)
                 if verdict == VERDICT_ALIVE:
                     await _discard_session_async(
-                        client.delete, url, resp.headers.get("mcp-session-id")
+                        client.delete,
+                        url,
+                        resp.headers.get("mcp-session-id"),
+                        headers,
                     )
                     backend_exit.ready(port)
                     return True
@@ -430,10 +483,24 @@ async def await_ready(
                 _logger.debug("backend readiness probe attempt failed", exc_info=True)
                 _note(url, VERDICT_DEAD)
                 refused = isinstance(exc, httpx.ConnectError)
+                if isinstance(
+                    exc, (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)
+                ):
+                    # The listener took the connection and dropped it before any
+                    # answer: nothing was refused and nobody answered, so this says
+                    # nothing about whose backend it was. Keep the launch record (a
+                    # dying child of ours ends exactly this way) and poll again.
+                    await anyio.sleep(interval)
+                    interval = min(interval * 1.5, _POLL_MAX_SECONDS)
+                    continue
             if _launched_backend_is_gone(port, refused=refused):
                 return False
             await anyio.sleep(interval)
             interval = min(interval * 1.5, _POLL_MAX_SECONDS)
+    if sentence := backend_trust.refusal_for(url):
+        # The wait ended on a listener that never proved itself (a refusal inside the
+        # grace, or one too slow to prove): say that, not only that time ran out.
+        _logger.error("%s", sentence)
     return False
 
 
@@ -464,7 +531,10 @@ def _launched_backend_is_gone(port: int | None, *, refused: bool) -> bool:
 
 
 def _discard_session(
-    delete: Callable[..., object], url: str, session_id: str | None
+    delete: Callable[..., object],
+    url: str,
+    session_id: str | None,
+    headers: dict[str, str],
 ) -> None:
     """Terminate the throwaway session the probe just minted.
 
@@ -476,18 +546,21 @@ def _discard_session(
     if not session_id:
         return
     try:
-        delete(url, headers={**_headers(), "mcp-session-id": session_id})
+        delete(url, headers={**headers, "mcp-session-id": session_id})
     except Exception:
         _logger.debug("probe session cleanup failed", exc_info=True)
 
 
 async def _discard_session_async(
-    delete: Callable[..., Awaitable[object]], url: str, session_id: str | None
+    delete: Callable[..., Awaitable[object]],
+    url: str,
+    session_id: str | None,
+    headers: dict[str, str],
 ) -> None:
     """:func:`_discard_session`, awaited — same contract, same reasons."""
     if not session_id:
         return
     try:
-        await delete(url, headers={**_headers(), "mcp-session-id": session_id})
+        await delete(url, headers={**headers, "mcp-session-id": session_id})
     except Exception:
         _logger.debug("probe session cleanup failed", exc_info=True)
