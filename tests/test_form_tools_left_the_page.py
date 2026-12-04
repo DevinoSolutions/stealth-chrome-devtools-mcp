@@ -231,6 +231,22 @@ async def test_select_option_does_not_write_to_a_select_removed_after_it_was_rea
     assert tab.resolutions == 2 and result["selected_index"] == 2
 
 
+@pytest.mark.parametrize("answer", [None, "not json", 7], ids=["none", "text", "int"])
+async def test_select_option_does_not_run_again_for_a_write_it_could_not_read(answer):
+    """Only the page's own "left the document" token is a departure. A write whose
+    answer is not the promised record says nothing about the node: it may have
+    landed, so it is a ``ToolError`` and the write is not sent again."""
+    unreadable = FakeSelect(write_answer=answer)
+    fresh = FakeSelect()
+    tab = _Rerendering(unreadable, fresh)
+
+    with pytest.raises(ToolError) as caught:
+        await _bounded(DOMHandler.select_option(tab, SELECTOR, value="three"))
+
+    assert "could not read the selection" in str(caught.value), str(caught.value)
+    assert tab.resolutions == 1 and fresh.events == []
+
+
 async def test_select_option_does_not_write_to_a_select_the_page_removed():
     """Measured in real Chrome: a ``<select>`` the page removed but still
     references keeps taking the write, so the tool answered ``selected_index: 2,

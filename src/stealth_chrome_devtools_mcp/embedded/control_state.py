@@ -203,8 +203,8 @@ READ_SELECT_JS = """(select) => {
 }""".replace("__MAX_OPTIONS__", str(MAX_OPTIONS))
 
 #: The ONE selection write. The wanted ``{index, value}`` is embedded in the
-#: source because ``Element.apply`` carries no arguments — a criterion reaches
-#: the page in the function body or not at all.
+#: source because neither ``Element.apply`` nor ``page_natives.run`` carries
+#: arguments — a criterion reaches the page in the function body or not at all.
 #:
 #: ``moved`` is computed from the selected-index **SET**, never from
 #: ``selectedIndex``. On a ``<select multiple>`` holding ``[0, 2]``, assigning
@@ -278,7 +278,8 @@ def apply_js(index: int, value: str) -> str:
 
 
 def _parsed(answer: object, selector: str, what: str) -> dict[str, object]:
-    """One ``Element.apply`` answer as the promised JSON object.
+    """One page answer (``Element.apply`` or ``page_natives.run``) as the promised
+    JSON object.
 
     "I could not read it" and "there is nothing there" are different facts, and
     only one of them may be reported as an empty control. The same not-a-policy

@@ -902,6 +902,13 @@ _CONNECTIVITY_SHAPE = _squash(
 )
 
 
+#: The statement ``control_state``'s write script opens with: ask, and answer the
+#: token WITHOUT writing for a node that left. A copy, like the fragment above.
+_WRITE_GATE = _squash(
+    """if (connectivity(select) !== "stealth.connected:yes") return "stealth.connected:no";"""
+)
+
+
 def left_the_document(
     message: str = "No node with given id found",
 ) -> ProtocolException:
@@ -1004,6 +1011,9 @@ class FakeSelect(AppliesOverCdp):
     ``option_count`` stays the control's true length, exactly as the real script
     does. ``None`` by default, so no pin that does not ask for it moves.
 
+    ``write_answer`` is what the WRITE script answers instead of its own record
+    (``None``, text that is not JSON): the reads still answer from the state.
+
     ``on_selected`` is the page: a callable invoked right after the events are
     dispatched, with this double as its argument. It exists so a pin can model
     the page that resets the control inside its own ``change`` handler — which
@@ -1033,8 +1043,10 @@ class FakeSelect(AppliesOverCdp):
         selected: tuple[int, ...] | None = None,
         read_cap: int | None = None,
         disconnected: bool = False,
+        write_answer: Any = _UNSET,
     ) -> None:
         self.tag = tag
+        self._write_answer = write_answer
         self.multiple = multiple
         self.read_cap = read_cap
         self.disconnected = disconnected
@@ -1143,9 +1155,13 @@ class FakeSelect(AppliesOverCdp):
         resolved against the old list addresses a different option in the new
         one.
         """
-        if self._connectivity_state(js_function) == CONNECTED_NO:
-            # The script asks first and writes only for a node in a document: a
-            # removed node answers the token and was never written.
+        squashed = _squash(js_function)
+        gate = squashed.find(_WRITE_GATE)
+        if self.disconnected and 0 <= gate < squashed.find("select.selectedIndex="):
+            # The script asks FIRST and writes only for a node in a document: a
+            # removed node answers the token and was never written. Keyed on the
+            # gate statement itself, ahead of the write -- a script that merely
+            # carries the fragment, or asks after writing, writes to the dead node.
             return CONNECTED_NO
         match = re.search(r"const want = (\{.*?\});", js_function, re.DOTALL)
         want = json.loads(match.group(1)) if match else {}
@@ -1168,6 +1184,8 @@ class FakeSelect(AppliesOverCdp):
     async def apply(self, js_function: str, *args: Any, **kwargs: Any) -> Any:
         self.apply_calls.append(js_function)
         if "dispatchEvent" in js_function:
+            if self._write_answer is not _UNSET:
+                return self._write_answer
             return self._apply(js_function)
         if "isConnected" in js_function:
             return self._connectivity_answer(js_function)
