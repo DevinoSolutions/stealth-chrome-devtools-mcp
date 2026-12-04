@@ -38,6 +38,7 @@ from fakes import FakeClickTarget, FakeFileInput, FakeSelect, left_the_document
 from stealth_chrome_devtools_mcp.embedded.dom_handler import DOMHandler
 from stealth_chrome_devtools_mcp.embedded.element_box import ElementBoxError
 from stealth_chrome_devtools_mcp.embedded.element_resolution import _MAX_RESOLVES
+from stealth_chrome_devtools_mcp.embedded.page_natives import FrameGone, ReadError
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 pytestmark = [
@@ -623,3 +624,87 @@ async def test_get_element_state_keeps_its_box_error_when_the_connectivity_read_
 
     assert "no layout box" in str(caught.value), str(caught.value)
     assert tab.resolutions == 1
+
+
+def _box_error_then_connectivity_fails(failure):
+    """A state double: its box read raises ``ElementBoxError`` and the connectivity
+    read AFTER that one (the refresh's own read answers) raises *failure*."""
+
+    class _Double(FakeClickTarget):
+        asked = 0
+
+        async def get_position(self):
+            raise ElementBoxError("no layout box")
+
+        async def apply(self, js_function, *args, **kwargs):
+            if "isConnected" in js_function:
+                type(self).asked += 1
+                if type(self).asked > 1:
+                    raise failure
+            return await super().apply(js_function, *args, **kwargs)
+
+    return _Double(tag="li", element_id="old")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        left_the_document(),
+        left_the_document("Node with given id does not belong to the document"),
+        FrameGone("no frame of the page holds the node"),
+    ],
+    ids=["no-node", "does-not-belong", "frame-gone"],
+)
+async def test_get_element_state_re_resolves_when_chrome_says_the_node_left_at_the_box_error(
+    failure,
+):
+    """Chrome's own departure replies, and a frame that is gone, are departures
+    exactly as the page's ``no`` is: the element is read again on its successor,
+    and "no layout box ... display:none" is not said about an element that was
+    replaced. RED on 0bb83443: the original box error, with no re-resolve."""
+    tab = _Rerendering(_box_error_then_connectivity_fails(failure), _item("new"))
+
+    state = await _bounded(DOMHandler.get_element_state(tab, SELECTOR))
+
+    assert tab.resolutions == 2
+    assert state["attributes"] == {"id": "new"}
+
+
+async def test_get_element_state_keeps_its_box_error_for_a_failed_connectivity_read():
+    """A read that failed (``ReadError``) is no departure: the box error stays."""
+    tab = _Rerendering(
+        _box_error_then_connectivity_fails(ReadError("the page-side read threw")),
+        _item("new"),
+    )
+
+    with pytest.raises(ToolError) as caught:
+        await _bounded(DOMHandler.get_element_state(tab, SELECTOR))
+
+    assert "no layout box" in str(caught.value), str(caught.value)
+    assert tab.resolutions == 1
+
+
+async def test_a_probe_that_cannot_be_disposed_leaves_a_debug_line_with_the_type_only(
+    a_file, monkeypatch
+):
+    """The disposal is best effort and must not mask the answer, but it is not
+    silent: one debug line, naming the exception TYPE and nothing from the page."""
+    from stealth_chrome_devtools_mcp.embedded import page_natives
+    from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
+
+    lines = []
+
+    async def failing(*_args, **_kwargs):
+        raise RuntimeError("SECRET-PAGE-TEXT")
+
+    monkeypatch.setattr(page_natives, "run_in_world", failing)
+    monkeypatch.setattr(
+        debug_logger, "log_debug", lambda *args, **kwargs: lines.append(args)
+    )
+    tab = _Rerendering(_ProbeReadFails(left_the_document()))
+
+    result = await _bounded(DOMHandler.upload_file(tab, SELECTOR, [a_file]))
+
+    assert result["attached"] == 1
+    assert len(lines) == 1 and "RuntimeError" in lines[0][2], lines
+    assert "SECRET-PAGE-TEXT" not in repr(lines)

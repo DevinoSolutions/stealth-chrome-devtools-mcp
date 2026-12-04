@@ -492,21 +492,29 @@ SELECTOR_PARSES_JS = """(selector) => {
 }"""
 
 
-async def run_in_world(tab: Tab, js_function: str) -> object:
-    """Send a script that needs no node to the world of the frame *tab* last read.
+async def run_in_world(
+    tab: Tab,
+    js_function: str,
+    *,
+    frame_id: cdp.page.FrameId | None = None,
+    arguments: list[object] | None = None,
+) -> object:
+    """THE one send of a script that needs no node: its value, from a frame's world.
 
-    For disposing what an earlier :func:`run` armed on that frame's ``window``
-    when the node that armed it can no longer be resolved (Chrome dropped it, or
-    the call was cancelled). ``None`` when no read has remembered a frame, or the
-    script threw; a failed command propagates as raised.
+    *frame_id* defaults to the frame *tab* last read, which is what disposes what
+    an earlier :func:`run` armed on that frame's ``window`` when the node that
+    armed it can no longer be resolved (Chrome dropped it, or the call was
+    cancelled). ``None`` when there is no frame to ask, or the script threw; a
+    failed command propagates as raised. *arguments* are passed by value.
     """
-    frame_id = getattr(tab, _FRAME_HINT, None)
+    frame_id = frame_id or getattr(tab, _FRAME_HINT, None)
     if frame_id is None:
         return None
     result, thrown = await tab.send(
         cdp.runtime.call_function_on(
             js_function,
             execution_context_id=await frame_world(tab, frame_id),
+            arguments=[cdp.runtime.CallArgument(value=a) for a in arguments or []],
             return_by_value=True,
         )
     )
@@ -523,16 +531,9 @@ async def selector_parses(tab: Tab, selector: str) -> bool:
     propagates as raised.
     """
     tree = await tab.send(cdp.page.get_frame_tree())
-    world = await frame_world(tab, tree.frame.id_)
-    result, thrown = await tab.send(
-        cdp.runtime.call_function_on(
-            SELECTOR_PARSES_JS,
-            execution_context_id=world,
-            arguments=[cdp.runtime.CallArgument(value=selector)],
-            return_by_value=True,
-        )
+    value = await run_in_world(
+        tab, SELECTOR_PARSES_JS, frame_id=tree.frame.id_, arguments=[selector]
     )
-    value = result.value if result is not None else None
-    if thrown is not None or not isinstance(value, bool):
+    if not isinstance(value, bool):
         raise ReadError("the page could not say whether the selector parses")
     return value

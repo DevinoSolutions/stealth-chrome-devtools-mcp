@@ -157,13 +157,13 @@ the element arrives as an argument.
 
 from __future__ import annotations
 
-import contextlib
 import json
 from typing import TYPE_CHECKING
 
 from nodriver.core.connection import ProtocolException
 
 from stealth_chrome_devtools_mcp.embedded import click_target, page_natives
+from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.embedded.element_resolution import (
     ElementDisconnected,
     detached_element,
@@ -549,8 +549,15 @@ async def attach_files(
     except BaseException as exc:
         # Disposed through the frame's world, not through the node: a node Chrome
         # dropped, or a call cancelled mid-read, cannot be resolved to dispose by.
-        with contextlib.suppress(Exception):
+        try:
             await page_natives.run_in_world(element.tab, click_target.READ_PROBE_JS)
+        except Exception as dispose_failure:  # noqa: BLE001  PERMANENT(cleanup must not mask the failure being raised)
+            debug_logger.log_debug(
+                "control_state",
+                "attach_files",
+                "the input probe could not be disposed: "
+                f"{type(dispose_failure).__name__}",
+            )
         if not (sent and isinstance(exc, ProtocolException)):
             raise
         _only_a_departure(exc)
