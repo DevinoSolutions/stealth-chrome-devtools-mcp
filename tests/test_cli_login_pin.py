@@ -33,6 +33,7 @@ from vault_helpers import PASSPHRASE, reset
 USER = "someone@example.test"
 PASSWORD = "Tr0ub4dor&3-marker"
 DEFAULTS = ["amazon.ca", "www.amazon.ca"]
+REAL_WALK = cli_login_pin.walk  # the ``Backend`` fixture replaces it on the module
 
 
 @pytest.fixture(autouse=True)
@@ -153,7 +154,9 @@ def test_pin_when_the_walk_finds_no_form_changes_nothing_and_names_the_way_by_ha
     assert (
         "it may be typed on https://amazon.ca/, https://www.amazon.ca/ only" in term.err
     )
-    assert "`stealthy login edit amazon --host HOST`" in term.err
+    assert (
+        "`stealthy login edit amazon --host amazon.ca --host www.amazon.ca --host HOST`"
+    ) in term.err
     assert vault_store.VAULT_PATH.read_bytes() == before
 
 
@@ -226,7 +229,10 @@ def test_the_advice_names_where_it_may_be_typed_and_both_commands():
         "it may be typed on https://amazon.ca/, https://www.amazon.ca/ only"
     )
     assert "`stealthy login pin amazon`" in text
-    assert "`stealthy login edit amazon --host HOST`" in text
+    # --host REPLACES what is recorded, so the command carries every current host
+    assert (
+        "`stealthy login edit amazon --host amazon.ca --host www.amazon.ca --host HOST`"
+    ) in text
 
 
 # ------------------------------------------------------------------ the route
@@ -305,6 +311,8 @@ def test_the_route_needs_the_backends_bearer_token(client, discovered):
         {"instance_id": 5, "site": "amazon.ca"},
         {"instance_id": "i", "site": ["amazon.ca"]},
         {"instance_id": "i", "site": "co.uk"},  # cannot bound a password
+        {"instance_id": "i", "site": "www.github.io"},  # nor can www. in front of one
+        {"instance_id": "i", "site": "www.co.uk"},
         {"instance_id": "i", "site": "amazon"},
         {"instance_id": "i", "site": ""},
         {"instance_id": "i", "site": "amazon.ca/x"},
@@ -343,3 +351,72 @@ def test_the_route_needs_no_key_and_reads_nothing_from_the_vault(client, discove
     reply = post(client, {"instance_id": "inst-1", "site": "amazon.ca"})
     assert reply.status_code == 200
     assert not vault_store.VAULT_PATH.exists()
+
+
+# ------------------------------------------------------- T-23723 review
+
+
+def test_the_cli_keeps_only_hosts_an_entry_can_store_whatever_the_backend_says(
+    monkeypatch,
+):
+    """The backend judges the hosts it records, and the CLI asks again before it shows
+    them or asks for a secret: a name an entry cannot hold (``_``), another site's host
+    or a made-up shape is dropped, said once, and never shown as a host."""
+
+    async def answer(_backend, _site):
+        return cli_login_pin.Walked(
+            [
+                *DEFAULTS,
+                "my_sso.amazon.ca",
+                "evil.example",
+                "a.b.amazon.ca",
+                "A.amazon.ca",
+            ],
+            "a.b.amazon.ca",
+            ["kept note"],
+        )
+
+    monkeypatch.setattr(cli_login_pin, "_walk", answer)
+    walked = REAL_WALK({"port": 1}, "amazon.ca")
+    assert walked.hosts == [*DEFAULTS, "a.b.amazon.ca"]
+    assert walked.notes == [
+        "kept note",
+        "3 host name(s) cannot be recorded for amazon.ca; not recorded",
+    ]
+    assert "my_sso" not in "".join(walked.notes)  # a page's words are not echoed
+
+
+def test_a_walk_with_nothing_to_drop_adds_no_note(monkeypatch):
+    async def answer(_backend, _site):
+        return cli_login_pin.Walked([*DEFAULTS, "accounts.amazon.ca"], "", [])
+
+    monkeypatch.setattr(cli_login_pin, "_walk", answer)
+    assert REAL_WALK({"port": 1}, "amazon.ca").notes == []
+
+
+def test_pin_of_a_login_with_a_sign_in_page_names_the_edit_command_with_every_host(
+    term, backend
+):
+    add_amazon(term, backend, "--login-url", "https://accounts.amazon.ca/signin")
+    assert pin(term, "amazon") == 1
+    assert (
+        "`stealthy login edit amazon --host accounts.amazon.ca --host HOST` changes them"
+        in term.err
+    )
+    assert backend.walks == []
+
+
+def test_a_walk_that_found_no_form_says_the_browser_may_already_be_signed_in(capsys):
+    """The walk's browser is a copy of the signed-in profile, so for a site the person
+    is signed in to there may be no form; what is printed says so, with the reason."""
+    reason = login_pin._unfound(
+        "amazon.ca", "no sign-in form, link or button was found"
+    )
+    cli_login_pin.show("amazon.ca", reason["reason"])
+    printed = capsys.readouterr().out
+    assert printed.strip() == (
+        "the sign-in of amazon.ca could not be looked at: no sign-in form was found "
+        "(no sign-in form, link or button was found); this can be because the browser "
+        "used to look is already signed in to amazon.ca, which then shows no sign-in "
+        "form"
+    )

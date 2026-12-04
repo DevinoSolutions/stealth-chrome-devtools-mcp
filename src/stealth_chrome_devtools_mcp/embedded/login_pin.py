@@ -11,12 +11,16 @@ them in the entry it writes (with the passphrase, or through the unlocked backen
 add-only route).
 
 **Why this gate is wider than a login's.** The walk may go to any ``https`` host of the
-site (:class:`vault_site.DiscoveryHosts`); a login may go to the hosts recorded here and
-no others. That asymmetry is the whole point: an agent-triggered login can never widen
-where a password goes, and the one moment a host is learned is a person's, who is shown
-the list. A host that is not of the site (a form that posts to another domain) is never
-recorded; the answer says so, and a person who knows better names it with ``login edit
-LABEL --host HOST``.
+site (:class:`vault_site.DiscoveryHosts`), and follows a sign-in link to one (a login's
+link rule is the plain list of recorded hosts, as narrow as it ever was); a login may go
+to the hosts recorded here and no others. That asymmetry is the whole point: an
+agent-triggered login can never widen where a password goes, and the one moment a host
+is learned is a person's, who is shown the list. A host that is not of the site (a form
+that posts to another domain) is never recorded; the answer says so, and a person who
+knows better names it with ``login edit LABEL --host HOST``. The walk types nothing,
+so it cannot record the host of a SECOND step (a password asked for on another host
+after the username): a login that meets one is refused naming it
+(:func:`login_frames.moved_to`) and a person adds it by hand.
 
 It is a custom route (:mod:`vault_routes`), not an MCP tool: a model cannot ask for it.
 """
@@ -68,7 +72,7 @@ async def _form_hosts(
         asked.append(url)
         return login_flow.origin_allowed(url, hosts)
 
-    gate = login_frames.Gate(scope, "", login_flow._url_in, allowed, login_flow._land)
+    gate = login_frames.Gate(scope, "", login_flow.url_in, allowed, login_flow.land)
     await login_frames.type_gate(tab, gate, kind, found[1])
     notes: list[str] = []
     for url in dict.fromkeys(asked):
@@ -82,17 +86,36 @@ async def _form_hosts(
     return list(dict.fromkeys(notes))
 
 
+def _unfound(site: str, found: login_discover.Blocked | str) -> Walked:
+    """The answer for a walk that reached no form. The browser is a copy of the
+    signed-in profile, so a site the person is already signed in to may show none."""
+    if isinstance(found, login_discover.Blocked):
+        why = f"its sign-in is on {found.host}, which cannot be used (https only)"
+    else:
+        why = f"no sign-in form was found ({found})"
+    return {
+        "found": False,
+        "reason": f"{why}; this can be because the browser used to look is already "
+        f"signed in to {site}, which then shows no sign-in form",
+    }
+
+
 async def _walk(tab: Tab, site: str) -> Walked:
     scope = vault_site.DiscoveryHosts(site)
     found = await login_discover.discover(
-        login_flow._ops(tab, scope, site=site),
+        login_flow.ops(tab, scope, site=site),
         f"https://{site}/",
-        login_discover.trusted_hosts(site),
+        scope,  # a link may lead to any host of the site: nothing is typed here
         login_discover.SITE_BUDGET_S,
     )
     if not isinstance(found, login_discover.Found):
-        return {"found": False, "reason": f"no sign-in form was found ({found})"}
+        return _unfound(site, found)
     notes = await _form_hosts(tab, scope, found.state)
+    notes += [
+        f"{login_trace.page_text(host, 60) or 'a host'} is not a name that can be "
+        "recorded, so it was not"
+        for host in scope.unrecordable
+    ]
     hosts = list(dict.fromkeys([*vault_site.default_hosts(site), *scope.seen]))
     return {
         "found": True,

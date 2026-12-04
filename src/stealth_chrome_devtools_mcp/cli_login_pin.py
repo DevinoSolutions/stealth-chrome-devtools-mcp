@@ -99,17 +99,39 @@ async def _walk(backend: dict[str, object], site: str) -> Walked | str:
     return _answer(status, body)
 
 
+def _storable(site: str, walked: Walked | str) -> Walked | str:
+    """What of the backend's answer an entry can store: only bare host names of the
+    site. The backend judges this too; it is asked again HERE, before the hosts are
+    shown and before any secret is asked for, so nothing that would make the write
+    refuse the entry is first met after a password was typed."""
+    from stealth_chrome_devtools_mcp.embedded import vault_site
+
+    if isinstance(walked, str):
+        return walked
+    ok = [
+        h
+        for h in walked.hosts
+        if vault_site.hosts_problem([h]) is None and vault_site.host_in_site(h, site)
+    ]
+    hosts = list(dict.fromkeys([*vault_site.default_hosts(site), *ok]))
+    notes = list(walked.notes)
+    if lost := len(set(walked.hosts) - set(hosts)):
+        notes.append(f"{lost} host name(s) cannot be recorded for {site}; not recorded")
+    return Walked(hosts, walked.form_host, notes)
+
+
 def walk(backend: dict[str, object], site: str) -> Walked | str:
     """Ask ``backend`` (one of this release that holds the vault unlocked) to walk to
-    ``site``'s sign-in form with nothing typed: the hosts it used, or the sentence
-    saying why it could not (never an exception: a person's ``add`` goes on without)."""
+    ``site``'s sign-in form with nothing typed: the hosts it used (:func:`_storable`),
+    or the sentence saying why it could not (never an exception: a person's ``add``
+    goes on without)."""
     import httpx
 
     from stealth_chrome_devtools_mcp.cli_login import _RefusedError
     from stealth_chrome_devtools_mcp.embedded import backend_client, backend_trust
 
     try:
-        return asyncio.run(_walk(backend, site))
+        return _storable(site, asyncio.run(_walk(backend, site)))
     except _RefusedError as refused:  # the backend could not be shown to be ours
         return str(refused)
     except (
@@ -146,6 +168,15 @@ def show(site: str, walked: Walked | str, out: Callable[[str], None] = print) ->
         out(cli_style.warn(f"  {note}"))
 
 
+def edit_command(label: str, hosts: list[str]) -> str:
+    """The command that names one more host, in backticks: ``--host`` REPLACES what is
+    recorded, so it carries every host the login has now (``vault_site.allow_command``,
+    the one that builds it for a refusal too)."""
+    from stealth_chrome_devtools_mcp.embedded import vault_site
+
+    return f"`{vault_site.allow_command(label, hosts, vault_site.ANY_HOST)}`"
+
+
 def advice(label: str, site: str, hosts: list[str]) -> str:
     """What to say when the hosts were NOT looked at: where the login may be typed now
     and the commands that record more."""
@@ -153,7 +184,7 @@ def advice(label: str, site: str, hosts: list[str]) -> str:
 
     return (
         f"{vault_site.gate_text(site, hosts)}; `stealthy login pin {label}` records "
-        f"where its sign-in goes, `stealthy login edit {label} --host HOST` names one"
+        f"where its sign-in goes, {edit_command(label, hosts)} names one"
     )
 
 
@@ -180,7 +211,7 @@ def cmd_pin(args: argparse.Namespace) -> int:
         raise _RefusedError(
             f"{args.label} has a sign-in page of its own, so it is typed only on its "
             "hosts; `stealthy login list` shows them and "
-            f"`stealthy login edit {args.label} --host HOST` changes them"
+            f"{edit_command(args.label, vault_site.hosts_of(entry))} changes them"
         )
     backend = cli_login_fleet.unlocked_backend()
     if backend is None:
@@ -197,7 +228,8 @@ def cmd_pin(args: argparse.Namespace) -> int:
         held = vault_site.gate_text(site, vault_site.hosts_of(entry))
         raise _RefusedError(
             f"nothing was changed; {held}",
-            hint=f"`stealthy login edit {args.label} --host HOST` names a host by hand",
+            hint=f"{edit_command(args.label, vault_site.hosts_of(entry))} names a host "
+            "by hand",
         )
     kept = vault_site.hosts_of(entry)
     entry["hosts"] = list(dict.fromkeys([*walked.hosts, *kept]))

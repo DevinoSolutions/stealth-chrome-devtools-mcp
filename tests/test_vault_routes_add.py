@@ -469,3 +469,20 @@ def test_a_home_url_on_the_logins_site_is_kept_and_a_foreign_one_is_refused(clie
     reply = add(client, "other", good(home_url="https://evil.example/"))
     assert reply.status_code == 400  # the route names no field: it echoes nothing
     assert vault_store.VAULT_PATH.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        good(site="www.github.io", hosts=["attacker.github.io"]),
+        good(site="www.github.io"),
+        good(site="www.co.uk"),
+    ],
+)
+def test_a_site_that_is_a_public_suffix_behind_www_is_refused_by_the_add_route(
+    client, entry
+):
+    unlocked()
+    before = vault_store.VAULT_PATH.read_bytes()
+    assert add(client, "shop", entry).status_code == 400
+    assert vault_store.VAULT_PATH.read_bytes() == before

@@ -165,6 +165,8 @@ _SAID_CAP = 1500
 
 #: The label of the login being run, for the command a person is told to type.
 _LABEL: contextvars.ContextVar[str] = contextvars.ContextVar("login_label", default="")
+#: Its site when it names only that, else empty: whose host a command may name.
+_SITE: contextvars.ContextVar[str] = contextvars.ContextVar("login_site", default="")
 
 
 class LoginTimedOutError(ToolError):
@@ -246,6 +248,7 @@ async def _run(
     )
     _FORM_HOST.set("")
     _LABEL.set(label)
+    _SITE.set("" if entry.get("login_url") else str(entry.get("site") or ""))
     if entry["kind"] == "provider":
         return await _provider(browser_manager, instance_id, label, caller, entry)
     if entry.get("frozen"):
@@ -455,11 +458,7 @@ async def _finish(
     except TimeoutError:
         # The task goes on behind the shield and ends the seal itself; until it
         # does, the tab stays sealed. The caller is told it is not known closed.
-        debug_logger.log_warning(
-            "login_flow",
-            "_finish",
-            f"the cleanup took over {CLEANUP_BUDGET_S:g} s; not waiting for it",
-        )
+        _warn("_finish", f"the cleanup took over {CLEANUP_BUDGET_S:g} s; not waiting")
         return False
 
 
@@ -477,28 +476,16 @@ async def _cleanup(
                 async with asyncio.timeout(CLEAR_BUDGET_S):
                     await login_form.clear_passwords(tab)
             except Exception as error:  # noqa: BLE001  PERMANENT(cleanup runs every step; the tab is closed next)
-                debug_logger.log_warning(
-                    "login_flow",
-                    "_cleanup",
-                    f"clearing failed ({type(error).__name__})",
-                )
+                _warn("_cleanup", f"clearing failed ({type(error).__name__})")
             try:
                 async with asyncio.timeout(CLOSE_BUDGET_S):
                     closed = await _close_tab(browser_manager, instance_id, tab)
             except TimeoutError:
-                debug_logger.log_warning(
-                    "login_flow",
-                    "_cleanup",
-                    f"closing the tab took over {CLOSE_BUDGET_S:g} s",
-                )
+                _warn("_cleanup", f"closing the tab took over {CLOSE_BUDGET_S:g} s")
     finally:
         login_seal.end(instance_id, None if closed else target)
     if not closed:
-        debug_logger.log_warning(
-            "login_flow",
-            "_cleanup",
-            "the login tab could not be closed; it stays sealed",
-        )
+        _warn("_cleanup", "the login tab could not be closed; it stays sealed")
     return closed
 
 
@@ -520,14 +507,14 @@ async def _close_tab(
                 if not await _is_open(browser, str(target)):
                     return True
         except Exception as error:  # noqa: BLE001  PERMANENT(a failed close is retried, then reported by the caller)
-            debug_logger.log_warning(
-                "login_flow",
-                "_close_tab",
-                f"closing the tab failed ({type(error).__name__})",
-            )
+            _warn("_close_tab", f"closing the tab failed ({type(error).__name__})")
         if attempt < _CLOSE_ATTEMPTS - 1:
             await asyncio.sleep(_CLOSE_RETRY_S)
     return False
+
+
+def _warn(where: str, what: str) -> None:
+    debug_logger.log_warning("login_flow", where, what)
 
 
 async def _is_open(browser: Browser, target: str) -> bool:
@@ -566,7 +553,7 @@ async def _main(tab: Tab) -> tuple[str, str]:
 Ready = Callable[[dict[str, bool], str], bool]
 
 
-def _land(hosts: list[str], url: str) -> None:
+def land(hosts: list[str], url: str) -> None:
     """Tell a walk's gate where the main frame now is (``vault_site.DiscoveryHosts``,
     which a person's ``add`` and ``pin`` use and a login never does)."""
     if isinstance(hosts, vault_site.DiscoveryHosts):
@@ -587,7 +574,7 @@ async def _wait_for(
         state = await login_form.probe(tab)
         login_trace.fields(state)
         url, _loader = await _main(tab)
-        _land(hosts or [], url)
+        land(hosts or [], url)
         if ready(state, url) or time.monotonic() >= deadline:
             return state, url
         if early is not None and await early(tab):
@@ -607,7 +594,7 @@ async def _navigate(tab: Tab, url: str) -> str | None:
     return None
 
 
-def _ops(
+def ops(
     tab: Tab, hosts: list[str], home: str = "", site: str = ""
 ) -> login_discover.Ops:
     """The tab, navigation, URL read, host gate and landing note the walk of
@@ -617,7 +604,7 @@ def _ops(
         lambda url: _navigate(tab, url),
         lambda: _main(tab),
         login_home.gate(hosts, home),
-        lambda url: _land(hosts, url),
+        lambda url: land(hosts, url),
         _at,
         site,
     )
@@ -690,7 +677,7 @@ async def _find_form(
     if login_url is None:
         trusted |= frozenset(hosts)
     found = await login_discover.discover(
-        _ops(tab, hosts, site=site), home, trusted, budget
+        ops(tab, hosts, site=site), home, trusted, budget
     )
     if isinstance(found, login_discover.Found):
         _FORM_HOST.set(urllib.parse.urlsplit(found.url).hostname or "")
@@ -704,7 +691,7 @@ def _unfound(
     """The outcome of a walk that reached no form: the host it was kept from (a host of
     the site this login does not allow), else why there was none."""
     if isinstance(found, login_discover.Blocked):
-        return login_frames.not_allowed(_LABEL.get(), hosts, found.host)
+        return login_frames.not_allowed(_LABEL.get(), hosts, found.host, _SITE.get())
     return _no_form_found(site, found)
 
 
@@ -736,7 +723,7 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
 _TOTP = ("needs_totp", "a one-time code is being asked for")
 
 
-async def _url_in(tab: Tab, tree: cdp.page.FrameTree, frame_id: str | None) -> str:
+async def url_in(tab: Tab, tree: cdp.page.FrameTree, frame_id: str | None) -> str:
     """The URL the browser reports for ``frame_id`` (the top frame when ``None``): its
     place in the tab's frame tree, or, for a frame another process serves, its own
     target (never page script)."""
@@ -747,7 +734,9 @@ async def _url_in(tab: Tab, tree: cdp.page.FrameTree, frame_id: str | None) -> s
 
 def _gate(hosts: list[str]) -> login_frames.Gate:
     """This module's host gate, label and URL readers (looked up at call time)."""
-    return login_frames.Gate(hosts, _LABEL.get(), _url_in, origin_allowed, _land)
+    return login_frames.Gate(
+        hosts, _LABEL.get(), url_in, origin_allowed, land, _SITE.get()
+    )
 
 
 async def _framed_elsewhere(
@@ -767,7 +756,7 @@ async def _after_username(tab: Tab, hosts: list[str]) -> tuple[str, str] | None:
     _at("pressing Enter after the username")
     await text_entry.press_enter(tab)
     _at("waiting for the password step")
-    state, _url = await _wait_for(
+    state, url = await _wait_for(
         tab,
         OUTCOME_WAIT_S,
         lambda s, u: s["password"] or s["otp"] or _left(u, hosts),
@@ -777,6 +766,8 @@ async def _after_username(tab: Tab, hosts: list[str]) -> tuple[str, str] | None:
         return None
     if state["otp"]:
         return _TOTP
+    if _left(url, hosts) and (gone := login_frames.moved_to(_gate(hosts), url)):
+        return gone  # the password step is on a host this login does not allow
     return "needs_user", "the page did not ask for a password after the username"
 
 
@@ -908,7 +899,7 @@ async def _outcome(
     rejection = login_evidence.Rejection(_REJECT_POLLS, _REJECT_SETTLE_S)
     while True:
         state, url, loader = await _snapshot(tab, hosts)
-        _land(hosts, url)
+        land(hosts, url)
         if loader is None:
             settled = 0
             rejection.reset()
@@ -987,7 +978,7 @@ async def _confirm(
     ``logged_in``; it also names the command that points the entry at the page that
     does show the account (:func:`login_home.advice`, ``seen`` a page this run saw
     signing out)."""
-    why = await login_discover.signed_in(_ops(tab, hosts, home), home)
+    why = await login_discover.signed_in(ops(tab, hosts, home), home)
     if why is not None:
         detail = f"{lead}, but {why}; look at it"
         return "needs_user", login_home.advice(detail, _LABEL.get(), home, seen)

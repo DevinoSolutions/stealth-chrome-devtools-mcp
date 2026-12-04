@@ -32,6 +32,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_cause,
     login_form,
     login_trace,
+    vault_site,
     vault_store,
 )
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
@@ -74,20 +75,19 @@ def origin_allowed(url: str, hosts: list[str]) -> bool:
 class Gate(NamedTuple):
     """The login's host gate: the hosts a password may be typed on, the label (for the
     command a person is told to run), the reader of a frame's URL from the browser, the
-    gate on a URL and the note of where the main frame landed."""
+    gate on a URL, the note of where the main frame landed and the ``site`` of a login
+    that names only its site (``""`` for any other, whose hosts are exact)."""
 
     hosts: list[str]
     label: str
     url_in: UrlIn
     allowed: Callable[[str, list[str]], bool]
     land: Callable[[list[str], str], None]
+    site: str = ""
 
 
 def _host(url: str) -> str:
     return urllib.parse.urlsplit(url).hostname or ""
-
-
-_SAFE_HOST = re.compile(r"[a-z0-9]([a-z0-9.-]*[a-z0-9])?")
 
 
 def command_address(url: str) -> str | None:
@@ -101,7 +101,9 @@ def command_address(url: str) -> str | None:
         host, port = parts.hostname or "", parts.port
     except ValueError:
         return None
-    if parts.scheme not in ("http", "https") or not _SAFE_HOST.fullmatch(host):
+    if parts.scheme not in ("http", "https") or not vault_site.SAFE_HOST.fullmatch(
+        host
+    ):
         return None
     # a path that is already percent-encoded keeps its escapes (%20 stays %20, not
     # %2520); a bare "%" that starts none is escaped, and the rest is quoted
@@ -110,34 +112,57 @@ def command_address(url: str) -> str | None:
     return f"{parts.scheme}://{host}{f':{port}' if port else ''}{path}"
 
 
-def allow_command(label: str, hosts: list[str], host: str) -> str:
-    """The ONE command that lets the login be typed on ``host`` as well as where it
-    may be now. ``--host`` REPLACES the allowed hosts, so the current ones are named
-    too (a site-only login's are its site, ``www.`` and what a person recorded). Every
-    piece is checked shell-safe first (:data:`_SAFE_HOST`; a label is a vault label):
-    a page that is not gets the bare command, which a person completes at a
-    terminal."""
-    named = f"stealthy login edit {label or 'LABEL'}"
-    allowed = [*hosts, host]
-    if not all(_SAFE_HOST.fullmatch(name) for name in allowed):
-        return named
-    names = " ".join(f"--host {name}" for name in dict.fromkeys(allowed))
-    return f"{named} {names}"
+def _of_site(site: str, host: str) -> bool:
+    """Whether a ready-made command may name ``host``: any host for a login with exact
+    hosts (``site`` empty), only a host of the site for one that names only its site."""
+    return not site or vault_site.host_in_site(host, site)
 
 
-def not_allowed(label: str, hosts: list[str], host: str) -> tuple[str, str]:
-    """The ``needs_user`` outcome of a walk to the sign-in form that met ``host``, a
-    host of the site this login does not allow (:class:`login_discover.Blocked`): which
-    host, where the password may be typed, that nothing was, and the command that
-    allows it."""
-    login_trace.note(gate=f"not visited: the sign-in is on {_shown(host)}")
+def _foreign(label: str, hosts: list[str], site: str) -> str:
+    """What a person is told about a host of another domain than a site-only login's:
+    no ready-made command (the product does not hand out one that admits another
+    domain), that allowing it is the person's own decision, and the form of the
+    command, with the host to name."""
     return (
-        "needs_user",
-        f"the sign-in is on {_shown(host)}, which this login does not allow (it may be "
-        f"typed on {', '.join(hosts)} only), so nothing was typed; if that is this "
-        "site's own sign-in host, a person can run "
-        + login_cause.command(allow_command(label, hosts, host)),
+        f"it is not a host of {site}, so no ready-made command is offered: allowing "
+        "another domain's host is a decision for a person, who can run "
+        f"`{vault_site.allow_command(label, hosts, vault_site.ANY_HOST)}` naming it"
     )
+
+
+def not_allowed(
+    label: str, hosts: list[str], host: str, site: str = "", step: str = ""
+) -> tuple[str, str]:
+    """The ``needs_user`` outcome of a login that met ``host``, a host this login does
+    not allow: the sign-in a walk was taken to (:class:`login_discover.Blocked`), or,
+    when ``step`` says so, the page the second step of a sign-in led to. Which host,
+    where the password may be typed, that none was, and the command that allows it,
+    unless the host is of another domain than ``site``'s (:func:`_foreign`)."""
+    shown = _shown(host)
+    what = f"the {step} is on" if step else "the sign-in is on"
+    login_trace.note(gate=f"not {'typed' if step else 'visited'}: {what} {shown}")
+    typed = "no password was typed" if step else "nothing was typed"
+    head = (
+        f"{what} {shown}, which this login does not allow (it may be typed on "
+        f"{', '.join(hosts)} only), so {typed}; "
+    )
+    if not _of_site(site, host):
+        return "needs_user", head + _foreign(label, hosts, site)
+    return "needs_user", (
+        head
+        + "if that is this site's own sign-in host, a person can run "
+        + login_cause.command(vault_site.allow_command(label, hosts, host))
+    )
+
+
+def moved_to(gate: Gate, url: str) -> tuple[str, str] | None:
+    """The refusal for a sign-in whose second step led to ``url``, on a host this login
+    does not allow; ``None`` when the host is one of its own (the page is then wrong
+    some other way: not ``https``, or another port) and there is nothing to name."""
+    host = _host(url)
+    if not host or host in gate.hosts:
+        return None
+    return not_allowed(gate.label, gate.hosts, host, gate.site, "password step")
 
 
 def _skipped(what: str, error: Exception) -> None:
@@ -173,13 +198,17 @@ async def framed_elsewhere(
     host = _host(frame_url)
     if gate.allowed(frame_url, gate.hosts) or not gate.allowed(frame_url, [host]):
         return None
-    command = allow_command(gate.label, gate.hosts, host)
     login_trace.note(gate=f"not typed: the form is in a frame on {_shown(host)}")
-    return (
-        "needs_user",
+    head = (
         f"the sign-in form is in a frame on {_shown(host)}, which this login does not "
-        "allow, so nothing was typed; a person can allow it with "
-        + login_cause.command(command),
+        "allow, so nothing was typed; "
+    )
+    if not _of_site(gate.site, host):
+        return "needs_user", head + _foreign(gate.label, gate.hosts, gate.site)
+    caveat = "if that is this site's own host, " if gate.site else ""
+    command = vault_site.allow_command(gate.label, gate.hosts, host)
+    return "needs_user", (
+        f"{head}{caveat}a person can allow it with " + login_cause.command(command)
     )
 
 
@@ -214,7 +243,9 @@ def _refused(gate: Gate, what: str, url: str) -> str:
     login_trace.note(gate=f"not typed: {what} is on {_shown(host)}")
     clause = f": {what} is on {_shown(host)}"
     if host and gate.allowed(url, [host]):
-        command = allow_command(gate.label, gate.hosts, host)
+        if not _of_site(gate.site, host):
+            return f"{clause}; " + _foreign(gate.label, gate.hosts, gate.site)
+        command = vault_site.allow_command(gate.label, gate.hosts, host)
         clause += "; if that is this site's own host, a person can run "
         clause += login_cause.command(command)
     return clause

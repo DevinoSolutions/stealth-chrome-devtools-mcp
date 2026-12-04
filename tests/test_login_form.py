@@ -477,7 +477,7 @@ async def _walk(tab, site, path):
     tab, with the gate of a site-only login on ``127.0.0.1``."""
     hosts = vault_site.default_hosts("127.0.0.1")
     return await login_discover.discover(
-        login_flow._ops(tab, hosts),
+        login_flow.ops(tab, hosts),
         f"{site}{path}",
         login_discover.trusted_hosts("127.0.0.1"),
         20.0,
@@ -685,7 +685,7 @@ async def _pinned(tab, site, path):
     (``scope.seen``) and the notes about the form, with nothing typed."""
     scope = vault_site.DiscoveryHosts("127.0.0.1")
     found = await login_discover.discover(
-        login_flow._ops(tab, scope, site="127.0.0.1"),
+        login_flow.ops(tab, scope, site="127.0.0.1"),
         f"{site}{path}",
         login_discover.trusted_hosts("127.0.0.1"),
         20.0,

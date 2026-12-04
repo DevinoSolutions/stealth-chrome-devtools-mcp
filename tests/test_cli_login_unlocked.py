@@ -34,6 +34,7 @@ USER = "shopper@example.com"
 NOTE = "vault is unlocked, no passphrase needed"
 NO_BROWSER = "no browser opens in this test"
 LOOKING = "looking at how shop.example signs in (a browser opens; nothing is typed)"
+REAL_WALK = cli_login_pin.walk  # the ``Fleet`` fixture replaces it on the module
 
 
 @pytest.fixture(autouse=True)
@@ -564,7 +565,10 @@ def test_a_walk_that_found_nothing_stores_the_site_and_www_and_names_the_command
     assert "could not be looked at: no sign-in form was found" in term.out
     assert decrypted()["shop"]["hosts"] == ["shop.example", "www.shop.example"]
     assert "`stealthy login pin shop`" in term.out
-    assert "`stealthy login edit shop --host HOST`" in term.out
+    assert (
+        "`stealthy login edit shop --host shop.example --host www.shop.example "
+        "--host HOST`"
+    ) in term.out
 
 
 def test_a_login_with_a_sign_in_page_is_not_walked(term, fleet):
@@ -590,3 +594,37 @@ def test_the_add_route_refuses_a_recorded_host_of_another_site(term, fleet):
     assert reply.status_code == 400
     assert "evil.example" not in reply.text
     assert set(decrypted()) == {"work"}
+
+
+def test_a_host_the_entry_cannot_store_is_dropped_before_any_secret_is_asked_for(
+    term, fleet, monkeypatch
+):
+    """T-23723 review: nothing that can make the write refuse the entry is first met
+    after the password was typed. The walk is re-checked, then shown, then asked."""
+    from stealth_chrome_devtools_mcp import cli_login_site
+
+    unlocked_vault()
+    events: list[str] = []
+    real_ask, real_show = cli_login_site._ask_user, cli_login_pin.show
+    monkeypatch.setattr(
+        cli_login_site, "_ask_user", lambda a: (events.append("ask"), real_ask(a))[1]
+    )
+    monkeypatch.setattr(
+        cli_login_pin, "show", lambda *a: (events.append("show"), real_show(*a))[1]
+    )
+
+    async def answer(_backend, _site):
+        return cli_login_pin.Walked(
+            ["shop.example", "www.shop.example", "my_sso.shop.example"], "", []
+        )
+
+    monkeypatch.setattr(cli_login_pin, "walk", REAL_WALK)  # the real re-check
+    monkeypatch.setattr(cli_login_pin, "_walk", answer)
+    code = term.run("add", "shop.example", hidden=[PASSWORD, PASSWORD], typed=[USER])
+    assert code == 0, term.err
+    assert events == ["show", "ask"]
+    assert "my_sso" not in term.out + term.err
+    assert (
+        "1 host name(s) cannot be recorded for shop.example; not recorded" in term.out
+    )
+    assert decrypted()["shop"]["hosts"] == ["shop.example", "www.shop.example"]

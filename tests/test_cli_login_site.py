@@ -508,3 +508,20 @@ def test_a_login_url_is_never_asked_for_only_given(term):
         == 0
     )
     assert decrypted()["n2"]["login_url"] == URL
+
+
+def test_host_given_to_a_site_only_add_names_the_edit_command_with_the_hosts_it_has(
+    term,
+):
+    """``--host`` REPLACES what is recorded, so the command that is printed for later
+    carries the site and ``www.`` too."""
+    init(term)
+    code = term.run(
+        "add", "amazon.ca", "--host", "x.amazon.ca", "--user", USER,
+        hidden=[PASSPHRASE], typed=[],
+    )  # fmt: skip
+    assert code == 2
+    assert (
+        "`stealthy login edit LABEL --host amazon.ca --host www.amazon.ca --host HOST`"
+        in term.err
+    )

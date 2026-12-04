@@ -11,7 +11,9 @@ the rules below live here and nowhere else.
 and for a login the hosts its entry records; ``trusted``) or is the host of the page the
 anchor is on, and the host gate allows it, and its host holds no ``%`` (a name Chrome
 would not parse as written). A subdomain someone else owns (``attacker.medium.com``) is
-never reached by a link, however well its text ranks, unless a person recorded it. A
+never reached by a login's link, however well its text ranks, unless a person recorded
+it. A person's walk (``login_pin``) trusts every host of the site instead: it types
+nothing, and the hosts it reaches are the list the person is shown. A
 button is pressed through the click tool's one synthetic click, and where the tab then
 is must pass the gate before anything on that page is read.
 
@@ -52,7 +54,7 @@ from stealth_chrome_devtools_mcp.embedded.click_target import InputSent, synthet
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Container
 
     from nodriver import Tab
 
@@ -123,7 +125,7 @@ def trusted_hosts(site: str) -> frozenset[str]:
 
 
 def _link_ok(
-    href: str, here: str, trusted: frozenset[str], allowed: Callable[[str], bool]
+    href: str, here: str, trusted: Container[str], allowed: Callable[[str], bool]
 ) -> bool:
     """Whether the anchor target ``href``, on the page ``here``, may be followed."""
     try:
@@ -189,7 +191,7 @@ def _blocked_link(ops: Ops, records: list[dict[str, object]]) -> Blocked | None:
 
 
 async def _page(
-    ops: Ops, trusted: frozenset[str], followed: set[tuple[object, ...]], hop: int
+    ops: Ops, trusted: Container[str], followed: set[tuple[object, ...]], hop: int
 ) -> Found | dict[str, object] | Blocked | str:
     """Poll the page for up to :data:`WAIT_S`: its form (a :class:`Found`), else the
     likeliest not-yet-followed sign-in link, else why there is neither (a
@@ -252,7 +254,7 @@ async def _follow(ops: Ops, record: dict[str, object]) -> str | None:
     return None
 
 
-async def _walk(ops: Ops, home: str, trusted: frozenset[str]) -> Found | Blocked | str:
+async def _walk(ops: Ops, home: str, trusted: Container[str]) -> Found | Blocked | str:
     ops.at("loading the site's home page")
     error = await ops.navigate(home)
     if error:
@@ -276,7 +278,7 @@ async def _walk(ops: Ops, home: str, trusted: frozenset[str]) -> Found | Blocked
 
 
 async def discover(
-    ops: Ops, home: str, trusted: frozenset[str], budget_s: float
+    ops: Ops, home: str, trusted: Container[str], budget_s: float
 ) -> Found | Blocked | str:
     """Open ``home`` and walk to a sign-in form (see the module doc): the page that
     shows it, or why none was found (a :class:`Blocked` host, or a sentence, never

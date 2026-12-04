@@ -23,6 +23,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_form,
     login_launch,
     login_pin,
+    login_trace,
     vault_site,
 )
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
@@ -809,7 +810,7 @@ async def test_the_walk_is_bounded_by_its_budget(web, monkeypatch):
     site = web({HOME: {}})
     monkeypatch.setattr(login_discover, "WAIT_S", 30.0)
     monkeypatch.setattr(login_discover, "POLL_S", 0.01)
-    ops = login_flow._ops(None, vault_site.hosts_of(site_entry()))
+    ops = login_flow.ops(None, vault_site.hosts_of(site_entry()))
     started = time.monotonic()
     found = await login_discover.discover(
         ops, HOME, login_discover.trusted_hosts("amazon.ca"), 0.2
@@ -1374,5 +1375,189 @@ async def test_a_walk_that_finds_no_form_says_so_in_a_sentence_not_a_page(
     answer = await login_pin._walk(None, "amazon.ca")
     assert answer == {
         "found": False,
-        "reason": "no sign-in form was found (no sign-in form, link or button was found)",
+        "reason": "no sign-in form was found (no sign-in form, link or button was "
+        "found); this can be because the browser used to look is already signed in "
+        "to amazon.ca, which then shows no sign-in form",
     }
+
+
+# ------------------------- T-23723 review: where the walk goes, and where it must not
+
+ACCOUNTS = "https://accounts.amazon.ca/signin"
+WWW_HOME = "https://www.amazon.ca/"
+
+
+async def test_the_walk_follows_a_sign_in_link_to_another_host_of_the_site_and_records_it(
+    web, no_form_notes
+):
+    """The commonest shape: the site's page links to ``accounts.<site>``. A person's
+    walk goes there (it types nothing) and the host is what ``add`` records."""
+    site = web(
+        {
+            WWW_HOME: {"links": [anchor("Sign in", ACCOUNTS)]},
+            ACCOUNTS: {"state": USERNAME_STEP},
+        },
+        {HOME: WWW_HOME},
+    )
+    answer = await login_pin._walk(None, "amazon.ca")
+    assert answer == {
+        "found": True,
+        "hosts": ["amazon.ca", "www.amazon.ca", "accounts.amazon.ca"],
+        "form_host": "accounts.amazon.ca",
+        "notes": [],
+    }
+    assert site.visits == [HOME, ACCOUNTS]
+
+
+async def test_the_walk_still_never_follows_a_link_to_another_site(web, no_form_notes):
+    site = web(
+        {
+            HOME: {
+                "links": [
+                    anchor("Sign in", "https://evil.example/login", 0),
+                    anchor("Sign in", "https://amazon.ca.evil.com/login", 1),
+                    anchor("Sign in", "http://accounts.amazon.ca/login", 2),
+                ]
+            },
+        }
+    )
+    answer = await login_pin._walk(None, "amazon.ca")
+    assert answer["found"] is False
+    assert site.visits == [HOME]
+
+
+async def test_a_login_with_only_the_site_and_www_recorded_does_not_follow_that_link(
+    web,
+):
+    """The login's link rule is as narrow as it was: the plain list of recorded hosts.
+    The host is named with the command that a person runs to record it."""
+    site = web(
+        {
+            HOME: {"links": [anchor("Sign in", ACCOUNTS)]},
+            ACCOUNTS: {"state": USERNAME_STEP},
+        }
+    )
+    login_flow._LABEL.set("amazon")
+    outcome, detail = gave_up(await find(site_entry()))
+    assert outcome == "needs_user"
+    assert "accounts.amazon.ca, which this login does not allow" in detail
+    assert (
+        "`stealthy login edit amazon --host amazon.ca --host www.amazon.ca "
+        "--host accounts.amazon.ca`"
+    ) in detail
+    assert site.visits == [HOME]  # the link was not followed
+
+
+async def test_a_login_with_that_host_recorded_follows_the_link(web):
+    site = web(
+        {
+            HOME: {"links": [anchor("Sign in", ACCOUNTS)]},
+            ACCOUNTS: {"state": USERNAME_STEP},
+        }
+    )
+    entry = site_entry(hosts=["amazon.ca", "www.amazon.ca", "accounts.amazon.ca"])
+    assert (await find(entry)).url == ACCOUNTS
+    assert site.visits == [HOME, ACCOUNTS]
+
+
+async def test_the_walk_says_when_it_saw_a_host_name_that_cannot_be_recorded(
+    web, no_form_notes
+):
+    """Chrome keeps ``_`` in a host name; an entry cannot store it. It is never in the
+    hosts, and the person is told, so what they are shown is what will be written."""
+    odd = "https://my_sso.amazon.ca/signin"
+    web({HOME: {"links": [anchor("Sign in", odd)]}, odd: {"state": USERNAME_STEP}})
+    answer = await login_pin._walk(None, "amazon.ca")
+    assert answer["found"] is True
+    assert answer["hosts"] == ["amazon.ca", "www.amazon.ca"]
+    assert answer["notes"] == [
+        "my_sso.amazon.ca is not a name that can be recorded, so it was not"
+    ]
+    assert vault_site.hosts_problem(answer["hosts"]) is None
+
+
+# --------------------------- the second step of a sign-in, on another host
+
+
+@pytest.fixture
+def second_step(monkeypatch):
+    """``_after_username`` after Enter: the page the wait ended on."""
+
+    async def enter(_tab):
+        return None
+
+    def lands(state, url):
+        async def wait(_tab, _seconds, _ready, _hosts=None, early=None):
+            return state, url
+
+        monkeypatch.setattr(login_flow, "_wait_for", wait)
+
+    monkeypatch.setattr(login_flow.text_entry, "press_enter", enter)
+    return lands
+
+
+AMAZON_HOSTS = ["amazon.ca", "www.amazon.ca"]
+
+
+async def test_a_password_step_on_an_unrecorded_host_is_the_refusal_naming_it(
+    second_step,
+):
+    """The walk types nothing, so it cannot record the host of a second step; the login
+    must say which host and the command, not that no password was asked for."""
+    login_flow._LABEL.set("amazon")
+    login_flow._SITE.set("amazon.ca")
+    second_step(NO_FORM, "https://accounts.amazon.ca/ap/pwd")
+    token = login_trace.start("amazon")  # the commands the product builds are its own
+    try:
+        outcome, detail = await login_flow._after_username(None, AMAZON_HOSTS)
+        fixed = login_cause.fix("host_not_allowed", "amazon", detail)
+    finally:
+        login_trace.end(token)
+    assert outcome == "needs_user"
+    assert detail == (
+        "the password step is on accounts.amazon.ca, which this login does not allow "
+        "(it may be typed on amazon.ca, www.amazon.ca only), so no password was typed; "
+        "if that is this site's own sign-in host, a person can run "
+        "`stealthy login edit amazon --host amazon.ca --host www.amazon.ca "
+        "--host accounts.amazon.ca`"
+    )
+    assert login_cause.of(outcome, detail) == "host_not_allowed"
+    assert fixed == (
+        "`stealthy login edit amazon --host amazon.ca --host www.amazon.ca "
+        "--host accounts.amazon.ca`"
+    )
+
+
+async def test_a_password_step_on_another_domain_gets_no_ready_made_command(
+    second_step,
+):
+    login_flow._LABEL.set("amazon")
+    login_flow._SITE.set("amazon.ca")
+    second_step(NO_FORM, "https://sso.partner.test/pwd")
+    token = login_trace.start("amazon")
+    try:
+        outcome, detail = await login_flow._after_username(None, AMAZON_HOSTS)
+        fixed = login_cause.fix("host_not_allowed", "amazon", detail)
+    finally:
+        login_trace.end(token)
+    assert outcome == "needs_user"
+    assert (
+        "the password step is on sso.partner.test, which this login does not" in detail
+    )
+    assert "not a host of amazon.ca" in detail
+    assert "--host sso.partner.test" not in detail
+    assert login_cause.of(outcome, detail) == "host_not_allowed"
+    assert fixed == "`stealthy login why amazon`"  # nothing of the product's to run
+
+
+async def test_a_page_that_stays_on_the_hosts_and_asks_for_no_password_says_what_it_did(
+    second_step,
+):
+    login_flow._LABEL.set("amazon")
+    login_flow._SITE.set("amazon.ca")
+    second_step(NO_FORM, "https://www.amazon.ca/ap/signin")
+    outcome, detail = await login_flow._after_username(None, AMAZON_HOSTS)
+    assert (outcome, detail) == (
+        "needs_user",
+        "the page did not ask for a password after the username",
+    )
