@@ -1,0 +1,382 @@
+"""T-23749: ``select_option``, ``upload_file`` and ``get_element_state`` when the
+element they resolved is replaced before they are done with it.
+
+``click_element`` re-resolves an element the page removed or re-rendered between
+its resolution and its first input (T-10034, ``tests/test_element_left_the_page.py``).
+These three resolved once and used the node they got: a framework re-render
+between the two failed the call with Chrome's "No node with given id found", or
+(``get_element_state``) with "left the page after it was resolved", for a control
+that was still on the page under the same selector.
+
+The contract pinned here is ``click_element``'s, tool by tool:
+
+* **before anything is sent** -- the whole attempt is re-run against the element
+  the page holds NOW (``element_resolution.retry_detached``), bounded, and what
+  is written lands exactly once, on the successor;
+* **after the write may have landed** -- never re-run. ``upload_file``'s read of
+  the ``FileList`` happens after ``DOM.setFileInputFiles`` succeeded, and a page
+  that uploads on ``change`` has already heard it, so a departure there is a
+  ``ToolError`` that says the files were sent and were not sent again;
+* **nothing matches any more** -- a ``ToolError`` that says so, never a raw CDP
+  error.
+
+Hermetic. The departure is Chrome's own reply built from nodriver's
+``ProtocolException`` (``fakes.left_the_document``), raised by the call that
+addresses the node, exactly where ``Element.apply`` / ``Element.send_file``
+raise it; which of the page's replies a REAL select / file input gets is
+``tests/test_e2e_form_tools_left_the_page.py``. Every test is bounded: a hang
+fails in seconds.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from fakes import FakeClickTarget, FakeFileInput, FakeSelect, left_the_document
+from stealth_chrome_devtools_mcp.embedded.dom_handler import DOMHandler
+from stealth_chrome_devtools_mcp.embedded.element_resolution import _MAX_RESOLVES
+from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
+
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.usefixtures("instant_element_wait"),
+]
+
+SELECTOR = "#target"
+BOUND_S = 10.0
+
+
+async def _bounded(awaitable):
+    """No global pytest timeout exists: a hang must FAIL within seconds."""
+    return await asyncio.wait_for(awaitable, BOUND_S)
+
+
+class _Rerendering:
+    """A page that re-renders: each resolution answers the element it holds NOW.
+
+    The queue is what the page held at each successive resolution; the last
+    entry is what it holds from then on.
+    """
+
+    def __init__(self, *elements) -> None:
+        self._elements = list(elements)
+        self.resolutions = 0
+
+    async def query_selector(self, selector, *args, **kwargs):
+        self.resolutions += 1
+        if len(self._elements) > 1:
+            return self._elements.pop(0)
+        return self._elements[0]
+
+    async def query_selector_all(self, selector, *args, **kwargs):
+        return [await self.query_selector(selector)]
+
+
+# ---------------------------------------------------------------------------
+# doubles: a select / file input whose node the page replaced
+# ---------------------------------------------------------------------------
+
+
+class _ReplacedSelect(FakeSelect):
+    """A ``<select>`` the page has replaced: Chrome no longer holds the node.
+
+    Every call that addresses the node (``Element.apply``, which is also what
+    the connectivity read rides on) starts with ``DOM.resolveNode``; Chrome
+    answers that with the departure, so the call raises BEFORE its script runs
+    and the control is left exactly as it was. ``only_write`` is the page that
+    replaces it AFTER the options were read: just the write is refused.
+    """
+
+    def __init__(self, *args, only_write: bool = False, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.only_write = only_write
+
+    async def apply(self, js_function, *args, **kwargs):
+        if not self.only_write or "dispatchEvent" in js_function:
+            self.apply_calls.append(js_function)
+            raise left_the_document()
+        return await super().apply(js_function, *args, **kwargs)
+
+
+class _RemovedOnWrite(FakeSelect):
+    """The page removes the select just after the write landed on it."""
+
+    async def apply(self, js_function, *args, **kwargs):
+        answer = await super().apply(js_function, *args, **kwargs)
+        if "dispatchEvent" in js_function:
+            self.disconnected = True
+        return answer
+
+
+class _ReplacedFileInput(FakeFileInput):
+    """A file input the page replaces: ``DOM.setFileInputFiles`` addresses a node
+    Chrome no longer holds (``send_gone``), or the READ of the list AFTER the
+    files went in does (``read_gone``)."""
+
+    def __init__(self, *args, send_gone: bool = False, read_gone: bool = False, **kw):
+        super().__init__(*args, **kw)
+        self.send_gone = send_gone
+        self.read_gone = read_gone
+
+    async def send_file(self, *paths):
+        if self.send_gone:
+            raise left_the_document()
+        await super().send_file(*paths)
+
+    async def apply(self, js_function, *args, **kwargs):
+        if self.read_gone and self.sent:
+            raise left_the_document()
+        return await super().apply(js_function, *args, **kwargs)
+
+
+class _RemovedOnSend(FakeFileInput):
+    """The page removes the input just as the files land: the write is taken (by a
+    node Chrome still resolves) and the read-back finds it out of the document."""
+
+    async def send_file(self, *paths):
+        await super().send_file(*paths)
+        self.disconnected = True
+
+
+@pytest.fixture
+def a_file(tmp_path):
+    path = tmp_path / "avatar.png"
+    path.write_bytes(b"x" * 12)
+    return str(path)
+
+
+# ---------------------------------------------------------------------------
+# select_option
+# ---------------------------------------------------------------------------
+
+
+async def test_select_option_re_resolves_a_select_replaced_before_it_was_read():
+    """RED before the fix: ``Failed to select option: No node with given id
+    found`` for a ``<select>`` the page had merely re-rendered."""
+    gone = _ReplacedSelect()
+    fresh = FakeSelect()
+    tab = _Rerendering(gone, fresh)
+
+    result = await _bounded(DOMHandler.select_option(tab, SELECTOR, value="three"))
+
+    assert tab.resolutions == 2
+    assert gone.events == [] and gone.selected_index == 0
+    assert fresh.selected_index == 2
+    assert fresh.events == ["input", "change"], "the pair fires once, on the successor"
+    assert result["selected_index"] == 2 and result["changed"] is True
+
+
+async def test_select_option_re_resolves_a_select_replaced_between_read_and_write():
+    """The page re-renders AFTER the options were read and BEFORE the write: the
+    write is refused at ``DOM.resolveNode``, so nothing was written and the
+    whole attempt (a fresh read of the options too) is re-run."""
+    gone = _ReplacedSelect(only_write=True)
+    fresh = FakeSelect()
+    tab = _Rerendering(gone, fresh)
+
+    result = await _bounded(DOMHandler.select_option(tab, SELECTOR, text="Beta"))
+
+    assert tab.resolutions == 2
+    assert gone.events == [] and gone.selected_index == 0
+    assert fresh.selected_index == 1
+    assert fresh.events == ["input", "change"]
+    assert result["selected_index"] == 1
+
+
+async def test_select_option_selects_again_when_the_write_hit_a_dead_node():
+    """The page removes the select just AFTER the write landed on it: the
+    read-back finds it out of the document, so the answer is not about the
+    control the page holds. Selecting an option sets a value, so doing it again
+    on the successor is harmless -- the successor moves once, and the dead node
+    cannot hear a second one."""
+    removed = _RemovedOnWrite()
+    fresh = FakeSelect()
+    tab = _Rerendering(removed, fresh)
+
+    result = await _bounded(DOMHandler.select_option(tab, SELECTOR, value="three"))
+
+    assert tab.resolutions == 2
+    assert removed.events == ["input", "change"]
+    assert fresh.selected_index == 2 and fresh.events == ["input", "change"]
+    assert result["selected_index"] == 2 and result["changed"] is True
+
+
+async def test_select_option_does_not_write_to_a_select_the_page_removed():
+    """Measured in real Chrome: a ``<select>`` the page removed but still
+    references keeps taking the write, so the tool answered ``selected_index: 2,
+    changed: true`` while the page's select still held option 0. RED before the
+    fix: the selection and both events landed on the dead node."""
+    removed = FakeSelect(disconnected=True)
+    fresh = FakeSelect()
+    tab = _Rerendering(removed, fresh)
+
+    result = await _bounded(DOMHandler.select_option(tab, SELECTOR, value="three"))
+
+    assert removed.selected_index == 0 and removed.events == []
+    assert fresh.selected_index == 2 and fresh.events == ["input", "change"]
+    assert tab.resolutions == 2 and result["selected_index"] == 2
+
+
+async def test_select_option_gives_up_after_the_bound_and_says_what_was_not_done():
+    tab = _Rerendering(*(_ReplacedSelect() for _ in range(_MAX_RESOLVES + 2)))
+
+    with pytest.raises(ToolError) as caught:
+        await _bounded(DOMHandler.select_option(tab, SELECTOR, value="two"))
+
+    message = str(caught.value)
+    assert "left the page" in message and "before anything was selected" in message
+    assert "No node with given id" not in message, message
+    assert tab.resolutions == _MAX_RESOLVES
+
+
+async def test_select_option_with_a_criterion_nothing_matches_is_not_re_run():
+    """A ``ToolError`` of the tool's own is an answer, not a departure."""
+    live = FakeSelect()
+    tab = _Rerendering(live)
+
+    with pytest.raises(ToolError, match="no option"):
+        await _bounded(DOMHandler.select_option(tab, SELECTOR, value="nope"))
+
+    assert tab.resolutions == 1 and live.events == []
+
+
+# ---------------------------------------------------------------------------
+# upload_file
+# ---------------------------------------------------------------------------
+
+
+async def test_upload_file_re_resolves_an_input_replaced_before_the_files_went_in(
+    a_file,
+):
+    """RED before the fix: ``Failed to upload file: No node with given id found``
+    for an ``<input type=file>`` the page had merely re-rendered."""
+    gone = _ReplacedFileInput(send_gone=True)
+    fresh = FakeFileInput()
+    tab = _Rerendering(gone, fresh)
+
+    result = await _bounded(DOMHandler.upload_file(tab, SELECTOR, [a_file]))
+
+    assert tab.resolutions == 2
+    assert gone.files == []
+    assert len(fresh.sent) == 1, "the files went to the successor exactly once"
+    assert result["attached"] == 1 and result["requested"] == 1
+
+
+async def test_upload_file_never_resends_after_the_files_went_in(a_file):
+    """The files are in the input and the page may have uploaded them on its
+    ``change``. A departure on the READ of the list afterwards is not a reason to
+    attach them again, to a successor that would fire ``change`` a second time."""
+    attached = _ReplacedFileInput(read_gone=True)
+    fresh = FakeFileInput()
+    tab = _Rerendering(attached, fresh)
+
+    with pytest.raises(ToolError) as caught:
+        await _bounded(DOMHandler.upload_file(tab, SELECTOR, [a_file]))
+
+    assert len(attached.sent) == 1 and attached.files
+    assert fresh.sent == [], "nothing is sent to the successor"
+    assert tab.resolutions == 1
+    assert "the send was not repeated" in str(caught.value), str(caught.value)
+    assert "No node with given id" not in str(caught.value)
+
+
+async def test_upload_file_never_resends_to_an_input_removed_as_the_files_landed(
+    a_file,
+):
+    """Same boundary, the page's own way of saying it: the read-back answers
+    ``isConnected`` false. The files may have reached the page; they are not
+    sent to the successor, and the tool does not report them as attached."""
+    removed = _RemovedOnSend()
+    fresh = FakeFileInput()
+    tab = _Rerendering(removed, fresh)
+
+    with pytest.raises(ToolError) as caught:
+        await _bounded(DOMHandler.upload_file(tab, SELECTOR, [a_file]))
+
+    assert len(removed.sent) == 1 and fresh.sent == []
+    assert tab.resolutions == 1
+    assert "the send was not repeated" in str(caught.value), str(caught.value)
+
+
+async def test_upload_file_does_not_attach_to_an_input_the_page_removed(a_file):
+    """Measured in real Chrome: ``DOM.setFileInputFiles`` SUCCEEDS on an input the
+    page removed but still references, the read-back counts the files on that
+    dead node, and the tool reported ``attached: 1`` while the page's input held
+    none. RED before the fix: the files were sent to it and the call succeeded."""
+    removed = FakeFileInput(disconnected=True)
+    fresh = FakeFileInput()
+    tab = _Rerendering(removed, fresh)
+
+    result = await _bounded(DOMHandler.upload_file(tab, SELECTOR, [a_file]))
+
+    assert removed.sent == [], "nothing is sent to a node that left the document"
+    assert len(fresh.sent) == 1 and fresh.files == ["avatar.png"]
+    assert tab.resolutions == 2 and result["attached"] == 1
+
+
+async def test_upload_file_gives_up_after_the_bound_and_says_nothing_was_attached(
+    a_file,
+):
+    tab = _Rerendering(
+        *(_ReplacedFileInput(send_gone=True) for _ in range(_MAX_RESOLVES + 2))
+    )
+
+    with pytest.raises(ToolError) as caught:
+        await _bounded(DOMHandler.upload_file(tab, SELECTOR, [a_file]))
+
+    message = str(caught.value)
+    assert "left the page" in message and "before anything was attached" in message
+
+    assert "No node with given id" not in message, message
+    assert tab.resolutions == _MAX_RESOLVES
+
+
+# ---------------------------------------------------------------------------
+# get_element_state
+# ---------------------------------------------------------------------------
+
+
+def _item(element_id: str, **kwargs) -> FakeClickTarget:
+    return FakeClickTarget(tag="li", element_id=element_id, text=element_id, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "departure", [{"detached": True}, {"disconnected": True}], ids=["gone", "removed"]
+)
+async def test_get_element_state_reads_the_element_the_page_holds_now(departure):
+    """RED before the fix: ``Failed to get element state: 'selector' left the
+    page after it was resolved`` for an element the page had re-rendered."""
+    tab = _Rerendering(_item("old", **departure), _item("new"))
+
+    state = await _bounded(DOMHandler.get_element_state(tab, SELECTOR))
+
+    assert tab.resolutions == 2
+    assert state["attributes"] == {"id": "new"}
+
+
+async def test_get_element_state_re_resolves_when_the_box_read_finds_it_gone():
+    """The page replaces the element between the refresh and the position read."""
+
+    class _GoneAtPosition(FakeClickTarget):
+        async def get_position(self):
+            raise left_the_document()
+
+    tab = _Rerendering(
+        _GoneAtPosition(tag="li", element_id="old"), _item("new"), _item("newer")
+    )
+
+    state = await _bounded(DOMHandler.get_element_state(tab, SELECTOR))
+
+    assert state["attributes"] == {"id": "new"}
+
+
+async def test_get_element_state_that_never_settles_keeps_its_clear_error():
+    tab = _Rerendering(_item("old", disconnected=True))
+
+    with pytest.raises(ToolError) as caught:
+        await _bounded(DOMHandler.get_element_state(tab, SELECTOR))
+
+    assert "left the page after it was resolved" in str(caught.value)
+    assert tab.resolutions == _MAX_RESOLVES

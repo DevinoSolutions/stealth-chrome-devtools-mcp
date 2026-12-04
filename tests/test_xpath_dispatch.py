@@ -422,5 +422,6 @@ async def test_select_option_acts_on_the_resolved_element_not_a_second_lookup(kw
     tab = _FakeTab(xpath=[[element]])
     record = await DOMHandler.select_option(tab, "//select", **kwargs)
     assert record["selected_index"] == 1
-    assert len(element.apply_calls) == 2
+    # T-23749: plus the connectivity reads, which are ``page_natives``' own.
+    assert len([js for js in element.apply_calls if "isConnected" not in js]) == 2
     assert all("querySelector" not in js for js in element.apply_calls)

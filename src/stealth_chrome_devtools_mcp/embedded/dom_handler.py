@@ -19,10 +19,13 @@ from stealth_chrome_devtools_mcp.embedded import (
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.embedded.element_resolution import (
     ElementDisconnected,
+    act_on_current,
     detached_element,
     node_is_visible,
+    read_after_input,
     read_current,
     refresh_element,
+    require_connected,
     resolve_by_text,
     resolve_element,
     resolve_elements,
@@ -429,13 +432,12 @@ class DOMHandler:
         """
         Attach local file(s) to a file input via CDP (DOM.setFileInputFiles).
 
-        This is the correct, non-blocking way to upload files. It sets the
-        files directly on the input element without touching the network or
-        the renderer's main thread, so it never freezes the page (unlike
-        fetch/base64/DataTransfer hacks run through execute_script).
+        The correct, non-blocking way to upload: it sets the files directly on
+        the input without touching the network or the renderer's main thread
+        (unlike fetch/base64/DataTransfer hacks run through execute_script).
 
         What the input IS and HOLDS belongs to ``control_state``; what lives
-        here is the ORDER (F-877), and why it is load-bearing is stated there.
+        here is the ORDER (F-877, T-23749), whose why is stated there.
 
         Args:
             tab (Tab): The browser tab object.
@@ -471,14 +473,23 @@ class DOMHandler:
                     )
                 resolved.append(str(path.resolve()))
 
-            element = await resolve_element(tab, selector, timeout=timeout / 1000)
-            if not element:
-                raise ToolError(f"File input not found: {selector}")
-            control_state.require_file_input(element, selector)
+            async def attach(element: Any) -> Any:
+                control_state.require_file_input(element, selector)
+                await require_connected(element)
+                await element.send_file(*resolved)
+                return element
 
-            await element.send_file(*resolved)
-
-            facts = await control_state.read_files(element, selector)
+            element = await act_on_current(
+                tab,
+                selector,
+                attach,
+                noun="File input",
+                verb="attached",
+                timeout=timeout / 1000,
+            )
+            facts = await read_after_input(
+                control_state.read_files, element, "the files", selector
+            )
             control_state.verify_attached(selector, len(resolved), facts)
 
             return control_state.upload_record(selector, len(resolved), facts)
@@ -663,37 +674,41 @@ class DOMHandler:
                 or the control did not keep the selection.
         """
         try:
-            select_element = await resolve_element(tab, selector)
-            if not select_element:
-                raise ToolError(f"Select element not found: {selector}")
 
-            if text is not None:
-                by = control_state.BY_TEXT
-            elif value is not None:
-                by = control_state.BY_VALUE
-            elif index is not None:
-                by = control_state.BY_INDEX
-            else:
-                raise ToolError(
-                    "No selection criteria provided (value, text, or index)"
+            async def select(select_element: Any) -> dict[str, Any]:
+                if text is not None:
+                    by = control_state.BY_TEXT
+                elif value is not None:
+                    by = control_state.BY_VALUE
+                elif index is not None:
+                    by = control_state.BY_INDEX
+                else:
+                    raise ToolError(
+                        "No selection criteria provided (value, text, or index)"
+                    )
+
+                await require_connected(select_element)
+                before = await control_state.read_select(select_element, selector)
+                options = control_state.options_of(before)
+                target = control_state.resolve_option(
+                    options, by=by, value=value, text=text, index=index
                 )
+                control_state.verify_matched(selector, by, before, target, index)
 
-            before = await control_state.read_select(select_element, selector)
-            options = control_state.options_of(before)
-            target = control_state.resolve_option(
-                options, by=by, value=value, text=text, index=index
+                after = await control_state.apply_selection(
+                    select_element,
+                    selector,
+                    target,
+                    control_state.value_at(options, target),
+                )
+                await require_connected(select_element)
+                control_state.verify_selected(selector, target, after)
+
+                return control_state.select_record(selector, by, before, after)
+
+            return await act_on_current(
+                tab, selector, select, noun="Select element", verb="selected"
             )
-            control_state.verify_matched(selector, by, before, target, index)
-
-            after = await control_state.apply_selection(
-                select_element,
-                selector,
-                target,
-                control_state.value_at(options, target),
-            )
-            control_state.verify_selected(selector, target, after)
-
-            return control_state.select_record(selector, by, before, after)
 
         except Exception as e:
             raise ToolError(f"Failed to select option: {e!s}")
@@ -711,49 +726,44 @@ class DOMHandler:
             Dict[str, Any]: Dictionary of element state properties.
         """
         try:
-            element = await resolve_element(tab, selector)
-            if not element:
-                raise ToolError(f"Element not found: {selector}")
 
-            if not await refresh_element(tab, element):
-                raise ToolError(
-                    f"'{selector}' left the page after it was resolved; "
-                    "query it again once the page settles"
-                )
+            async def read(element: Any) -> dict[str, Any]:
+                if not await refresh_element(tab, element):
+                    raise ElementDisconnected(f"'{selector}' is gone from its document")
+                return await DOMHandler._state_of(element)
 
-            return {
-                "tag_name": element.tag_name
-                if hasattr(element, "tag_name")
-                else "unknown",
-                "text": element.text if hasattr(element, "text") else "",
-                "text_all": element.text_all if hasattr(element, "text_all") else "",
-                "attributes": element.attrs if hasattr(element, "attrs") else {},
-                "is_visible": True,
-                "is_clickable": False,
-                "is_enabled": True,
-                "value": element.attrs.get("value")
-                if hasattr(element, "attrs")
-                else None,
-                "href": element.attrs.get("href")
-                if hasattr(element, "attrs")
-                else None,
-                "src": element.attrs.get("src") if hasattr(element, "attrs") else None,
-                "class": element.attrs.get("class")
-                if hasattr(element, "attrs")
-                else None,
-                "id": element.attrs.get("id") if hasattr(element, "attrs") else None,
-                "position": await element.get_position()
-                if hasattr(element, "get_position")
-                else None,
-                "computed_style": {},
-                "children_count": len(element.children)
-                if hasattr(element, "children") and element.children
-                else 0,
-                "parent_tag": None,
-            }
+            return await act_on_current(
+                tab, selector, read, noun="Element", verb="read"
+            )
 
         except Exception as e:
             raise ToolError(f"Failed to get element state: {e!s}")
+
+    @staticmethod
+    async def _state_of(element: Any) -> dict[str, Any]:
+        """The state record of an element that was just found to be in the page."""
+        return {
+            "tag_name": element.tag_name if hasattr(element, "tag_name") else "unknown",
+            "text": element.text if hasattr(element, "text") else "",
+            "text_all": element.text_all if hasattr(element, "text_all") else "",
+            "attributes": element.attrs if hasattr(element, "attrs") else {},
+            "is_visible": True,
+            "is_clickable": False,
+            "is_enabled": True,
+            "value": element.attrs.get("value") if hasattr(element, "attrs") else None,
+            "href": element.attrs.get("href") if hasattr(element, "attrs") else None,
+            "src": element.attrs.get("src") if hasattr(element, "attrs") else None,
+            "class": element.attrs.get("class") if hasattr(element, "attrs") else None,
+            "id": element.attrs.get("id") if hasattr(element, "attrs") else None,
+            "position": await element.get_position()
+            if hasattr(element, "get_position")
+            else None,
+            "computed_style": {},
+            "children_count": len(element.children)
+            if hasattr(element, "children") and element.children
+            else 0,
+            "parent_tag": None,
+        }
 
     @staticmethod
     async def wait_for_element(

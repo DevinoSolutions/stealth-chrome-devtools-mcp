@@ -23,6 +23,7 @@ import pytest
 
 from stealth_chrome_devtools_mcp import observability
 from stealth_chrome_devtools_mcp.embedded import dom_handler as dom_handler_mod
+from stealth_chrome_devtools_mcp.embedded import element_resolution
 from stealth_chrome_devtools_mcp.embedded.dom_handler import DOMHandler
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 from stealth_chrome_devtools_mcp.embedded.tool_runtime import _with_cdp_timeout
@@ -34,15 +35,17 @@ SELECTOR = "#no-such-element"
 def no_element(monkeypatch):
     """``resolve_element`` finds nothing — the one seam every interaction uses.
 
-    Patched on ``dom_handler``'s own namespace because that is where the name is
-    bound (the absolute-import convention means the module holds its own
-    reference, so patching ``element_resolution`` would not be seen here).
+    Patched on every namespace that binds the name (the absolute-import
+    convention means each module holds its own reference): ``dom_handler``'s,
+    for the tools that resolve there, and ``element_resolution``'s, for the ones
+    that resolve through ``act_on_current`` (T-23749).
     """
 
     async def _none(*args, **kwargs):
         return None
 
     monkeypatch.setattr(dom_handler_mod, "resolve_element", _none)
+    monkeypatch.setattr(element_resolution, "resolve_element", _none)
 
 
 @pytest.fixture()
@@ -60,6 +63,7 @@ def any_element(monkeypatch):
         return _Element()
 
     monkeypatch.setattr(dom_handler_mod, "resolve_element", _found)
+    monkeypatch.setattr(element_resolution, "resolve_element", _found)
 
 
 class _RaisingTab:
@@ -209,6 +213,7 @@ async def test_upload_file_wrong_element_raises_tool_error(monkeypatch, tmp_path
         return _Div()
 
     monkeypatch.setattr(dom_handler_mod, "resolve_element", _found)
+    monkeypatch.setattr(element_resolution, "resolve_element", _found)
 
     with pytest.raises(ToolError) as caught:
         await DOMHandler.upload_file(_RaisingTab(), SELECTOR, [str(present)])

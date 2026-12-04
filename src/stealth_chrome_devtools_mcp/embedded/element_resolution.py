@@ -496,6 +496,75 @@ async def read_current(
     return await retry_detached(f"re-read {selector!r}", attempt, REFIND_SECONDS)
 
 
+async def act_on_current(  # noqa: PLR0913  PERMANENT(one message per outcome)
+    tab: Tab,
+    selector: str,
+    act: Callable[[Element], Awaitable[_T]],
+    *,
+    noun: str,
+    verb: str,
+    timeout: float | None = None,  # noqa: ASYNC109  PERMANENT(one deadline across the re-runs)
+) -> _T:
+    """``act`` on the element ``selector`` names NOW, re-run while it has left.
+
+    T-23749, for the tools that resolve a control and then write to it or read
+    it (``select_option``, ``upload_file``, ``get_element_state``): an attempt
+    is :func:`resolve_element` then ``act(element)``, re-run by
+    :func:`retry_detached` -- same bound, settle and warning as ``click`` -- so a
+    re-render between the two lands the act on the successor. ``timeout``
+    (seconds, ``None`` for the default wait) is the one deadline for every
+    resolution.
+
+    ``act`` raises a departure (Chrome's reply, or :func:`require_connected` for
+    a node the page removed but Chrome still resolves) ONLY before it has sent
+    anything that would be sent twice, or when sending it again is harmless; a
+    ``ToolError`` is an answer, never re-run. No match is ``"{noun} not found:
+    {selector}"``; leaving on every attempt is a ``ToolError`` saying so before
+    anything was *verb*.
+    """
+    deadline = _DEFAULT_WAIT_SECONDS if timeout is None else timeout
+
+    async def attempt(budget: float) -> _T:
+        element = await resolve_element(tab, selector, timeout=budget)
+        if not element:
+            raise ToolError(f"{noun} not found: {selector}")
+        return await act(element)
+
+    try:
+        return await retry_detached(f"act on {selector!r}", attempt, deadline)
+    except Exception as exc:
+        if detached_element(exc) is None:
+            raise
+        raise ToolError(
+            f"'{selector}' left the page after it was resolved, before anything "
+            f"was {verb}; query it again once the page settles"
+        ) from exc
+
+
+async def read_after_input(
+    read: Callable[..., Awaitable[_T]], element: Element, sent: str, *args: str
+) -> _T:
+    """``read(element, *args)`` once, AFTER input went out: never re-run.
+
+    For the step after a write that must not be repeated (``upload_file`` reads
+    the ``FileList`` back once ``DOM.setFileInputFiles`` succeeded). The element
+    is asked whether it is still in its document first: a node the page removed
+    keeps answering reads, with the answer of a node no one can see. A departure
+    now is no reason to send again -- the page may have acted on *sent*, and a
+    successor would hear it twice -- so it is a ``ToolError`` that says so.
+    """
+    try:
+        await require_connected(element)
+        return await read(element, *args)
+    except ProtocolException as exc:
+        if detached_element(exc) is None:
+            raise
+        raise ToolError(
+            f"the element left the page after {sent} had been sent to it, so it "
+            "could not be read back; the send was not repeated"
+        ) from exc
+
+
 async def _recover(
     what: str,
     run: Callable[[], Awaitable[_T]],
@@ -650,7 +719,7 @@ async def _xpath_node_ids(tab: Tab, expression: str) -> list[NodeId]:
             await tab.send(cdp.dom.discard_search_results(search_id))
 
 
-async def _require_connected(element: Element) -> None:
+async def require_connected(element: Element) -> None:
     """Raise :class:`ElementDisconnected` if the page says *element* has left.
 
     ONE :func:`page_natives.run` of :data:`click_target.CONNECTED_JS` (T-10284),
@@ -685,7 +754,7 @@ async def refresh_element(
     25 ms). Such a node lists as visible (its computed style is empty, so
     ``display !== 'none'`` holds) with no bounding box, and a state read of it
     fails at ``get_position``. So the answer also reads ``isConnected`` off the
-    node (:func:`_require_connected`, the script ``click_target`` builds its own
+    node (:func:`require_connected`, the script ``click_target`` builds its own
     reads from) and classifies the page's ``no`` through the same
     :func:`detached_element` as Chrome's reply. A read that FAILED is not an
     answer about the element and raises ``ToolError`` (see
@@ -729,7 +798,7 @@ async def refresh_element(
     if not read_connectivity:
         return True
     try:
-        await _require_connected(element)
+        await require_connected(element)
     except ProtocolException as exc:
         if detached_element(exc) is None:
             raise
