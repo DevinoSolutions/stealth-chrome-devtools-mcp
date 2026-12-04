@@ -1234,19 +1234,44 @@ class FakeFileInput(AppliesOverCdp):
         self._answer = answer
         self.sent: list[tuple[str, ...]] = []
         self.apply_calls: list[str] = []
+        #: The event types the product armed its ``window`` probe for, or ``None``;
+        #: what it recorded; and how many times it was armed / read (so a pin can
+        #: say no listener was left behind).
+        self.armed: list[str] | None = None
+        self.observed: list[dict[str, Any]] = []
+        self.armed_count = 0
+        self.read_count = 0
 
     async def send_file(self, *paths: str) -> None:
-        """``DOM.setFileInputFiles``, with Chrome's measured truncation rule."""
+        """``DOM.setFileInputFiles``, with Chrome's measured truncation rule.
+
+        Chrome fires a trusted ``input`` and ``change`` once the files are in
+        (measured, 152). They reach ``window`` only from a node that is in a
+        document: a dispatch on a removed node never leaves it.
+        """
         self.sent.append(tuple(paths))
         if not self.accepts:
             return
         names = [Path(str(p)).name for p in paths]
         self.files = names if self.multiple else names[:1]
+        if self.armed and not self.disconnected:
+            self.observed.append(
+                {"type": "input", "inside": True, "files": len(self.files)}
+            )
 
     async def apply(self, js_function: str, *args: Any, **kwargs: Any) -> Any:
         self.apply_calls.append(js_function)
         if "isConnected" in js_function:
             return self._connectivity_answer(js_function)
+        if PROBE_KEY in js_function and "addEventListener" in js_function:
+            self.armed = _probe_kinds(js_function)
+            self.armed_count += 1
+            self.observed = []
+            return True
+        if PROBE_KEY in js_function:
+            seen, self.observed, self.armed = self.observed, [], None
+            self.read_count += 1
+            return json.dumps(seen)
         if self._answer is not _UNSET:
             return self._answer
         return json.dumps(

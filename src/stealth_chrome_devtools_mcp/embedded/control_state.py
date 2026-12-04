@@ -117,12 +117,22 @@ per tool, by whether the first run could already have been HEARD:
 * ``upload_file`` is run again only BEFORE ``DOM.setFileInputFiles`` has
   succeeded (it is atomic: a refusal attached nothing). That write is a CDP
   command, not a page script, so there is no way to ask and write in one task: a
-  connectivity read precedes it (which rules out a node that had already left)
-  and the read-back after it is what catches one that left in between. After
-  the write succeeded nothing is sent again: the page may already have uploaded
-  on ``change``, and a successor would fire it a second time. A departure then is
-  ``element_resolution.read_after_input``'s ``ToolError``, saying the files went
-  in and were not repeated.
+  connectivity read precedes it, and a probe (``click_target.arm_probe``) is armed
+  on ``window`` for the ``input``/``change`` Chrome fires when the files land
+  (measured, Chrome 152: both TRUSTED, both bubble, ``input`` is composed and
+  ``change`` is not, and ``FileList.length`` is already the new count). After the
+  write succeeded nothing is sent again: the page may already have uploaded on
+  ``change``, and a successor would fire it a second time. What the tool answers
+  from is decided by the probe, because the page's own ``change`` handler
+  replacing the input (the usual component shape) is not a failure of the upload:
+
+  - the input is still in its document: its ``FileList``, as before;
+  - it left, and the probe heard the event: the event reached ``window``, so the
+    write landed on a node that was in the document and the page took the files
+    once. The answer is the probe's own count, marked ``replaced``;
+  - it left, and the probe heard nothing: the write landed on a node the page had
+    already replaced. The page's listeners ON that node may have heard it, so it
+    is a ``ToolError`` saying the files were sent and not repeated.
 
 **No message here ever carries an option's text or value, and none carries a file
 path or name.** A ``<select>`` is frequently a list of account numbers and an
@@ -142,8 +152,14 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+from nodriver.core.connection import ProtocolException
+
 from stealth_chrome_devtools_mcp.embedded import click_target, page_natives
-from stealth_chrome_devtools_mcp.embedded.element_resolution import ElementDisconnected
+from stealth_chrome_devtools_mcp.embedded.element_resolution import (
+    ElementDisconnected,
+    detached_element,
+    require_connected,
+)
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 if TYPE_CHECKING:
@@ -504,6 +520,47 @@ def require_file_input(element: Element, selector: str) -> None:
         )
 
 
+async def attach_files(
+    element: Element, selector: str, paths: list[str]
+) -> dict[str, object]:
+    """Send *paths* to a file input and answer what it holds, once.
+
+    Raises a departure ONLY while nothing has gone out (the caller re-resolves and
+    runs this again): the connectivity read, the arm, or ``DOM.setFileInputFiles``
+    refusing. Everything after the write is an answer or a ``ToolError``.
+    """
+    require_file_input(element, selector)
+    await require_connected(element)
+    await click_target.arm_probe(element, ["input", "change"])
+    try:
+        await element.send_file(*paths)
+    except BaseException:
+        await click_target.disarm_probe(element)
+        raise
+    try:
+        heard = await click_target.read_probe(element)
+    except ProtocolException as exc:
+        _only_a_departure(exc)
+        heard = []
+    reached = [h.get("files") for h in heard if h.get("inside")]
+    try:
+        await require_connected(element)
+        return await read_files(element, selector)
+    except ProtocolException as exc:
+        _only_a_departure(exc)
+    if reached and isinstance(reached[0], int):
+        return {"count": reached[0], "replaced": True}
+    raise ToolError(
+        "the element left the page after the files had been sent to it, so it "
+        "could not be read back; the send was not repeated"
+    )
+
+
+def _only_a_departure(exc: ProtocolException) -> None:
+    if detached_element(exc) is None:
+        raise exc
+
+
 async def read_files(element: Element, selector: str) -> dict[str, object]:
     """The ``FileList`` the input holds now, read once."""
     return _parsed(await element.apply(READ_FILES_JS), selector, "the attached files")
@@ -522,7 +579,7 @@ def verify_attached(selector: str, requested: int, facts: dict[str, object]) -> 
     hint = (
         " The input has no `multiple` attribute, and Chrome keeps only the first "
         "file when more than one is sent to such an input."
-        if requested > 1 and not facts.get("multiple")
+        if requested > 1 and facts.get("multiple") is False
         else ""
     )
     raise ToolError(
@@ -535,10 +592,15 @@ def upload_record(
     selector: str, requested: int, facts: dict[str, object]
 ) -> dict[str, object]:
     """What ``upload_file`` answers with — counts and bytes, never a path."""
-    return {
+    record: dict[str, object] = {
         "selector": selector,
         "requested": requested,
         "attached": _count(facts, "count"),
-        "multiple": bool(facts.get("multiple")),
-        "total_bytes": _count(facts, "total_bytes"),
+        "multiple": bool(facts["multiple"]) if "multiple" in facts else None,
+        "total_bytes": _count(facts, "total_bytes") if "total_bytes" in facts else None,
     }
+    if facts.get("replaced"):
+        # The page took the files and swapped the control for another; the
+        # counts above are what the input held when the page heard them.
+        record["replaced"] = True
+    return record

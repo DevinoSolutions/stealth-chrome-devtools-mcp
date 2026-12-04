@@ -17,12 +17,12 @@ from stealth_chrome_devtools_mcp.embedded import (
     text_entry,
 )
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
+from stealth_chrome_devtools_mcp.embedded.element_box import ElementBoxError
 from stealth_chrome_devtools_mcp.embedded.element_resolution import (
     ElementDisconnected,
     act_on_current,
     detached_element,
     node_is_visible,
-    read_after_input,
     read_current,
     refresh_element,
     require_connected,
@@ -473,22 +473,16 @@ class DOMHandler:
                     )
                 resolved.append(str(path.resolve()))
 
-            async def attach(element: Any) -> Any:
-                control_state.require_file_input(element, selector)
-                await require_connected(element)
-                await element.send_file(*resolved)
-                return element
+            async def attach(element: Any) -> dict[str, object]:
+                return await control_state.attach_files(element, selector, resolved)
 
-            element = await act_on_current(
+            facts = await act_on_current(
                 tab,
                 selector,
                 attach,
                 noun="File input",
                 verb="attached",
                 timeout=timeout / 1000,
-            )
-            facts = await read_after_input(
-                control_state.read_files, element, "the files", selector
             )
             control_state.verify_attached(selector, len(resolved), facts)
 
@@ -726,7 +720,15 @@ class DOMHandler:
         async def read(element: Any) -> dict[str, Any]:
             if not await refresh_element(tab, element):
                 raise ElementDisconnected(f"'{selector}' is gone from its document")
-            return await DOMHandler._state_of(element)
+            try:
+                return await DOMHandler._state_of(element)
+            except ElementBoxError:
+                # No box: a node the page replaced since (a departure, read on
+                # its successor), or one whose layout lags its insertion (measured
+                # under churn: connected, one client rect, the same read works a
+                # moment later), or one that renders nothing (it fails again).
+                await require_connected(element)
+                return await DOMHandler._state_of(element)
 
         try:
             return await act_on_current(
