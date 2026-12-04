@@ -8,6 +8,7 @@ credentials must never leak into logged/echoed launch args.
 import pytest
 
 from stealth_chrome_devtools_mcp.embedded.proxy_utils import (
+    PROXY_SCHEMES,
     ProxyConfig,
     ProxyConfigError,
     merge_proxy_server_arg,
@@ -126,23 +127,48 @@ class TestProxySchemeAllowlist:
             "https://h.example:1",
             "socks4://h.example:1",
             "socks5://h.example:1",
+            "socks://h.example:1",
             "socks5h://h.example:1",
             "SOCKS5://u:p@h.example:1",
             "socks5://u:p@h.example:1",
+            "socks://u:p@h.example:1",
         ],
     )
     def test_allowed_schemes_still_parse(self, url):
         assert parse_proxy_config(url).server.endswith("h.example:1")
 
-    @pytest.mark.parametrize("scheme", ["ftp", "bogus", "socks", "socks4a"])
+    @pytest.mark.parametrize(
+        ("given", "reaches_chrome"),
+        [
+            ("socks://h.example:1", "socks5://h.example:1"),
+            ("socks5h://h.example:1", "socks5://h.example:1"),
+            ("socks://u:p@h.example:1", "socks5://h.example:1"),
+            ("socks5h://u:p@h.example:1", "socks5://h.example:1"),
+            ("socks4://h.example:1", "socks4://h.example:1"),
+            ("SOCKS5://h.example:1", "socks5://h.example:1"),
+        ],
+    )
+    def test_chrome_only_gets_schemes_it_knows(self, given, reaches_chrome):
+        assert parse_proxy_config(given).server == reaches_chrome
+
+    @pytest.mark.parametrize("scheme", ["socks5h", "socks"])
+    def test_forwarder_hands_chrome_socks5(self, scheme):
+        from stealth_chrome_devtools_mcp.embedded.proxy_forwarder import (
+            AuthenticatedProxyForwarder,
+        )
+
+        forwarder = AuthenticatedProxyForwarder(f"{scheme}://u:p@h.example:1")
+        assert forwarder.proxy_server.startswith("socks5://127.0.0.1:")
+
+    @pytest.mark.parametrize("scheme", ["ftp", "bogus", "socks4a"])
     @pytest.mark.parametrize("creds", ["", "u:p@"])
     def test_unknown_scheme_refused_naming_scheme_and_accepted(self, scheme, creds):
         with pytest.raises(ProxyConfigError) as info:
             parse_proxy_config(f"{scheme}://{creds}h.example:1")
         text = str(info.value)
         assert f"{scheme}://" in text
-        for accepted in ("http://", "https://", "socks4://", "socks5://", "socks5h://"):
-            assert accepted in text
+        for accepted in PROXY_SCHEMES:
+            assert f"{accepted}://" in text
 
     def test_socks4_without_credentials_allowed(self):
         assert parse_proxy_config("socks4://h.example:1080").server == (
@@ -164,29 +190,87 @@ class TestProxySchemeAllowlist:
             "http://sekret-user@h.example:8080",
             "sekret-user:sekret-pass@h.example:notaport",
             "http://sekret-user:sekret-pass@:8080",
+            "http://sekretU:1234/x@host:8080",
         ],
     )
     def test_no_refusal_echoes_credentials(self, url):
         with pytest.raises(ProxyConfigError) as info:
             parse_proxy_config(url)
-        assert "sekret" not in str(info.value)
+        assert "sekret" not in str(info.value).lower()
+        assert "1234" not in str(info.value)
 
-    def test_refusal_is_a_tool_error(self):
-        from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
+    def test_at_sign_outside_the_authority_is_refused(self):
+        # Parsed as host "sekretu", port 1234 and no credentials: the username
+        # and part of the password would land on Chrome's command line.
+        with pytest.raises(ProxyConfigError):
+            parse_proxy_config("http://sekretU:1234/x@host:8080")
 
-        with pytest.raises(ToolError):
-            parse_proxy_config("bogus://h.example:1")
+
+def test_tool_documents_exactly_the_accepted_schemes():
+    from stealth_chrome_devtools_mcp.embedded.tool_sections import browser_management
+
+    doc = browser_management.spawn_browser.__doc__
+    line = next(ln for ln in doc.splitlines() if ln.strip().startswith("proxy ("))
+    listed = line.split("Schemes:")[1].split(";")[0]
+    names = {
+        n.strip(" .") for n in listed.replace("(not with credentials)", "").split(",")
+    }
+    names = {n.split(" ")[0] for n in names}
+    assert names == set(PROXY_SCHEMES)
 
 
-def test_spawn_path_raises_tool_error_not_plain_exception():
-    from stealth_chrome_devtools_mcp.embedded.browser_manager import BrowserManager
-    from stealth_chrome_devtools_mcp.embedded.models import BrowserOptions
-    from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
+class TestBadProxyAtTheToolCall:
+    """The REAL surface (T-23747): the spawn_browser tool call."""
 
-    manager = BrowserManager.__new__(BrowserManager)
-    with pytest.raises(ToolError, match="Unsupported proxy scheme bogus://"):
-        manager._resolve_proxy(BrowserOptions(proxy="bogus://u:p@h.example:1"))
-    config, forwarder, server = manager._resolve_proxy(
-        BrowserOptions(proxy="socks4://h.example:1")
+    async def _spawn(self, call_tool, patched_server, monkeypatch, proxy):
+        from fakes import FakeBrowserManager
+        from stealth_chrome_devtools_mcp.embedded import clone_storage
+
+        created = []
+
+        async def resolve(*args, **kwargs):
+            created.append(args)
+            return {"user_data_dir": "/fake/dir", "profile_role": "clone"}
+
+        monkeypatch.setattr(clone_storage, "resolve_profile_selection", resolve)
+        fbm = FakeBrowserManager(spawn_instance=None, spawn_diagnostics={})
+        srv = patched_server(browser_manager=fbm)
+        with pytest.raises(Exception) as info:
+            await call_tool(srv, "spawn_browser", headless=True, proxy=proxy)
+        return info.value, created, fbm
+
+    @pytest.mark.parametrize(
+        "proxy",
+        [
+            "bogus://sekret-user:sekret-pass@h.example:1",
+            "socks4://sekret-user:sekret-pass@h.example:1",
+            "socks4a://h.example:1",
+            "http://h.example",
+        ],
     )
-    assert (forwarder, server) == (None, "socks4://h.example:1")
+    async def test_refused_as_a_caller_error_before_any_profile_or_spawn(
+        self, call_tool, patched_server, monkeypatch, proxy
+    ):
+        from stealth_chrome_devtools_mcp import expected_events, observability
+        from stealth_chrome_devtools_mcp.embedded.tool_errors import CallerError
+
+        error, created, fbm = await self._spawn(
+            call_tool, patched_server, monkeypatch, proxy
+        )
+
+        assert type(error) is CallerError
+        assert not created, "a profile was resolved for a refused proxy"
+        assert not fbm.spawn_calls
+        assert "sekret" not in str(error)
+        assert "Failed to spawn browser" not in str(error)
+        chain = observability._exception_chain(error)
+        # Expected noise (dropped, not a Sentry issue). The class a CallerError
+        # earns is the ToolError rule's; either named class is a drop.
+        assert (
+            expected_events.classify(
+                {},
+                chain=chain,
+                error_base=observability._expected_error_base(),
+            )
+            is not None
+        )

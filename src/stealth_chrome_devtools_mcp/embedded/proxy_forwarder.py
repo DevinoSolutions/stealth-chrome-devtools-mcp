@@ -143,7 +143,8 @@ class AuthenticatedProxyForwarder:
         if self.scheme.startswith("http"):
             self._proxy_server = f"http://{self.host}:{self.port}"
         else:
-            self._proxy_server = f"{self.scheme}://{self.host}:{self.port}"
+            # Chrome has no ``socks5h``/``socks`` URI scheme: it gets socks5.
+            self._proxy_server = f"socks5://{self.host}:{self.port}"
 
     @property
     def proxy_server(self) -> str:

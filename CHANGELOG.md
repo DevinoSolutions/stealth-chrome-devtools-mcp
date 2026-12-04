@@ -2,13 +2,14 @@
 
 ## Unreleased
 
-### A proxy scheme is checked at spawn, not per connection (T-23747)
+### A proxy scheme is checked at the tool call, not per connection (T-23747)
 
-`spawn_browser(proxy=...)` used to accept any scheme (`ftp://`, `bogus://`). With credentials, an unknown scheme failed on the first request, and `socks4://` with credentials failed on every connection, because the local forwarder that carries credentials speaks SOCKS5 only. Both now raise a tool error at spawn.
+`spawn_browser(proxy=...)` used to accept any scheme (`ftp://`, `bogus://`). With credentials, an unknown scheme failed on the first request, and `socks4://` with credentials failed on every connection, because the local forwarder that carries credentials speaks SOCKS5 only. Both are now refused at the tool call.
 
-- **Accepted:** `http://`, `https://`, `socks4://`, `socks5://`, `socks5h://` (and a bare `host:port`, which is `http://`). Anything else is refused with the scheme named and the accepted list.
-- **`socks4://` without credentials still works** (Chrome speaks it itself). `socks4://user:pass@host:port` is refused: use `socks5://`.
-- **A refused proxy is a tool error**, not a plain exception, and no proxy message (including the existing missing-port and half-credential ones, which echoed the whole URL) carries the username or password.
+- **Accepted:** `http://`, `https://`, `socks4://` (without credentials), `socks5://`, `socks://` and `socks5h://`; a bare `host:port` is `http://`. `socks://` and `socks5h://` reach Chrome as `socks5://` (Chrome has no `socks5h` scheme, and its `socks` is SOCKS5), both direct and through the credential forwarder.
+- **Refused:** `socks4a://` and any other scheme: `Unsupported proxy scheme bogus:// - accepted schemes are http://, https://, socks4://, socks5://, socks://, socks5h://`. `socks4://user:pass@host:port`: `socks4:// proxy with a username and password is not supported: the local forwarder that carries credentials speaks SOCKS5 only. Use socks5:// for an authenticated SOCKS proxy, or socks4:// without credentials`. A URL with an `@` past the host part (`http://user:pw/x@host:80`, which used to turn the username and password into a host and port) is refused too.
+- **A bad proxy is a caller error** (`CallerError`), raised before any profile clone is created and without the spawn failure hint.
+- **Error text no longer contains the proxy's credentials**; the missing-port and half-credential messages used to echo the whole URL.
 
 ## 2.1.72
 

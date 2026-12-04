@@ -113,12 +113,7 @@ class BrowserOptions(BaseModel):
     user_agent: str | None = Field(default=None, description="Custom user agent string")
     viewport_width: int = Field(default=1920, description="Viewport width in pixels")
     viewport_height: int = Field(default=1080, description="Viewport height in pixels")
-    proxy: str | None = Field(
-        default=None,
-        description=(
-            "Proxy server URL: http, https, socks4 (no credentials), socks5 or socks5h"
-        ),
-    )
+    proxy: str | None = Field(default=None, description="Proxy server URL")
     browser_args: list[str] = Field(
         default_factory=list, description="Additional browser launch arguments"
     )

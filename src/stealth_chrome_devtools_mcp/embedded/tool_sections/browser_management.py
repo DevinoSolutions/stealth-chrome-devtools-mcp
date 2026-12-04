@@ -43,13 +43,12 @@ from stealth_chrome_devtools_mcp.embedded import (
     tool_errors,
 )
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as rt
-from stealth_chrome_devtools_mcp.embedded.models import (
-    BrowserOptions,
-)
+from stealth_chrome_devtools_mcp.embedded.models import BrowserOptions
 from stealth_chrome_devtools_mcp.embedded.platform_utils import (
     is_running_as_root,
     is_running_in_container,
 )
+from stealth_chrome_devtools_mcp.embedded.proxy_utils import require_valid_proxy
 from stealth_chrome_devtools_mcp.embedded.tool_errors import (
     ToolError,
     _require_landing_ok,
@@ -101,7 +100,7 @@ async def spawn_browser(
             larger than that desktop lands smaller.
         viewport_height (int): Requested browser WINDOW height in pixels, same
             best-effort clamping as viewport_width.
-        proxy (Optional[str]): Proxy server URL.
+        proxy (Optional[str]): Proxy server URL. Schemes: http, https, socks4 (not with credentials), socks5, socks, socks5h; a bare host:port is http.
         browser_args (List[str]): Additional browser launch args. While a login vault exists only --window-size, --window-position, --start-maximized, --lang, --accept-lang, --user-agent, --disable-blink-features=AutomationControlled (that one value) and http(s) start pages are accepted (the other feature-list switches --disable-features, --enable-features and --enable-blink-features are not); any other switch is refused (`stealthy login destroy` removes the vault).
         timezone_id (Optional[str]): IANA timezone ID applied via CDP timezone override.
         idle_timeout_seconds (Optional[int]): Idle timeout override in seconds for automatic instance cleanup.
@@ -308,6 +307,7 @@ async def spawn_browser(
             "or pass headless=True; `stealth-chrome-devtools doctor` lists the contexts."
         )
 
+    require_valid_proxy(proxy)  # caller input: refuse before any clone (T-23747)
     # Outside the try: the handler READS `held` (why a re-attach was not taken).
     held = rt.browser_reattach.Held()
     gate = await rt.browser_reattach.directory_gate.hold(user_data_dir)  # F-961
