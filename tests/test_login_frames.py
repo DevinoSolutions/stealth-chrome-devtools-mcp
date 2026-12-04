@@ -186,6 +186,7 @@ def _quick(monkeypatch, site):
     site.collected.clear()
     site.frame_delay, site.form_delay, site.action = 800, 1200, "/collect"
     login_flow._LABEL.set("newegg")
+    login_flow._SITE.set("")
 
     def allowed(url, hosts):
         parts = urllib.parse.urlsplit(url)

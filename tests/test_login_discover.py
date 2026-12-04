@@ -412,6 +412,7 @@ async def test_a_redirect_to_a_host_nobody_recorded_is_refused_and_names_the_com
     accounts = "https://accounts.amazon.ca/signin"
     site = web({accounts: {"state": USERNAME_STEP}}, {HOME: accounts})
     login_flow._LABEL.set("amazon")
+    login_flow._SITE.set("amazon.ca")
     hosts = vault_site.hosts_of(site_entry())
     outcome, detail = gave_up(await find(site_entry(), hosts))
     assert outcome == "needs_user"
@@ -455,6 +456,7 @@ async def test_a_sign_in_link_to_an_unrecorded_host_of_the_site_is_a_refusal_too
         {HOME: {"links": [anchor("Sign in", "https://accounts.amazon.ca/signin")]}}
     )
     login_flow._LABEL.set("amazon")
+    login_flow._SITE.set("amazon.ca")
     outcome, detail = gave_up(await find(site_entry()))
     assert outcome == "needs_user"
     assert "accounts.amazon.ca, which this login does not allow" in detail
@@ -937,7 +939,9 @@ async def test_a_login_that_lands_on_an_unrecorded_host_says_which_and_what_to_r
     from stealth_chrome_devtools_mcp.embedded import login_frames
 
     async def sealed(_tab, _entry):
-        return login_frames.not_allowed("amazon", HOSTS, "accounts.amazon.ca")
+        return login_frames.not_allowed(
+            "amazon", HOSTS, "accounts.amazon.ca", "amazon.ca"
+        )
 
     monkeypatch.setattr(login_flow, "_sealed_login", sealed)
     result = await login_flow.run(_Manager(), "inst-1", "amazon", "agent")
@@ -1438,6 +1442,7 @@ async def test_a_login_with_only_the_site_and_www_recorded_does_not_follow_that_
         }
     )
     login_flow._LABEL.set("amazon")
+    login_flow._SITE.set("amazon.ca")
     outcome, detail = gave_up(await find(site_entry()))
     assert outcome == "needs_user"
     assert "accounts.amazon.ca, which this login does not allow" in detail
