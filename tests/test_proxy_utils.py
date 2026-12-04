@@ -263,14 +263,34 @@ class TestBadProxyAtTheToolCall:
         assert not fbm.spawn_calls
         assert "sekret" not in str(error)
         assert "Failed to spawn browser" not in str(error)
+        # `from None`: one link, nothing hidden behind it.
+        assert error.__cause__ is None and error.__suppress_context__
         chain = observability._exception_chain(error)
-        # Expected noise (dropped, not a Sentry issue). The class a CallerError
-        # earns is the ToolError rule's; either named class is a drop.
+        # Expected noise (not a Sentry issue): a bare CallerError matches the
+        # ERROR_CONVENTION row first (expected_events RULES).
         assert (
             expected_events.classify(
                 {},
                 chain=chain,
                 error_base=observability._expected_error_base(),
             )
-            is not None
+            == expected_events.ERROR_CONVENTION
         )
+
+    async def test_a_bad_proxy_outranks_the_no_display_guard(
+        self, call_tool, patched_server, monkeypatch
+    ):
+        # The caller's own input is refused before a fact about THIS host.
+        from stealth_chrome_devtools_mcp.embedded import desktop_launch
+        from stealth_chrome_devtools_mcp.embedded.tool_errors import CallerError
+
+        monkeypatch.setattr(desktop_launch, "can_deliver_headed_window", lambda: False)
+        from fakes import FakeBrowserManager
+
+        srv = patched_server(
+            browser_manager=FakeBrowserManager(
+                spawn_instance=None, spawn_diagnostics={}
+            )
+        )
+        with pytest.raises(CallerError, match="Unsupported proxy scheme"):
+            await call_tool(srv, "spawn_browser", headless=False, proxy="bogus://h:1")
