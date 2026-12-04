@@ -628,3 +628,36 @@ def test_a_host_the_entry_cannot_store_is_dropped_before_any_secret_is_asked_for
         "1 host name(s) cannot be recorded for shop.example; not recorded" in term.out
     )
     assert decrypted()["shop"]["hosts"] == ["shop.example", "www.shop.example"]
+
+
+def test_add_prints_the_hosts_before_the_prompts_and_where_it_may_be_typed_after_the_write(
+    term, fleet, monkeypatch
+):
+    """T-23723 round 3: the docs say this order, so the test does. The hosts line comes
+    before the secret is asked for; ``it may be typed on ... only`` is part of what is
+    printed after the entry is written, never before."""
+    from stealth_chrome_devtools_mcp import cli_login_site
+
+    unlocked_vault()
+    seen: list[str] = []
+    real_ask = cli_login_site._ask_user
+    monkeypatch.setattr(
+        cli_login_site,
+        "_ask_user",
+        lambda a: (seen.append(term.capsys.readouterr().out), real_ask(a))[1],
+    )
+
+    async def answer(_backend, _site):
+        return cli_login_pin.Walked(["shop.example", "www.shop.example"], "", [])
+
+    monkeypatch.setattr(cli_login_pin, "walk", REAL_WALK)
+    monkeypatch.setattr(cli_login_pin, "_walk", answer)
+    assert (
+        term.run("add", "shop.example", hidden=[PASSWORD, PASSWORD], typed=[USER]) == 0
+    )
+    [before_prompt] = seen
+    assert "sign-in hosts of shop.example" in before_prompt
+    assert "it may be typed on" not in before_prompt
+    assert "added" not in before_prompt
+    out = before_prompt + term.out
+    assert out.index("added shop") < out.index("it may be typed on")

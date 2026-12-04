@@ -87,17 +87,28 @@ async def _form_hosts(
 
 
 def _unfound(site: str, found: login_discover.Blocked | str) -> Walked:
-    """The answer for a walk that reached no form. The browser is a copy of the
-    signed-in profile, so a site the person is already signed in to may show none."""
+    """The answer for a walk that reached no form, with the one explanation that fits
+    its reason. The browser is a copy of the signed-in profile, so when the site's own
+    pages offered no form, link or button, that may be because it is already signed in
+    to the site. A page that went to another domain's host is that host's sign-in,
+    which only a login with a sign-in page (``--login-url``) can type on; the other
+    reasons (a timeout, a link that did not load) get none."""
     if isinstance(found, login_discover.Blocked):
         why = f"its sign-in is on {found.host}, which cannot be used (https only)"
+    elif found == login_discover.NO_FORM:
+        why = (
+            f"no sign-in form was found ({found}); this can be because the browser "
+            f"used to look is already signed in to {site}, which then shows no "
+            "sign-in form"
+        )
+    elif found.endswith(login_discover.OUTSIDE):
+        why = (
+            f"{found}; {site} signs in on another domain's host, so a login for it "
+            "needs its sign-in page given with `--login-url https://...`"
+        )
     else:
         why = f"no sign-in form was found ({found})"
-    return {
-        "found": False,
-        "reason": f"{why}; this can be because the browser used to look is already "
-        f"signed in to {site}, which then shows no sign-in form",
-    }
+    return {"found": False, "reason": why}
 
 
 async def _walk(tab: Tab, site: str) -> Walked:

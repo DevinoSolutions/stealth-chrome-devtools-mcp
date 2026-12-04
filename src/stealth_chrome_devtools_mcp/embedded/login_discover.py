@@ -67,6 +67,11 @@ POLL_S = 0.4
 #: fallback of one that has: it runs after that URL had its own wait, so it gets less.
 #: ``login_flow`` keeps each of them plus a two-step typing inside its login budget.
 SITE_BUDGET_S = 45.0
+#: Why a walk reached no form, when the site's own pages offered none, and the end of
+#: the sentence for a page that went to another domain's host (``login_pin`` tells the
+#: two apart from the others by these).
+NO_FORM = "no sign-in form, link or button was found"
+OUTSIDE = "a host outside the site"
 FALLBACK_BUDGET_S = 25.0
 #: :func:`signed_in`: how long the home page is given, and for how long of that it
 #: must show no form and no sign-in offer.
@@ -205,10 +210,10 @@ async def _page(
         url, _loader = await ops.main()
         ops.land(url)
         if not ops.allowed(url):
-            host = _held(ops, url)
-            return (
-                Blocked(host) if host else "the page moved to a host outside the site"
-            )
+            if host := _held(ops, url):
+                return Blocked(host)
+            named = login_trace.page_text(vault_site.https_host(url) or "", 60)
+            return f"the page moved to {named + ', ' if named else ''}{OUTSIDE}"
         state = await login_form.probe(ops.tab)
         login_trace.fields(state)
         if weak is not None and weak.url != url:
@@ -232,7 +237,7 @@ async def _page(
             if kind == "weak":
                 weak = Found(state, url, url)
         if time.monotonic() >= deadline:
-            return weak or blocked or "no sign-in form, link or button was found"
+            return weak or blocked or NO_FORM
         await asyncio.sleep(POLL_S)
 
 
