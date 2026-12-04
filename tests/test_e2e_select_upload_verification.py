@@ -425,6 +425,7 @@ async def test_a_multiple_input_takes_both_and_says_what_it_holds(
             "attached": 2,
             "multiple": True,
             "total_bytes": 3,
+            "replaced": False,
         }
         assert await _file_count(iid, "#file-multi") == 2
     finally:

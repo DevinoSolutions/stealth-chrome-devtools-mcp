@@ -263,6 +263,15 @@ class _ApplyTab:
     async def _call(self, request: dict[str, Any]) -> dict[str, Any]:
         owner, params = self._owner, request.get("params", {})
         owner.read_gestures.append(params.get("userGesture"))
+        if params.get("objectId") is None and params.get("executionContextId"):
+            # A script that needs no node (``page_natives.run_in_world``): sent
+            # to the world, answered by the page, with no wrapper around it.
+            answer = await owner.apply(params["functionDeclaration"])
+            return {
+                "result": {"type": "undefined"}
+                if answer is None
+                else {"type": "object", "value": answer}
+            }
         if params.get("objectId") is None:
             # What Chrome answers a call that names no object: only a defect of
             # the product sends one.
@@ -1256,7 +1265,12 @@ class FakeFileInput(AppliesOverCdp):
         self.files = names if self.multiple else names[:1]
         if self.armed and not self.disconnected:
             self.observed.append(
-                {"type": "input", "inside": True, "files": len(self.files)}
+                {
+                    "type": "input",
+                    "inside": True,
+                    "files": len(self.files),
+                    "multiple": self.multiple,
+                }
             )
 
     async def apply(self, js_function: str, *args: Any, **kwargs: Any) -> Any:

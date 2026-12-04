@@ -397,3 +397,27 @@ async def test_upload_file_leaves_no_listener_on_the_window(
         assert await real(held[0]) == [], "a listener was left behind"
     finally:
         await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_upload_file_does_not_report_the_requested_count_for_a_replaced_input(
+    fixture_app_server, tmp_empty_root, tmp_path_factory
+):
+    """Two files to ``#f5`` (no ``multiple``), whose change handler replaces it:
+    Chrome keeps one, the page heard one change, and the tool says so. RED for a
+    replaced branch that answers the request (``attached: 2``)."""
+    folder = tmp_path_factory.mktemp("uploads")
+    paths = []
+    for name in ("one.txt", "two.txt"):
+        (folder / name).write_bytes(b"x")
+        paths.append(str(folder / name))
+    iid = await _rerender_session(fixture_app_server)
+    try:
+        with pytest.raises(Exception, match="holds 1") as caught:
+            await get_fn("upload_file")(
+                instance_id=iid, selector="#f5", file_paths=paths
+            )
+
+        assert "no `multiple` attribute" in str(caught.value), str(caught.value)
+        assert (await _heard(iid))["f5"] == 1
+    finally:
+        await get_fn("close_instance")(instance_id=iid)

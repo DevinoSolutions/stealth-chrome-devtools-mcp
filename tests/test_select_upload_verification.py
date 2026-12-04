@@ -521,6 +521,7 @@ async def test_a_successful_upload_answers_what_the_input_holds(tmp_path):
         "attached": 2,
         "multiple": True,
         "total_bytes": len("a.txt") + len("bb.txt"),
+        "replaced": False,
     }
 
 

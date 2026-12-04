@@ -25,7 +25,7 @@ from stealth_chrome_devtools_mcp.embedded.element_resolution import (
     node_is_visible,
     read_current,
     refresh_element,
-    require_connected,
+    require_connected_or,
     resolve_by_text,
     resolve_element,
     resolve_elements,
@@ -722,12 +722,11 @@ class DOMHandler:
                 raise ElementDisconnected(f"'{selector}' is gone from its document")
             try:
                 return await DOMHandler._state_of(element)
-            except ElementBoxError:
-                # No box: a node the page replaced since (a departure, read on
-                # its successor), or one whose layout lags its insertion (measured
-                # under churn: connected, one client rect, the same read works a
-                # moment later), or one that renders nothing (it fails again).
-                await require_connected(element)
+            except ElementBoxError as no_box:
+                # Replaced since (read on its successor), or layout lagging its
+                # insertion (measured under churn: the same read works a moment
+                # later), or rendering nothing (it fails again).
+                await require_connected_or(element, no_box)
                 return await DOMHandler._state_of(element)
 
         try:

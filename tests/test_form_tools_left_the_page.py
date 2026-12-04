@@ -345,7 +345,7 @@ async def test_upload_file_answers_for_an_input_the_page_replaced_after_taking_t
     assert len(removed.sent) == 1 and fresh.sent == [], "sent once, never repeated"
     assert tab.resolutions == 1
     assert result["attached"] == 1 and result["replaced"] is True
-    assert result["multiple"] is None and result["total_bytes"] is None
+    assert result["multiple"] is False and result["total_bytes"] is None
     assert (removed.armed_count, removed.read_count) == (1, 1), "probe disposed"
 
 
@@ -405,6 +405,7 @@ async def test_upload_file_does_not_attach_to_an_input_the_page_removed(a_file):
     assert removed.sent == [], "nothing is sent to a node that left the document"
     assert len(fresh.sent) == 1 and fresh.files == ["avatar.png"]
     assert tab.resolutions == 2 and result["attached"] == 1
+    assert result["replaced"] is False and result["total_bytes"] == len("avatar.png")
 
 
 async def test_upload_file_gives_up_after_the_bound_and_says_nothing_was_attached(
@@ -531,3 +532,94 @@ async def test_get_element_state_reads_an_element_whose_layout_lags_its_insertio
 
     assert tab.resolutions == 1
     assert state["attributes"] == {"id": "fresh"}
+
+
+async def test_upload_file_does_not_report_the_requested_count_for_a_replaced_input(
+    tmp_path,
+):
+    """Two files to an input without ``multiple`` that the page then replaces:
+    Chrome kept ONE, and the answer is what the input held when the page heard
+    it, never what was asked. The truthful error keeps its ``multiple`` hint.
+    RED against a replaced branch that answers the request: ``attached: 2``."""
+    paths = []
+    for name in ("one.txt", "two.txt"):
+        (tmp_path / name).write_bytes(b"x")
+        paths.append(str(tmp_path / name))
+    removed = _RemovedOnSend()
+    tab = _Rerendering(removed, FakeFileInput())
+
+    with pytest.raises(ToolError) as caught:
+        await _bounded(DOMHandler.upload_file(tab, SELECTOR, paths))
+
+    assert "sent 2 file(s)" in str(caught.value) and "holds 1" in str(caught.value)
+    assert "no `multiple` attribute" in str(caught.value), str(caught.value)
+
+
+class _ProbeReadFails(FakeFileInput):
+    """The first READ of the probe fails (a departure, or a cancellation); the
+    frame-world disposal that follows is answered."""
+
+    def __init__(self, failure, **kwargs):
+        super().__init__(**kwargs)
+        self.failure = failure
+        self.probe_reads_through_the_node = 0
+
+    async def apply(self, js_function, *args, **kwargs):
+        if (
+            "stealth.click.probe" in js_function
+            and "addEventListener" not in js_function
+        ):
+            self.probe_reads_through_the_node += 1
+            if self.probe_reads_through_the_node == 1:
+                raise self.failure
+        return await super().apply(js_function, *args, **kwargs)
+
+
+async def test_upload_file_leaves_no_probe_when_its_read_finds_the_node_dropped(a_file):
+    """The read of the probe is refused (Chrome no longer holds the node): the
+    probe is disposed through the frame's world, and the answer is the
+    ``FileList``'s."""
+    dropped = _ProbeReadFails(left_the_document())
+    tab = _Rerendering(dropped)
+
+    result = await _bounded(DOMHandler.upload_file(tab, SELECTOR, [a_file]))
+
+    assert result["attached"] == 1
+    assert dropped.armed is None, "a probe was left armed on the window"
+
+
+async def test_upload_file_leaves_no_probe_when_cancelled_during_its_read(a_file):
+    cancelled = _ProbeReadFails(asyncio.CancelledError())
+    tab = _Rerendering(cancelled)
+
+    with pytest.raises(asyncio.CancelledError):
+        await _bounded(DOMHandler.upload_file(tab, SELECTOR, [a_file]))
+
+    assert cancelled.armed is None, "a probe was left armed on the window"
+
+
+async def test_get_element_state_keeps_its_box_error_when_the_connectivity_read_fails():
+    """Only a DEPARTURE replaces the box error: a connectivity read that itself
+    fails must not become the answer."""
+
+    class _Unreadable(FakeClickTarget):
+        async def get_position(self):
+            raise ElementBoxError("no layout box")
+
+        asked = 0
+
+        async def apply(self, js_function, *args, **kwargs):
+            if "isConnected" in js_function:
+                # the refresh's read answers; the one after the box error fails
+                type(self).asked += 1
+                if type(self).asked > 1:
+                    raise AssertionError("the page could not answer")
+            return await super().apply(js_function, *args, **kwargs)
+
+    tab = _Rerendering(_Unreadable(tag="li", element_id="x"))
+
+    with pytest.raises(ToolError) as caught:
+        await _bounded(DOMHandler.get_element_state(tab, SELECTOR))
+
+    assert "no layout box" in str(caught.value), str(caught.value)
+    assert tab.resolutions == 1
