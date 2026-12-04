@@ -4,7 +4,7 @@
 
 ### A client leaving no longer reports "Error in standalone SSE writer" to Sentry (T-23931)
 
-When a client's session ended (the stdio proxy exiting, the idle timeout), the MCP SDK logged `Error in standalone SSE writer` at ERROR with an `anyio.ClosedResourceError` because the stream it was writing had just been closed. Nothing had failed, but each one became a Sentry event (about 1,650 on 2.1.68 to 2.1.70). That one record, matched by logger, message and exception type, is no longer sent; it stays in the backend's own log, and every other error from the same logger still is.
+When a client's session ended (a client's DELETE such as the stdio proxy exiting, or the backend shutting down), the MCP SDK logged `Error in standalone SSE writer` at ERROR with an `anyio.ClosedResourceError` because the stream it was writing had just been closed. Nothing had failed, but each one became a Sentry event (about 1,650 on 2.1.68 to 2.1.70). That one record, matched by logger, message and exception type, is no longer sent; it stays in the backend's own log, and every other error from the same logger still is.
 
 ### A proxy scheme is checked at the tool call, not per connection (T-23747)
 
