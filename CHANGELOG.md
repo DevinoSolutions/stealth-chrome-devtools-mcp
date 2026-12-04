@@ -6,6 +6,13 @@
 
 When a client's session ended (a client's DELETE such as the stdio proxy exiting, or the backend shutting down), the MCP SDK logged `Error in standalone SSE writer` at ERROR with an `anyio.ClosedResourceError` because the stream it was writing had just been closed. Nothing had failed, but each one became a Sentry event (about 1,650 on 2.1.68 to 2.1.70). That one record, matched by logger, message and exception type, is no longer sent; the SDK still writes it to the backend's stderr as before, and every other error from the same logger still is.
 
+### A disposable clone whose browser no longer answers its DevTools port is closed, not probed and reported for hours (T-23932)
+
+The health loop probes every disposable clone. A clone whose DevTools port refused the connection was probed every 120 seconds with `ConnectionRefusedError at connect` and re-reported as `FrozenCloneError ... still unresponsive` every 30 minutes with no end, while the backend kept listing it and never removed it: Sentry issue STEALTH-CHROME-DEVTOOLS-MCP-GA shows clones at 1544 minutes and 695 rounds on 2.1.68 (Chrome does not close its DevTools port while it runs).
+
+- **A disposable clone is now closed** (the same way the `close_instance` tool closes it, which also removes its clone directory) in either of two cases, each over probes that ALL had their connection refused: at least 3 probed rounds, once its recorded pid is no longer running or is no longer the process that was started; or at least 3 probed rounds whose first and latest are 20 minutes or more apart, whatever its recorded pid says, but only if the backend's own connection to that browser also fails (a browser it can still talk to stays open). Time in which no probe ran counts toward the 20 minutes. It is then not probed or reported again. A pass, or any failure that is not that exact refusal (a connect timeout, another connect error), restarts the count.
+- **Unchanged:** a clone that times out (frozen, port open) keeps the capture and the repeating `still unresponsive` line; a pid that cannot be asked about is not treated as gone. A named session, `default`, `fleet`, a clone with a legacy pid record and one with no record are never closed by this.
+
 ## 2.1.73
 
 ### A proxy scheme is checked at the tool call, not per connection (T-23747)

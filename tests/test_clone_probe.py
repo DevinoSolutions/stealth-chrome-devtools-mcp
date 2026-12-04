@@ -1039,7 +1039,10 @@ class TestAGoneBrowserIsClosedNotProbedForever:
 
         rig.own = hangs
 
-        await _live_rounds(rig, rig.probe(), 14)
+        # the witness is bounded by ANSWER_SECONDS: if that bound is lost this must
+        # fail here, quickly, and not hang the run
+        async with asyncio.timeout(5):
+            await _live_rounds(rig, rig.probe(), 14)
 
         assert rig.closed == []  # hung is not dead
 
@@ -1236,6 +1239,7 @@ class TestAGoneBrowserIsClosedNotProbedForever:
         rig = _Rig()
         rig.add(_browser())
         rig.failure = REFUSED
+        rig.own_answers = False  # so the clock alone decides, not the witness
         mine = _this_process()
         _recorded(monkeypatch, mine["pid"], started=mine["started"])
         rig.misses[CLONE] = [True] * 9 + [False] + [True] * 9
