@@ -16,7 +16,7 @@ from fastmcp import FastMCP
 from starlette.middleware import Middleware
 from starlette.testclient import TestClient
 
-from stealth_chrome_devtools_mcp import cli_login, cli_login_fleet
+from stealth_chrome_devtools_mcp import cli_login, cli_login_fleet, cli_login_pin
 from stealth_chrome_devtools_mcp.embedded import (
     backend_token,
     vault_crypto,
@@ -32,6 +32,8 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 PASSWORD = "Sh0p-Pa55w0rd-marker"
 USER = "shopper@example.com"
 NOTE = "vault is unlocked, no passphrase needed"
+NO_BROWSER = "no browser opens in this test"
+LOOKING = "looking at how shop.example signs in (a browser opens; nothing is typed)"
 
 
 @pytest.fixture(autouse=True)
@@ -74,6 +76,9 @@ class Fleet:
         self.add_reply: tuple[int, dict] | None = None  # scripted answer to an add
         self.before_add = None  # called just before an add is sent
         self.lost_reply = None  # "wrote": the add lands, the answer is lost
+        self.walked: object = NO_BROWSER  # what the walk to the sign-in form finds
+        self.walks: list[str] = []  # the sites it was asked to walk to
+        monkeypatch.setattr(cli_login_pin, "walk", self.walk)
         monkeypatch.setattr(
             cli_login, "_census", lambda: ([dict(e) for e in self.entries], [])
         )
@@ -98,6 +103,10 @@ class Fleet:
                 )
         reply = self.client.request(method, path, json=body, headers=AUTH)
         return cli_login._Answer(entry["port"], entry, reply)
+
+    def walk(self, _backend, site):
+        self.walks.append(site)
+        return self.walked
 
     def adds(self) -> list[int]:
         """The ports an add was sent to."""
@@ -164,7 +173,8 @@ def test_an_unlocked_backend_of_this_build_takes_the_add_without_the_passphrase(
     unlocked_vault()
     assert add(term) == 0, term.err
     assert not asked_passphrase(term)
-    assert term.out == f"{NOTE}\nadded shop (shop.example)\n"
+    assert term.out.startswith(f"{NOTE}\n{LOOKING}\n")
+    assert "added shop (shop.example)\n" in term.out
     assert fleet.adds() == [1]
     stored = decrypted()  # opened with the PASSPHRASE: the file is an ordinary vault
     assert stored["shop"]["password"] == PASSWORD
@@ -335,8 +345,9 @@ def test_a_label_made_from_the_site_that_is_taken_is_asked_for_again_once(term, 
     )  # fmt: skip
     assert code == 0, term.err
     assert "a login named 'shop' already exists" in term.out
-    assert term.out.endswith("added shop-two (shop.example)\n")
+    assert "added shop-two (shop.example)\n" in term.out
     assert fleet.adds() == [1, 1]
+    assert fleet.walks == ["shop.example"]  # asked once: the retry does not walk again
     assert len(term.prompts) == 2  # the password was typed once, not again
     assert decrypted()["shop-two"]["password"] == PASSWORD
     assert decrypted()["shop"]["password"] == password_entry()["password"]
@@ -512,3 +523,70 @@ def test_a_backend_that_names_this_vault_is_taken_and_one_that_names_another_is_
     assert cli_login_fleet.unlocked_backend() is None
     fleet.status[1] = {"unlocked": True, "exists": True}  # an older backend
     assert cli_login_fleet.unlocked_backend() is None
+
+
+# ------------------------------------------------- T-23723: the hosts a person is shown
+
+
+def test_the_walk_is_made_before_any_secret_is_asked_for_and_its_hosts_are_stored(
+    term, fleet
+):
+    unlocked_vault()
+    fleet.walked = cli_login_pin.Walked(
+        ["shop.example", "www.shop.example", "accounts.shop.example"],
+        "accounts.shop.example",
+        [],
+    )
+    code = term.run("add", "shop.example", hidden=[PASSWORD, PASSWORD], typed=[USER])
+    assert code == 0, term.err
+    shown = term.out.splitlines()
+    assert shown[:2] == [NOTE, LOOKING]
+    assert shown[2] == (
+        "sign-in hosts of shop.example: shop.example, www.shop.example, "
+        "accounts.shop.example (its form is on accounts.shop.example)"
+    )
+    assert "accounts.shop.example is not shop.example or www.shop.example" in term.out
+    assert "https://accounts.shop.example/ only" in term.out
+    assert fleet.walks == ["shop.example"]
+    assert decrypted()["shop"]["hosts"] == [
+        "shop.example",
+        "www.shop.example",
+        "accounts.shop.example",
+    ]
+
+
+def test_a_walk_that_found_nothing_stores_the_site_and_www_and_names_the_commands(
+    term, fleet
+):
+    unlocked_vault()
+    fleet.walked = "no sign-in form was found (the page had no sign-in link)"
+    assert add(term) == 0, term.err
+    assert "could not be looked at: no sign-in form was found" in term.out
+    assert decrypted()["shop"]["hosts"] == ["shop.example", "www.shop.example"]
+    assert "`stealthy login pin shop`" in term.out
+    assert "`stealthy login edit shop --host HOST`" in term.out
+
+
+def test_a_login_with_a_sign_in_page_is_not_walked(term, fleet):
+    unlocked_vault()
+    url = "https://accounts.shop.example/in"
+    assert add(term, "--login-url", url) == 0, term.err
+    assert fleet.walks == []
+    assert decrypted()["shop"]["hosts"] == ["accounts.shop.example"]
+
+
+def test_the_add_route_refuses_a_recorded_host_of_another_site(term, fleet):
+    """The passphrase-less route is add-only AND may only record hosts of the site."""
+    unlocked_vault()
+    body = {
+        "label": "shop",
+        "entry": {
+            "kind": "password", "site": "shop.example", "username": USER,
+            "password": PASSWORD, "show_username": False,
+            "hosts": ["shop.example", "evil.example"],
+        },
+    }  # fmt: skip
+    reply = fleet.client.post(vault_routes.ADD_PATH, json=body, headers=AUTH)
+    assert reply.status_code == 400
+    assert "evil.example" not in reply.text
+    assert set(decrypted()) == {"work"}

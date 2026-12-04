@@ -10,10 +10,16 @@ question first, the site or the sign-in page, read as the first word would be. W
 then asked for is the vault passphrase FIRST (a wrong one stops the command before
 anything else is typed), then the username, then the password. A login given a site
 and no sign-in URL stores no ``login_url``: the backend finds the form itself, and the
-password may be typed on that site and its ``www.`` only (plus a host a redirect from
-there reaches inside the site). There is no question about a sign-in page or about
-another login: ``--login-url`` gives the page and ``--via`` is the ONE way to a login
-that signs in through another.
+password may be typed on the site, its ``www.`` and the ``hosts`` recorded in the entry,
+and on no other host. **The hosts are recorded here, with a person at the terminal**
+(T-23723): when a backend of this release holds the vault unlocked, ``add`` has it walk
+to the site's sign-in form BEFORE the username and password are asked for (nothing is
+typed on that walk, ``cli_login_pin``), prints the hosts the sign-in used and writes
+them into the entry. A walk that finds nothing, or no backend to make it, leaves the
+entry with the site and ``www.`` and says so, with the commands that record more
+(``stealthy login pin``, ``stealthy login edit LABEL --host``). There is no question
+about a sign-in page or about another login: ``--login-url`` gives the page and
+``--via`` is the ONE way to a login that signs in through another.
 
 **No passphrase while the vault is unlocked.** At a terminal, when a backend of THIS
 release says a vault exists and holds the key, a NEW login (never ``--via``, never with
@@ -83,9 +89,13 @@ def _resolve(args: argparse.Namespace) -> None:
     args.site = args.site or target.site
     args.login_url = args.login_url or target.login_url
     args.site_only = not (args.login_url or args.via)
+    args.recorded = None  # the hosts a walk to the sign-in form found, once it has run
     if args.site_only and args.host:
         raise _RefusedError(
-            "--host applies to a login that has a sign-in page (--login-url)", code=2
+            "--host applies to a login that has a sign-in page (--login-url); a login "
+            "that names only its site records its hosts (`stealthy login pin`, "
+            "`stealthy login edit LABEL --host HOST`)",
+            code=2,
         )
     if args.label is None and args.site:
         try:
@@ -131,6 +141,49 @@ def refuse_stray_edit_flags(args: argparse.Namespace, provider: bool) -> None:
     if stray:
         kind = "provider" if provider else "password"
         raise _RefusedError(f"{', '.join(stray)} do not apply to a {kind} login", 2)
+
+
+def hosts_shown(entry: dict[str, object]) -> list[str]:
+    """The hosts a password login may be typed on, for ``login list``: none when its
+    site cannot bound a password (a vault edited by hand)."""
+    from stealth_chrome_devtools_mcp.embedded import vault_site
+
+    try:
+        return vault_site.hosts_of(entry)
+    except (vault_site.SiteError, KeyError):
+        return []
+
+
+def gate_line(entry: dict[str, object]) -> str:
+    """One sentence for a person: where a site-only login may be typed."""
+    from stealth_chrome_devtools_mcp.embedded import vault_site
+
+    return vault_site.gate_text(str(entry["site"]), hosts_shown(entry))
+
+
+def apply_hosts(
+    args: argparse.Namespace, entry: dict[str, object], old_site: object
+) -> None:
+    """``--host``, ``--login-url`` and ``--site`` on ``login edit``, for a login that
+    names only its site (``old_site``: its site before the edit, ``None`` for any other
+    login, which keeps the exact-host rule it always had).
+
+    A page (``--login-url``) makes it a login with a sign-in page, typed on that page's
+    host unless ``--host`` names them. ``--host`` REPLACES what was recorded, and the
+    site and ``www.`` are always allowed as well. A new ``--site`` forgets what was
+    recorded for the old one."""
+    from stealth_chrome_devtools_mcp.embedded import vault_site
+
+    if old_site is None:
+        return
+    if args.login_url:
+        if not args.host:
+            entry["hosts"] = [urllib.parse.urlsplit(args.login_url).hostname]
+        return
+    if args.host or (args.site and args.site != old_site):
+        named = [h.lower() for h in args.host or ()]
+        site = str(entry["site"])
+        entry["hosts"] = list(dict.fromkeys([*vault_site.default_hosts(site), *named]))
 
 
 def apply_home_url(args: argparse.Namespace, entry: dict[str, object]) -> None:
@@ -280,6 +333,7 @@ def _free_label(
 
 def _entry(args: argparse.Namespace) -> dict[str, object]:
     from stealth_chrome_devtools_mcp.cli_login import _password
+    from stealth_chrome_devtools_mcp.embedded import vault_site
 
     if args.via:
         return {
@@ -293,6 +347,8 @@ def _entry(args: argparse.Namespace) -> dict[str, object]:
         host = urllib.parse.urlsplit(args.login_url).hostname
         entry["login_url"] = args.login_url
         entry["hosts"] = [h.lower() for h in args.host] or ([host] if host else [])
+    else:  # the hosts a walk saw its sign-in use, else the two it is always typed on
+        entry["hosts"] = args.recorded or vault_site.default_hosts(args.site)
     if args.home_url:
         entry["home_url"] = args.home_url
     entry.update(
@@ -371,6 +427,26 @@ def _add_with_passphrase(
     cli_login_fleet.refresh(key)
 
 
+def _look(args: argparse.Namespace, backend: dict[str, object]) -> None:
+    """A login that names only its site: have ``backend`` walk to the site's sign-in
+    form (nothing is typed) and show the person the hosts it used, before any secret
+    is asked for. What it found goes into the entry; when it found nothing the entry
+    keeps the site and ``www.`` and the person is told how to record more."""
+    from stealth_chrome_devtools_mcp import cli_login_pin, cli_style
+
+    if not args.site_only:
+        return
+    print(
+        cli_style.dim(
+            f"looking at how {args.site} signs in (a browser opens; nothing is typed)"
+        )
+    )
+    walked = cli_login_pin.walk(backend, args.site)
+    cli_login_pin.show(args.site, walked)
+    if not isinstance(walked, str):
+        args.recorded = walked.hosts
+
+
 def cmd_add(args: argparse.Namespace) -> int:
     """``stealthy login add``; see the module docstring."""
     from stealth_chrome_devtools_mcp import cli_style
@@ -382,6 +458,7 @@ def cmd_add(args: argparse.Namespace) -> int:
     backend = _unlocked_backend(args)
     if backend is not None:
         print(cli_style.dim(UNLOCKED_NOTE))
+        _look(args, backend)
         _ask_user(args)
         entry = _entry(args)
         if _add_through(args, backend, entry):
@@ -393,9 +470,15 @@ def cmd_add(args: argparse.Namespace) -> int:
 
 
 def _added(args: argparse.Namespace) -> None:
-    from stealth_chrome_devtools_mcp import cli_style
+    from stealth_chrome_devtools_mcp import cli_login_pin, cli_style
+    from stealth_chrome_devtools_mcp.embedded import vault_site
 
     print(
         f"{cli_style.ok('added')} {cli_style.bold(args.label)} "
         + cli_style.dim(f"({args.site})")
     )
+    if args.site_only and args.recorded:
+        print(cli_style.dim(f"  {vault_site.gate_text(args.site, args.recorded)}"))
+    elif args.site_only:  # no walk was made, or it found no form
+        hosts = vault_site.default_hosts(args.site)
+        print(cli_style.dim("  " + cli_login_pin.advice(args.label, args.site, hosts)))

@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING
 from stealth_chrome_devtools_mcp import (
     cli_login_device,
     cli_login_fleet,
+    cli_login_pin,
     cli_login_site,
     cli_login_try,
     cli_login_why,
@@ -140,7 +141,9 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         "`add` asks one question, the site or the sign-in page. "
         "`add amazon.ca` needs only the username and password: the label is the "
         "site's name (amazon), the sign-in form is found on the site, and the "
-        "password is typed only on amazon.ca and its subdomains. `--via` is the "
+        "password is typed only on the hosts its sign-in was seen to use, which "
+        "`add` prints (amazon.ca and www.amazon.ca at least; `stealthy login pin` "
+        "records them later). `--via` is the "
         "one way to a login that signs in through another. While a backend of "
         "this release holds the vault unlocked, a new login is added without the "
         "passphrase (`--ask-passphrase` asks for it anyway)."
@@ -205,7 +208,8 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         "--host",
         action="append",
         default=None,
-        help="replace the allowed hosts (repeat)",
+        help="replace the allowed hosts (repeat); a login that names only its site "
+        "is always typed on the site and www. as well",
     )
     edit.add_argument("--user")
     edit.add_argument("--show-username", action=argparse.BooleanOptionalAction)
@@ -234,9 +238,8 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     )
 
     verb("lock", "drop the key from the running backend")
-    cli_login_device.add_verbs(verb)
-    cli_login_try.add_verbs(verb)
-    cli_login_why.add_verbs(verb)
+    for contributor in (cli_login_device, cli_login_pin, cli_login_try, cli_login_why):
+        contributor.add_verbs(verb)
     status = verb("status", "is there a vault, and is it unlocked")
     status.add_argument(
         "--verbose",
@@ -386,6 +389,7 @@ def _write(header: Document, key: bytes, entries: dict[str, dict[str, object]]) 
     from stealth_chrome_devtools_mcp.embedded import vault_crypto
 
     store = _store()
+    store.upgrade_entries(entries)
     try:
         store.validate(entries)
     except ValueError as exc:
@@ -746,9 +750,8 @@ def _row(label: str, entry: dict[str, object], usernames: bool) -> str:
     if kind == "provider":
         detail = f"via {entry.get('via')}"
     else:
-        hosts = entry.get("hosts")
-        names = [str(host) for host in hosts] if isinstance(hosts, list) else []
-        detail = f"hosts {','.join(names)}" if names else "any page of the site"
+        names = cli_login_site.hosts_shown(entry)
+        detail = f"hosts {','.join(names)}" if names else "no usable host"
         if usernames:
             detail += f"  user {entry.get('username')}"
         detail += f"  home {entry['home_url']}" if entry.get("home_url") else ""
@@ -770,8 +773,6 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_edit(args: argparse.Namespace) -> int:
-    from stealth_chrome_devtools_mcp.embedded import vault_site
-
     _fill(args, {"label": _LABEL})
     header, key, entries = _open()
     entry = entries.get(args.label)
@@ -779,6 +780,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         raise _RefusedError(f"there is no login {args.label!r}")
     provider = entry.get("kind") == "provider"
     cli_login_site.refuse_stray_edit_flags(args, provider)
+    old_site = (
+        entry.get("site") if not provider and entry.get("login_url") is None else None
+    )
     changes = {
         "site": args.site,
         "login_url": args.login_url,
@@ -791,8 +795,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     entry.update(
         {field: value for field, value in changes.items() if value is not None}
     )
-    if args.login_url and "hosts" not in entry:  # a site-only login given a page
-        entry["hosts"] = [urllib.parse.urlsplit(args.login_url).hostname]
+    cli_login_site.apply_hosts(args, entry, old_site)
     cli_login_site.apply_home_url(args, entry)
     if args.password or args.password_stdin:
         entry["password"] = _password(args)
@@ -801,8 +804,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     _write(header, key, entries)
     cli_login_fleet.refresh(key)
     print(f"{cli_style.ok('updated')} {cli_style.bold(args.label)}")
-    if args.site and not provider and entry.get("login_url") is None:
-        print(cli_style.dim(f"{args.label}: {vault_site.gate_text(args.site)}"))
+    if (args.site or args.host) and not provider and entry.get("login_url") is None:
+        print(cli_style.dim(f"{args.label}: {cli_login_site.gate_line(entry)}"))
     return 0
 
 
@@ -962,6 +965,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "audit": _cmd_audit,
     "destroy": _cmd_destroy,
     **cli_login_device.COMMANDS,
+    **cli_login_pin.COMMANDS,
     **cli_login_try.COMMANDS,
     **cli_login_why.COMMANDS,
 }

@@ -13,11 +13,17 @@ passes.
                              "username", "password", "show_username", "frozen"},
                  "<label>": {"kind": "provider", "site", "via", "allow_consent"}}}
 
-A password entry may leave out ``login_url`` and ``hosts`` (T-22231): it then names
-only its ``site``, the backend finds the sign-in form itself, and the password may be
-typed on that site and its subdomains (:mod:`vault_site`). The file format is the
-same; a backend older than that feature still opens the vault and lists such an entry,
-but its ``login`` of it fails with "unexpected" (it reads ``hosts``), and its CLI
+A password entry may leave out ``login_url`` (T-22231): it then names only its
+``site`` and the backend finds the sign-in form itself. Its ``hosts`` (T-23723) are the
+hosts the password may be typed on besides ``site`` and ``www.site``, which are always
+allowed: the ones a person's ``add``, ``login pin`` or ``login edit --host`` recorded,
+and an exact match, never a subdomain by default (:mod:`vault_site`). An entry written
+before that has no ``hosts``; it reads as the site and ``www.site`` alone, and the first
+write of the vault, by the CLI or by the backend (:func:`upgrade_entries`), gives it
+``hosts`` holding exactly those two. **There is no new file format version:** ``v`` is
+the container's (:mod:`vault_crypto`), an entry's keys are optional, and an older
+release still opens and lists an entry that has ``hosts`` but ignores them (its
+``login`` of a site-only entry still lets a subdomain join, as it did) and its CLI
 refuses every write to the vault, naming the entry, until it is upgraded.
 
 **What this module hands out.** Never a password as text: :func:`entry` wraps it
@@ -192,11 +198,12 @@ def _validate_password_entry(label: str, entry: Entry) -> None:
 
 
 def _validate_site_entry(label: str, entry: Entry) -> None:
-    """A password entry with no sign-in URL: its site decides where it is typed."""
-    if "hosts" in entry:
-        raise _fail(label, "hosts apply only to a login that has a login_url")
+    """A password entry with no sign-in URL: its site, and the ``hosts`` a person
+    recorded besides it, decide where it is typed."""
     why = vault_site.site_problem(entry.get("site"))
     if why:
+        raise _fail(label, why)
+    if "hosts" in entry and (why := vault_site.hosts_problem(entry["hosts"])):
         raise _fail(label, why)
 
 
@@ -428,6 +435,28 @@ def _register_passwords(entries: dict[str, Entry]) -> None:
 # ---------------------------------------------------------------- writing
 
 
+def upgrade_entries(entries: dict[str, Entry]) -> int:
+    """Give every site-only password entry that has no ``hosts`` the two it always
+    meant (``site`` and ``www.site``); how many were changed. Run by every write of the
+    vault, the CLI's and the backend's, so an entry written before ``hosts`` were
+    recorded is upgraded by the first write after it and a person can read what it
+    allows (``stealthy login list``). It never widens an entry: those two are what the
+    gate already was, and an entry whose site cannot bound a password is left for
+    :func:`validate` to refuse."""
+    changed = 0
+    for found in entries.values():
+        if (
+            isinstance(found, dict)
+            and found.get("kind") == "password"
+            and found.get("login_url") is None
+            and "hosts" not in found
+            and vault_site.site_problem(found.get("site")) is None
+        ):
+            found["hosts"] = vault_site.default_hosts(str(found["site"]))
+            changed += 1
+    return changed
+
+
 _REWRITE_ATTEMPTS = 5
 
 
@@ -459,6 +488,7 @@ def _rewrite(change: Callable[[dict[str, Entry]], None], gave_up: str) -> None:
             entries = _entries_of(plaintext)
             _register_passwords(entries)
             change(entries)
+            upgrade_entries(entries)  # the entry just added too
             header = vault_crypto.header_of(document)
             try:
                 vault_crypto.write_file(

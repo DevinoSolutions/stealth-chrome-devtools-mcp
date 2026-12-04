@@ -32,7 +32,6 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_cause,
     login_form,
     login_trace,
-    vault_site,
     vault_store,
 )
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
@@ -111,27 +110,34 @@ def command_address(url: str) -> str | None:
     return f"{parts.scheme}://{host}{f':{port}' if port else ''}{path}"
 
 
-def allow_command(label: str, hosts: list[str], top_url: str, host: str) -> str:
+def allow_command(label: str, hosts: list[str], host: str) -> str:
     """The ONE command that lets the login be typed on ``host`` as well as where it
     may be now. ``--host`` REPLACES the allowed hosts, so the current ones are named
-    too; a login with no sign-in page of its own (a site-only one) is given the page
-    it is on. Every piece is checked shell-safe first (:func:`command_address`,
-    :data:`_SAFE_HOST`; a label is a vault label): a page that is not gets the bare
-    command, which a person completes at a terminal."""
+    too (a site-only login's are its site, ``www.`` and what a person recorded). Every
+    piece is checked shell-safe first (:data:`_SAFE_HOST`; a label is a vault label):
+    a page that is not gets the bare command, which a person completes at a
+    terminal."""
     named = f"stealthy login edit {label or 'LABEL'}"
-    if not _SAFE_HOST.fullmatch(host):
-        return named
-    if isinstance(hosts, vault_site.SiteHosts):
-        address = command_address(top_url)
-        if address is None:
-            return named
-        allowed, flags = [_host(top_url), host], f"--login-url {address} "
-    else:
-        allowed, flags = [*hosts, host], ""
+    allowed = [*hosts, host]
     if not all(_SAFE_HOST.fullmatch(name) for name in allowed):
         return named
     names = " ".join(f"--host {name}" for name in dict.fromkeys(allowed))
-    return f"{named} {flags}{names}"
+    return f"{named} {names}"
+
+
+def not_allowed(label: str, hosts: list[str], host: str) -> tuple[str, str]:
+    """The ``needs_user`` outcome of a walk to the sign-in form that met ``host``, a
+    host of the site this login does not allow (:class:`login_discover.Blocked`): which
+    host, where the password may be typed, that nothing was, and the command that
+    allows it."""
+    login_trace.note(gate=f"not visited: the sign-in is on {_shown(host)}")
+    return (
+        "needs_user",
+        f"the sign-in is on {_shown(host)}, which this login does not allow (it may be "
+        f"typed on {', '.join(hosts)} only), so nothing was typed; if that is this "
+        "site's own sign-in host, a person can run "
+        + login_cause.command(allow_command(label, hosts, host)),
+    )
 
 
 def _skipped(what: str, error: Exception) -> None:
@@ -167,7 +173,7 @@ async def framed_elsewhere(
     host = _host(frame_url)
     if gate.allowed(frame_url, gate.hosts) or not gate.allowed(frame_url, [host]):
         return None
-    command = allow_command(gate.label, gate.hosts, top_url, host)
+    command = allow_command(gate.label, gate.hosts, host)
     login_trace.note(gate=f"not typed: the form is in a frame on {_shown(host)}")
     return (
         "needs_user",
@@ -192,10 +198,10 @@ async def type_gate(tab: Tab, gate: Gate, kind: str, frame_id: str | None) -> st
     checks = [("the form's frame", frame_url), ("the page around it", top_url)]
     for what, url in checks:
         if not gate.allowed(url, gate.hosts):
-            return _refused(gate, what, url, top_url)
+            return _refused(gate, what, url)
     action = await login_form.form_action(tab, kind, frame_id)
     if action is not None and not gate.allowed(action, gate.hosts):
-        return _refused(gate, "the form's action", action, top_url)
+        return _refused(gate, "the form's action", action)
     login_trace.note(
         gate="typing allowed",
         hosts={"page": _shown(_host(top_url)), "form": _shown(_host(frame_url))},
@@ -203,12 +209,12 @@ async def type_gate(tab: Tab, gate: Gate, kind: str, frame_id: str | None) -> st
     return ""
 
 
-def _refused(gate: Gate, what: str, url: str, top_url: str) -> str:
+def _refused(gate: Gate, what: str, url: str) -> str:
     host = _host(url)
     login_trace.note(gate=f"not typed: {what} is on {_shown(host)}")
     clause = f": {what} is on {_shown(host)}"
     if host and gate.allowed(url, [host]):
-        command = allow_command(gate.label, gate.hosts, top_url, host)
+        command = allow_command(gate.label, gate.hosts, host)
         clause += "; if that is this site's own host, a person can run "
         clause += login_cause.command(command)
     return clause

@@ -309,53 +309,55 @@ async def test_the_command_names_every_host_because_host_replaces_them(monkeypat
     assert "--host partner.example.com" in detail
 
 
-async def test_a_login_with_no_sign_in_page_is_given_the_page_it_is_on(monkeypatch):
+async def test_a_site_only_login_is_told_the_host_to_record_not_a_sign_in_page(
+    monkeypatch,
+):
+    """T-23723: the command is `edit --host`, whatever the login is. It no longer hands
+    a site-only login the page it is on as a `--login-url`."""
     login_flow._LABEL.set("shop")
     tab = _page(monkeypatch, FRAME)
-    hosts = login_flow.vault_site.SiteHosts("example.com")
+    hosts = [*login_flow.vault_site.default_hosts("example.com"), "partner.example.com"]
     _outcome, detail = await login_flow._framed_elsewhere(tab, hosts, STATE)
-    # an entry with no login URL has no host list to edit: it is given the page
+    assert "--login-url" not in detail
     assert detail.endswith(
-        f"`stealthy login edit shop --login-url {TOP} "
+        "`stealthy login edit shop --host example.com --host www.example.com "
         "--host partner.example.com --host secure.example.com`"
     )
 
 
-HOSTILE_TOPS = [
-    "https://partner.example.com/in?login_hint=alice%40x.example&state=SECRET-1",
-    "https://partner.example.com/in#frag=SECRET-2",
-    "https://partner.example.com/$(touch${IFS}pwned)/x",
-    "https://partner.example.com/`id`",
-    "https://partner.example.com/a b;rm -rf",
-    "https://partner.example.com/a'b\"c",
+HOSTILE_HOSTS = [
+    "a$b.example.com",
+    "a`b.example.com",
+    "a;b.example.com",
+    "A B.example.com",
+    "a'b.example.com",
+    'a"b.example.com',
+    "a b;rm -rf.example.com",
+    "$(touch${IFS}pwned).example.com",
 ]
 
 
-@pytest.mark.parametrize("top", HOSTILE_TOPS)
-def test_a_page_address_never_puts_a_query_or_shell_text_in_the_command(top):
-    """M1/M2: the command a person is told to run is built from the page's address,
-    which a page chooses. No query, fragment, quote, ``$``, backtick or space may reach
-    it, whatever the path holds."""
-    hosts = login_flow.vault_site.SiteHosts("example.com")
-    command = login_flow.login_frames.allow_command(
-        "shop", hosts, top, "secure.example.com"
-    )
-    assert command.startswith("stealthy login edit shop --login-url https://")
-    address = command.split("--login-url ")[1].split(" ")[0]
-    assert all(ch.isalnum() or ch in ":/.%-_~" for ch in address), address
-    for bad in ("SECRET", "login_hint", "alice", "$", "`", "'", '"', ";", "?", "#"):
-        assert bad not in command, (bad, command)
-
-
-@pytest.mark.parametrize(
-    "host", ["a$b.example.com", "a`b.example.com", "a;b.example.com", "A B.example.com"]
-)
+@pytest.mark.parametrize("host", HOSTILE_HOSTS)
 def test_a_host_with_shell_characters_gets_the_bare_command(host):
-    """Chrome's host parser keeps ``$`` and backticks: the host is checked too."""
+    """Chrome's host parser keeps ``$`` and backticks: the host is checked too, and a
+    command is never built from one it would let through."""
     command = login_flow.login_frames.allow_command(
-        "shop", ["partner.example.com"], TOP, host
+        "shop", ["partner.example.com"], host
     )
     assert command == "stealthy login edit shop"
+
+
+def test_the_command_is_built_from_hosts_only_never_from_a_page_address():
+    """The command a person is told to run names hosts, so a page's query, fragment or
+    path (which a page chooses) cannot reach it."""
+    command = login_flow.login_frames.allow_command(
+        "shop", ["example.com", "www.example.com"], "secure.example.com"
+    )
+    assert command == (
+        "stealthy login edit shop --host example.com --host www.example.com "
+        "--host secure.example.com"
+    )
+    assert "?" not in command and "#" not in command and "/" not in command
 
 
 async def test_the_label_is_a_placeholder_when_none_is_known(monkeypatch):

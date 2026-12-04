@@ -128,13 +128,21 @@ def test_a_missing_field_is_named():
         "https://",
         "https://user:pw@accounts.example.com/",
         "",
-        None,
     ],
 )
 def test_the_login_url_must_be_https(url):
     message = rule_error({"work": password_entry(login_url=url)})
     assert "'work'" in message
     assert "login_url" in message
+
+
+def test_a_null_login_url_is_the_same_as_none_at_all():
+    """T-23723: ``login_url: null`` names only the site, like an entry that has no such
+    key, and its ``hosts`` are the ones a person recorded for it."""
+    vault_store.validate({"work": password_entry(login_url=None)})
+    assert "hosts must be" in rule_error(
+        {"work": password_entry(login_url=None, hosts=["https://a.example"])}
+    )
 
 
 def test_loopback_http_is_refused_without_the_test_variable():

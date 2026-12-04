@@ -62,9 +62,26 @@ def test_a_site_only_entry_needs_a_site_that_can_bound_a_password(site):
         vault_store.validate({"amazon": site_entry(site=site)})
 
 
-def test_hosts_without_a_login_url_are_refused():
-    with pytest.raises(ValueError, match="hosts apply only"):
-        vault_store.validate({"amazon": site_entry(hosts=["www.amazon.ca"])})
+def test_a_site_only_entry_may_record_the_hosts_it_signs_in_on():
+    """T-23723: ``hosts`` on an entry with no ``login_url`` is what a person recorded."""
+    vault_store.validate({"amazon": site_entry(hosts=["amazon.ca", "www.amazon.ca"])})
+    vault_store.validate({"amazon": site_entry(hosts=["accounts.amazon.ca"])})
+
+
+@pytest.mark.parametrize(
+    "hosts",
+    [
+        [],
+        "www.amazon.ca",
+        ["WWW.amazon.ca"],
+        ["https://www.amazon.ca"],
+        ["a.ca/x"],
+        [5],
+    ],
+)
+def test_a_site_only_entry_refuses_hosts_that_are_not_bare_hostnames(hosts):
+    with pytest.raises(ValueError, match="hosts must be"):
+        vault_store.validate({"amazon": site_entry(hosts=hosts)})
 
 
 def test_an_entry_with_a_login_url_is_judged_as_it_always_was():
@@ -98,7 +115,7 @@ def test_a_vault_of_entries_written_before_still_opens_and_behaves_the_same():
     assert isinstance(entry["password"], secret_registry.Secret)
     assert entry["login_url"] == old["login_url"]
     assert vault_site.hosts_of(entry) == ["accounts.example.com"]
-    assert not isinstance(vault_site.hosts_of(entry), vault_site.SiteHosts)
+    assert type(vault_site.hosts_of(entry)) is list  # not a gate with a rule in it
     rows = {row["label"]: row for row in vault_store.public_entries()}
     assert rows["work"] == {
         "label": "work",
@@ -152,3 +169,84 @@ def test_an_audit_line_names_the_host_only_when_a_walk_found_the_form():
     assert lines[0]["host"] == "www.amazon.ca"
     assert "host" not in lines[1]  # a login URL's entry leaves the line as it was
     assert set(lines[1]) == {"time", "label", "instance", "caller", "outcome"}
+
+
+# ------------------------------------------------------- T-23723: the migration
+
+
+def header_of_file():
+    return vault_crypto.read_file(vault_store.VAULT_PATH)
+
+
+def stored():
+    document = header_of_file()
+    key = vault_crypto.derive_key(PASSPHRASE, document)
+    return vault_crypto.open_sealed(key, document)["entries"]
+
+
+def test_an_entry_with_no_hosts_is_read_as_the_site_and_www():
+    """The owner's `amazon` entry, as 2.1.71 wrote it: it opens, and its gate is the
+    one it always was, with nothing else in it."""
+    key = write({"amazon": site_entry()})
+    vault_store.unlock(key, None)
+    entry = vault_store.entry("amazon")
+    assert "hosts" not in entry
+    assert vault_site.hosts_of(entry) == ["amazon.ca", "www.amazon.ca"]
+    assert login_flow.origin_allowed(
+        "https://www.amazon.ca/ap/signin", vault_site.hosts_of(entry)
+    )
+    assert not login_flow.origin_allowed(
+        "https://evil.amazon.ca/", vault_site.hosts_of(entry)
+    )
+
+
+def test_upgrade_entries_writes_down_the_two_hosts_and_changes_nothing_else():
+    entries = {
+        "amazon": site_entry(),
+        "recorded": site_entry(hosts=["accounts.amazon.ca"]),
+        "newegg": password_entry(
+            site="newegg.com",
+            login_url="https://secure.newegg.com/x",
+            hosts=["secure.newegg.com"],
+        ),
+        "via": provider_entry(),
+    }
+    before = json.dumps(entries, sort_keys=True)
+    assert vault_store.upgrade_entries(entries) == 1
+    assert entries["amazon"]["hosts"] == ["amazon.ca", "www.amazon.ca"]
+    assert entries["recorded"]["hosts"] == ["accounts.amazon.ca"]  # a person's, kept
+    assert entries["newegg"]["hosts"] == ["secure.newegg.com"]  # exact-host, untouched
+    assert "hosts" not in entries["via"]
+    assert json.dumps(entries, sort_keys=True) != before
+    assert vault_store.upgrade_entries(entries) == 0  # idempotent
+
+
+def test_a_site_that_cannot_bound_a_password_is_not_upgraded_into_a_gate():
+    entries = {"bad": site_entry(site="co.uk")}
+    assert vault_store.upgrade_entries(entries) == 0
+    assert "hosts" not in entries["bad"]
+
+
+def test_the_first_write_by_the_backend_upgrades_every_site_only_entry():
+    key = write({"amazon": site_entry(), "work": password_entry()})
+    vault_store.unlock(key, None)
+    before = header_of_file()
+    vault_store.add_entry("shop", site_entry(site="shop.example"))
+    after = header_of_file()
+    assert stored()["amazon"]["hosts"] == ["amazon.ca", "www.amazon.ca"]
+    assert stored()["work"] == password_entry()  # an exact-host entry is as it was
+    # there is no new format: the container version and KDF are what they were
+    assert after["v"] == before["v"] == vault_crypto.VERSION
+
+
+def test_a_newegg_style_entry_with_pinned_hosts_is_unchanged_by_the_migration():
+    newegg = password_entry(
+        site="newegg.com",
+        login_url="https://secure.newegg.com/login/signin",
+        hosts=["secure.newegg.com"],
+    )
+    key = write({"newegg": newegg, "amazon": site_entry()})
+    vault_store.unlock(key, None)
+    vault_store.add_entry("shop", site_entry(site="shop.example"))
+    assert stored()["newegg"] == newegg
+    assert vault_site.hosts_of(vault_store.entry("newegg")) == ["secure.newegg.com"]
