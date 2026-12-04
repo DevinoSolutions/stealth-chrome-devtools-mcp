@@ -269,8 +269,6 @@ def timeline(monkeypatch):
             f"scan {now_ms() - start:.0f} ms: hits {found}, "
             f"unmeasured {len(got.unmeasured)}, puzzle {got.challenge_showing}"
         )
-        if got.hits and line.first_seen_ms is None:
-            line.first_seen_ms = now_ms()
         return got
 
     async def timed_state(tab, hit, widget):
@@ -352,7 +350,7 @@ async def test_the_monitor_clicks_the_widget_fast(
         if passed:
             record_property(f"captcha_{kind}_token_ms", round(passed - ready))
         # The page's share of that delay: its hold on the monitor's CDP calls.
-        held_ms = timeline.held_ms(_epoch_ms(counted))
+        held_ms = timeline.held_ms(ready, _epoch_ms(counted))
         record_property(f"captcha_{kind}_held_ms", round(held_ms))
         if held_ms >= STALL_WARN_MS:
             warnings.warn(

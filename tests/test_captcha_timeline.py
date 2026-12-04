@@ -10,8 +10,8 @@ from __future__ import annotations
 from captcha_timeline import HEALTHY_CALL_MS, Timeline, charged_ms
 
 
-def _timeline(first_seen: float | None, *spans: tuple[float, float]) -> Timeline:
-    line = Timeline(first_seen_ms=first_seen)
+def _timeline(*spans: tuple[float, float]) -> Timeline:
+    line = Timeline()
     for start, end in spans:
         line.call(start, end)
     return line
@@ -23,13 +23,13 @@ def _chain(start: float, count: int, each: float) -> list[tuple[float, float]]:
 
 
 def test_healthy_calls_hold_nothing():
-    line = _timeline(49, *_chain(349, 8, 2.0), *_chain(400, 3, 20.0))
-    assert line.held_ms(1000) == 0.0
+    line = _timeline(*_chain(349, 8, 2.0), *_chain(400, 3, 20.0))
+    assert line.held_ms(0, 1000) == 0.0
 
 
 def test_a_slow_call_holds_only_what_a_healthy_one_would_not_have_taken():
-    line = _timeline(0, (100, 100 + HEALTHY_CALL_MS + 300))
-    assert line.held_ms(1000) == 300
+    line = _timeline((100, 100 + HEALTHY_CALL_MS + 300))
+    assert line.held_ms(0, 1000) == 300
 
 
 def test_v2_1_67s_gate_shape_is_charged_what_the_monitor_added():
@@ -41,31 +41,41 @@ def test_v2_1_67s_gate_shape_is_charged_what_the_monitor_added():
         *_chain(1142, 3, 34.0),  # the state read
         *_chain(1243, 3, 92.0),  # the press
     ]
-    line = _timeline(49, *calls)
-    held = line.held_ms(1590)
+    line = _timeline(*calls)
+    held = line.held_ms(0, 1590)
     assert 700 < held < 900
     assert charged_ms(1590, held) <= 1000
 
 
 def test_time_the_monitor_spends_outside_cdp_is_charged_in_full():
     # a longer interval, a longer age, a sleep, more work per scan: calls stay fast
-    line = _timeline(49, *_chain(1300, 8, 2.0))
-    assert line.held_ms(2573) == 0.0
-    assert charged_ms(2573, line.held_ms(2573)) == 2573
+    line = _timeline(*_chain(1300, 8, 2.0))
+    assert line.held_ms(0, 2573) == 0.0
+    assert charged_ms(2573, line.held_ms(0, 2573)) == 2573
 
 
-def test_calls_before_the_widget_was_found_do_not_count():
-    line = _timeline(500, (0, 900), (600, 700 + HEALTHY_CALL_MS))
-    assert line.held_ms(2000) == 100
+def test_calls_that_ended_before_ready_do_not_count():
+    line = _timeline((0, 900), (600, 700 + HEALTHY_CALL_MS))
+    assert line.held_ms(900, 2000) == 0.0
+
+
+def test_a_scan_in_flight_when_the_widget_became_ready_counts_from_ready():
+    """The canary shape (macOS, 1289 ms): the scan that found the widget began
+    before it was ready and took 492 ms; the read after it held 500 ms."""
+    line = _timeline((0, 492), (700, 1200))
+    assert line.held_ms(100, 1289) == (492 - 100) + (500 - HEALTHY_CALL_MS)
+    assert charged_ms(1289, line.held_ms(100, 1289)) <= 1000
+
+
+def test_a_straddling_call_never_counts_more_than_its_excess():
+    line = _timeline((0, 100))
+    assert line.held_ms(90, 1000) == 10
+    assert _timeline((0, 100 + HEALTHY_CALL_MS)).held_ms(0, 1000) == 100
 
 
 def test_calls_after_the_click_do_not_count():
-    line = _timeline(0, (100, 400), (1700, 2000))
-    assert line.held_ms(1600) == 300 - HEALTHY_CALL_MS
-
-
-def test_nothing_is_excused_before_the_widget_was_ever_found():
-    assert _timeline(None, (0, 900)).held_ms(2000) == 0.0
+    line = _timeline((100, 400), (1700, 2000))
+    assert line.held_ms(0, 1600) == 300 - HEALTHY_CALL_MS
 
 
 def test_the_charge_never_goes_below_zero():
