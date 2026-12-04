@@ -13,17 +13,18 @@ is taken at the first miss.
 probe is never healed or relaunched here: it is the caller's browser. The one
 exception is a DISPOSABLE clone (``auto_clone`` in its pid record) whose DevTools port
 REFUSES the connection (``ConnectionRefusedError`` at connect, which Chrome does not
-do while it runs). Two rules, each over rounds that ALL refused: after
-:data:`GONE_ROUNDS` of them when the recorded browser pid is no longer the process
-that was started (``pid_alive``: not running, or recycled), and after
-:data:`GONE_AFTER_SECONDS` of them whatever the pid says (a wrapper, a zombie, a
-recycled number: no browser we can ever drive again). The clone is then closed through
-the ``close`` seam (``BrowserHealth``'s: the ``close_instance`` TOOL, the one close
-that also drops the hooks, interception data and captcha monitor), after which it is
-neither probed nor reported again. A frozen clone (a timeout: its port is open), any
-other failure, and every named or default session keep the capture-only behaviour.
-``browser_health`` hands :meth:`CloneProbe.check` the live instances that are not
-persistent, and each is probed and judged by THE one judgement
+do while it runs). Two rules, each over probed rounds that ALL refused (nothing but
+refusals between the first and the latest): after :data:`GONE_ROUNDS` of them when the
+recorded browser pid is no longer the process that was started (``pid_alive``: not
+running, or recycled), and after :data:`GONE_AFTER_SECONDS` of them whatever the pid
+says (a wrapper, a zombie, a recycled number), but only when this backend's OWN
+connection to the browser fails too (a browser we can still drive is up). The clone is
+then closed through the ``close`` seam (``BrowserHealth``'s: the ``close_instance``
+TOOL, the one close that also drops the hooks, interception data and captcha monitor),
+after which it is neither probed nor reported again. A frozen clone (a timeout: its
+port is open), any other failure, and every named or default session keep the
+capture-only behaviour. ``browser_health`` hands :meth:`CloneProbe.check` the live
+instances that are not persistent, and each is probed and judged by THE one judgement
 (``BrowserHealth._judged``, injected: the direct probe, then F-1007's idle canary and
 browser-process answer). A miss on a STARVED host is a WARNING that consumes nothing,
 within ``scheduling_lag.ExcuseBudget``'s ceiling like the persistent path. The round
@@ -117,9 +118,12 @@ REFUSED = "ConnectionRefusedError at connect"
 #: or restarting its listener, not one that is gone (~4 min at the 120 s round).
 GONE_ROUNDS = 3
 
-#: How long a clone's refusals must run, unbroken, before it is gone WHATEVER its
-#: recorded pid says: some 10 rounds at the 120 s round, far past any start-up. Read on
-#: the injected clock, so it does not repeat ``browser_health.PROBE_INTERVAL_SECONDS``.
+#: How far apart a clone's first and latest refusal must be, with nothing but refusals
+#: (at least :data:`GONE_ROUNDS` probed rounds) between them, before it is gone WHATEVER
+#: its recorded pid says and our own connection fails too: some 10 rounds at the 120 s
+#: round, far past any start-up. Time in which no probe ran (a stall, a suspend, a
+#: cut-off round) counts. Read on the injected clock, so it does not repeat
+#: ``browser_health.PROBE_INTERVAL_SECONDS``.
 GONE_AFTER_SECONDS = 1200.0
 
 #: What :func:`listener_state` says when the attribute it reads is not there.
@@ -298,7 +302,7 @@ class CloneProbe:
             return
         if await self._manager.get_instance(instance_id) is not data:
             return  # closed while we probed: no verdict on a browser that is gone
-        if await self._reaped(instance_id, failure):
+        if await self._reaped(instance_id, failure, browser):
             return
         spent = self._excuses.grant(instance_id) if starved else None
         if (incident := self.records.get(instance_id)) is not None:
@@ -325,7 +329,7 @@ class CloneProbe:
             ),
         )
 
-    async def _reaped(self, instance_id: str, failure: str) -> bool:
+    async def _reaped(self, instance_id: str, failure: str, browser: Browser) -> bool:
         """T-23932: close a clone whose browser is gone, through the ``close`` seam.
         True when it did (the clone is then nobody's to probe or report)."""
         if failure != REFUSED:
@@ -333,11 +337,21 @@ class CloneProbe:
             return False
         now = self._clock()
         count, since = self._refused.get(instance_id, (0, now))
-        self._refused[instance_id] = (count + 1, since)
+        count += 1
+        self._refused[instance_id] = (count, since)
+        entry = process_cleanup.browser_processes.get(instance_id)
+        if count < GONE_ROUNDS or not entry or entry.get("auto_clone") is not True:
+            return False  # not enough rounds, or not a DISPOSABLE clone
+        why = self._pid_gone(entry)
         if (
-            count + 1 < GONE_ROUNDS
-            or (why := self._gone(instance_id, now - since)) is None
+            why is None
+            and now - since >= GONE_AFTER_SECONDS
+            and await self._own_connection_failed(browser)
         ):
+            why = (
+                f"refused for {(now - since) / 60:.0f} min, and our own connection too"
+            )
+        if why is None:
             return False
         answer = await self._close(instance_id, None)
         closed = answer.get("closed") is True if isinstance(answer, Mapping) else True
@@ -347,26 +361,17 @@ class CloneProbe:
         debug_logger.log_warning(
             _COMPONENT,
             "probe",
-            f"{instance_id}: its browser is gone ({REFUSED} on {count + 1} rounds in "
-            f"a row, {why}); {'closed' if closed else 'not closed'} and no longer "
+            f"{instance_id}: its browser is gone ({REFUSED} on {count} rounds in a "
+            f"row, {why}); {'closed' if closed else 'not closed'} and no longer "
             f"probed (T-23932)",
         )
         return True
 
     @staticmethod
-    def _gone(instance_id: str, refused_for: float) -> str | None:
-        """Why the browser of a DISPOSABLE clone is shown gone, else ``None``. Only a
-        pid record with ``auto_clone`` (the profile that dies with its browser) is
-        asked: a named session, ``default``, ``fleet`` and a clone with no record read
-        ``None`` here. Gone is a refusal that ran :data:`GONE_AFTER_SECONDS`, or the
-        recorded pid not running or no longer the process started at the recorded time
-        (``pid_alive``, the registry's identity rule); a pid that cannot be asked about
-        is NOT shown gone."""
-        entry = process_cleanup.browser_processes.get(instance_id)
-        if not entry or entry.get("auto_clone") is not True:
-            return None
-        if refused_for >= GONE_AFTER_SECONDS:
-            return f"refused for {refused_for / 60:.0f} min whatever its pid says"
+    def _pid_gone(entry: Mapping[str, object]) -> str | None:
+        """The recorded pid not running, or no longer the process started at the
+        recorded time (``pid_alive``, the registry's identity rule), else ``None``; a
+        pid that cannot be asked about is NOT shown gone."""
         pid = entry.get("pid")
         if not isinstance(pid, int):
             return None
@@ -377,6 +382,20 @@ class CloneProbe:
         ):
             return None
         return f"pid {pid} is not the browser that was started"
+
+    async def _own_connection_failed(self, browser: Browser) -> bool:
+        """The second witness of the slow rule: this backend's OWN connection to the
+        browser (``Browser.getVersion``) fails, bounded by :data:`ANSWER_SECONDS`. One
+        that still answers is a browser that is up, and one that does not answer in
+        time is not shown dead: only a connection that raised is."""
+        try:
+            async with asyncio.timeout(ANSWER_SECONDS):
+                await self._own_check(browser)
+        except TimeoutError:
+            return False
+        except Exception:  # noqa: BLE001  PERMANENT(T-23932: every way our own connection fails is the finding)
+            return True
+        return False
 
     def _goes_on(self, instance_id: str, incident: Incident, failure: str) -> None:
         """T-11617: count one more failed round of an open incident and, from the
