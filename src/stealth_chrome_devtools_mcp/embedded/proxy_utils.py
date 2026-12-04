@@ -6,17 +6,20 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
-from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
+from stealth_chrome_devtools_mcp.embedded.tool_errors import CallerError
 
-# THE one allowlist of proxy schemes (T-23747). Chrome takes every one of these
-# for an unauthenticated proxy; an authenticated one goes through
-# ``AuthenticatedProxyForwarder``, which speaks HTTP(S) CONNECT and SOCKS5 only.
-PROXY_SCHEMES = ("http", "https", "socks4", "socks5", "socks5h")
+# THE one allowlist of proxy schemes (T-23747): the spellings a CALLER may use.
+# Chrome's own URI schemes are narrower: it knows no ``socks5h``, and ``socks``
+# is its SOCKS5, so both reach Chrome as ``socks5`` (``CHROME_SCHEME``). An
+# authenticated proxy goes through ``AuthenticatedProxyForwarder``, which speaks
+# HTTP(S) CONNECT and SOCKS5 only.
+PROXY_SCHEMES = ("http", "https", "socks4", "socks5", "socks", "socks5h")
+CHROME_SCHEME = {"socks": "socks5", "socks5h": "socks5"}
 
 
-class ProxyConfigError(ToolError, ValueError):
-    """Raised when a proxy URL cannot be parsed safely (a ``ToolError``, so a
-    refused proxy fails the spawn call the one way every tool failure does)."""
+class ProxyConfigError(ValueError):
+    """Raised when a proxy URL cannot be parsed safely. The spawn tool turns it
+    into a ``CallerError`` before any profile is created."""
 
 
 def _without_userinfo(raw: str) -> str:
@@ -83,13 +86,18 @@ def parse_proxy_config(proxy_url: str) -> ProxyConfig:
             f"Invalid proxy URL (password requires username): {shown}"
         )
 
+    if "@" in raw and username is None:
+        # ``http://user:pw/x@host:80``: the "@" sits past the authority, so the
+        # username and password would become host and port. Never echoed.
+        raise ProxyConfigError("Invalid proxy URL (an '@' outside user:password@host)")
+
     scheme = parsed.scheme or "http"
     accepted = ", ".join(f"{name}://" for name in PROXY_SCHEMES)
-    if scheme.lower() not in PROXY_SCHEMES:
+    if scheme not in PROXY_SCHEMES:
         raise ProxyConfigError(
             f"Unsupported proxy scheme {scheme}:// - accepted schemes are {accepted}"
         )
-    if scheme.lower() == "socks4" and username is not None:
+    if scheme == "socks4" and username is not None:
         raise ProxyConfigError(
             "socks4:// proxy with a username and password is not supported: the "
             "local forwarder that carries credentials speaks SOCKS5 only. Use "
@@ -97,6 +105,7 @@ def parse_proxy_config(proxy_url: str) -> ProxyConfig:
             "credentials"
         )
 
+    scheme = CHROME_SCHEME.get(scheme, scheme)
     server = urlunsplit((scheme, f"{_format_host(hostname)}:{port}", "", "", ""))
 
     return ProxyConfig(
@@ -104,6 +113,16 @@ def parse_proxy_config(proxy_url: str) -> ProxyConfig:
         username=username,
         password=password,
     )
+
+
+def require_valid_proxy(proxy_url: str | None) -> None:
+    """The spawn tool's pre-flight: a bad proxy is the caller's own input, so it
+    refuses as a ``CallerError`` before any profile is created."""
+    if proxy_url:
+        try:
+            parse_proxy_config(proxy_url)
+        except ProxyConfigError as error:
+            raise CallerError(str(error)) from None
 
 
 def merge_proxy_server_arg(args: list[str], proxy_server: str | None) -> list[str]:

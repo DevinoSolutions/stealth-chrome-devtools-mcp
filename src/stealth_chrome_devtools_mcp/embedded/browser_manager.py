@@ -403,7 +403,7 @@ class BrowserManager:
         assign-before-``start`` ordering."""
         if not options.proxy:
             return None, None, None
-        proxy_config = parse_proxy_config(options.proxy)  # raises ToolError
+        proxy_config = parse_proxy_config(options.proxy)  # tool pre-flighted it
         if proxy_config.username is not None:
             return proxy_config, AuthenticatedProxyForwarder(options.proxy), None
         return proxy_config, None, proxy_config.server
