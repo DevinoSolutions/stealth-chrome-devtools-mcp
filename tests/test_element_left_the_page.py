@@ -1239,8 +1239,9 @@ async def test_dom_interface_globals_are_read_in_page_natives_only():
 
 
 _ASKS_SENT_THROUGH_APPLY = re.compile(
-    r"\.apply\(\s*(?:click_target\.|element_resolution\.)?"
-    r"(?:AIM_JS|SYNTHETIC_JS|ARM_PROBE_JS|READ_PROBE_JS|CONNECTED_JS|VISIBLE_JS)\b"
+    r"\.apply\(\s*(?:click_target\.|element_resolution\.|control_state\.)?"
+    r"(?:AIM_JS|SYNTHETIC_JS|ARM_PROBE_JS|READ_PROBE_JS|CONNECTED_JS|VISIBLE_JS"
+    r"|apply_js|_APPLY_SELECT_JS)\b"
 )
 
 

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>re-render on change</title></head>
+<body>
+<!--
+  T-23749: controls whose OWN change handler replaces them, the way a framework
+  re-renders. Every handler is delegated from the document and runs
+  synchronously inside the ``change`` dispatch, so the control a tool just wrote
+  to has left the page by the time the write returns. ``window.log`` counts what
+  the page HEARD, which is what a second write would add to.
+-->
+<div id="list"></div>
+<div id="actbox"></div>
+<div id="depbox"></div>
+<div id="keepbox"></div>
+<div id="boundbox"></div>
+<script>
+window.log = { sort: [], act: 0, dep: 0, keep: 0, bound: 0 };
+
+// sort: a change re-sorts the list (rows holding "z" last) and renders new nodes
+const rows = [{ id: "a", v: "" }, { id: "b", v: "" }, { id: "c", v: "" }];
+function renderList() {
+  const list = document.getElementById("list");
+  list.innerHTML = "";
+  const sorted = [...rows].sort((x, y) => (x.v === "z") - (y.v === "z"));
+  for (const r of sorted) {
+    const s = document.createElement("select");
+    s.dataset.row = r.id;
+    for (const o of ["", "y", "z"]) {
+      const op = document.createElement("option");
+      op.value = o; op.textContent = o || "-";
+      s.appendChild(op);
+    }
+    s.value = r.v;
+    list.appendChild(s);
+  }
+}
+renderList();
+
+// act: an action select that runs its action on change and re-renders at its
+// placeholder
+function renderAct() {
+  const s = document.createElement("select");
+  s.id = "act";
+  s.innerHTML = '<option value="">Choose</option><option value="add">Add</option>';
+  const box = document.getElementById("actbox");
+  box.innerHTML = "";
+  box.appendChild(s);
+}
+renderAct();
+
+// dependent: a change re-renders the control with a DIFFERENT list of options
+function renderDep() {
+  const s = document.createElement("select");
+  s.id = "dep";
+  s.innerHTML = '<option value="">-</option><option value="x2">X2</option>'
+    + '<option value="y2">Y2</option>';
+  const box = document.getElementById("depbox");
+  box.innerHTML = "";
+  box.appendChild(s);
+}
+const firstDep = document.createElement("select");
+firstDep.id = "dep";
+firstDep.innerHTML = '<option value="">-</option><option value="x">X</option>'
+  + '<option value="y">Y</option>';
+document.getElementById("depbox").appendChild(firstDep);
+
+// keep: a change re-renders the control and keeps the chosen value
+let keepState = "x";
+function renderKeep() {
+  const s = document.createElement("select");
+  s.id = "keep";
+  s.innerHTML = '<option value="x">x</option><option value="y">y</option>';
+  s.value = keepState;
+  const box = document.getElementById("keepbox");
+  box.innerHTML = "";
+  box.appendChild(s);
+}
+renderKeep();
+
+document.addEventListener("change", (e) => {
+  const t = e.target;
+  if (t.dataset && t.dataset.row) {
+    const r = rows.find((row) => row.id === t.dataset.row);
+    window.log.sort.push(r.id);
+    r.v = t.value;
+    renderList();
+  } else if (t.id === "act") {
+    window.log.act++;
+    renderAct();
+  } else if (t.id === "dep") {
+    window.log.dep++;
+    renderDep();
+  } else if (t.id === "keep") {
+    window.log.keep++;
+    keepState = t.value;
+    renderKeep();
+  }
+});
+
+// bound: listeners bound to the node itself, and a re-render on demand. A
+// removed node still hears dispatchEvent, so a write that lands on one is
+// counted.
+function mkBound() {
+  const s = document.createElement("select");
+  s.id = "bsel";
+  s.innerHTML = '<option value="x">x</option><option value="y">y</option>';
+  s.addEventListener("change", () => { window.log.bound++; });
+  const box = document.getElementById("boundbox");
+  box.innerHTML = "";
+  box.appendChild(s);
+}
+mkBound();
+window.rerenderBound = mkBound;
+</script>
+</body>
+</html>

@@ -185,22 +185,50 @@ async def test_select_option_re_resolves_a_select_replaced_between_read_and_writ
     assert result["selected_index"] == 1
 
 
-async def test_select_option_selects_again_when_the_write_hit_a_dead_node():
-    """The page removes the select just AFTER the write landed on it: the
-    read-back finds it out of the document, so the answer is not about the
-    control the page holds. Selecting an option sets a value, so doing it again
-    on the successor is harmless -- the successor moves once, and the dead node
-    cannot hear a second one."""
+async def test_select_option_writes_once_when_the_page_removes_the_select_after_the_write():
+    """The page removes the select just AFTER the write landed on it -- which is
+    what the page's own ``change`` handler does when it re-renders. The node was
+    in the document when it was written, so the write was heard by the page and
+    the answer is the write's own read-back. RED on c60982bb: the tool wrote
+    again to the successor, firing every handler of the page a second time
+    (measured in real Chrome: a re-sorted list changed three rows, an action
+    select ran its action three times)."""
     removed = _RemovedOnWrite()
     fresh = FakeSelect()
     tab = _Rerendering(removed, fresh)
 
     result = await _bounded(DOMHandler.select_option(tab, SELECTOR, value="three"))
 
-    assert tab.resolutions == 2
+    assert tab.resolutions == 1, "nothing is resolved again after the write"
     assert removed.events == ["input", "change"]
-    assert fresh.selected_index == 2 and fresh.events == ["input", "change"]
+    assert fresh.events == [] and fresh.selected_index == 0, "no second write"
     assert result["selected_index"] == 2 and result["changed"] is True
+
+
+async def test_select_option_does_not_write_to_a_select_removed_after_it_was_read():
+    """The page re-renders between the read of the options and the write. The
+    write script asks whether the node is still in the document in the SAME task
+    it writes in, so it answers the token and writes NOTHING: the removed node
+    hears no ``change`` of its own (a removed node's listeners still fire for a
+    ``dispatchEvent``), and the successor is written once. RED on c60982bb: the
+    connectivity read was a separate call BEFORE the options were read, so this
+    write landed on the dead node."""
+
+    class _RemovedBeforeWrite(FakeSelect):
+        async def apply(self, js_function, *args, **kwargs):
+            if "dispatchEvent" in js_function:
+                self.disconnected = True
+            return await super().apply(js_function, *args, **kwargs)
+
+    removed = _RemovedBeforeWrite()
+    fresh = FakeSelect()
+    tab = _Rerendering(removed, fresh)
+
+    result = await _bounded(DOMHandler.select_option(tab, SELECTOR, value="three"))
+
+    assert removed.events == [] and removed.selected_index == 0
+    assert fresh.selected_index == 2 and fresh.events == ["input", "change"]
+    assert tab.resolutions == 2 and result["selected_index"] == 2
 
 
 async def test_select_option_does_not_write_to_a_select_the_page_removed():
