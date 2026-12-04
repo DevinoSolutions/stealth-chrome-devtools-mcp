@@ -17,9 +17,12 @@ import pytest
 from nodriver.core.connection import ProtocolException
 
 from stealth_chrome_devtools_mcp.embedded import (
+    login_cause,
     login_discover,
     login_flow,
     login_form,
+    login_launch,
+    login_pin,
     vault_site,
 )
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
@@ -122,7 +125,7 @@ def test_an_anchor_whose_target_fails_the_gate_is_dropped_but_a_button_is_kept()
     button = link("Log in", None, 1)
     script = link("Sign in", "javascript:void(0)", 2)
     on = anchor("Sign in", "https://www.amazon.ca/ap/signin", 3)
-    hosts = vault_site.SiteHosts("amazon.ca")
+    hosts = vault_site.default_hosts("amazon.ca")
     got = login_form.rank_links(
         [off, button, script, on], lambda h: login_flow.origin_allowed(h, hosts)
     )
@@ -399,16 +402,63 @@ async def test_a_redirect_from_the_site_to_www_signin_still_works(web):
     assert login_flow.origin_allowed(SIGN_IN, hosts)
 
 
-async def test_a_redirect_to_accounts_on_the_site_still_works(web):
+async def test_a_redirect_to_a_host_nobody_recorded_is_refused_and_names_the_command(
+    web,
+):
+    """T-23723: a subdomain the site redirects to is NOT admitted by landing on it. The
+    walk stops, nothing is typed, and the refusal names the one command that a person
+    runs if it is this site's own sign-in host."""
     accounts = "https://accounts.amazon.ca/signin"
     site = web({accounts: {"state": USERNAME_STEP}}, {HOME: accounts})
+    login_flow._LABEL.set("amazon")
     hosts = vault_site.hosts_of(site_entry())
-    found = await find(site_entry(), hosts)
+    outcome, detail = gave_up(await find(site_entry(), hosts))
+    assert outcome == "needs_user"
+    assert detail == (
+        "the sign-in is on accounts.amazon.ca, which this login does not allow (it may "
+        "be typed on amazon.ca, www.amazon.ca only), so nothing was typed; if that is "
+        "this site's own sign-in host, a person can run "
+        "`stealthy login edit amazon --host amazon.ca --host www.amazon.ca "
+        "--host accounts.amazon.ca`"
+    )
+    assert login_cause.of(outcome, detail) == "host_not_allowed"
+    assert "accounts.amazon.ca" not in hosts  # landing on it admitted nothing
+    assert hosts == ["amazon.ca", "www.amazon.ca"]
+    assert site.visits == [HOME]
+
+
+async def test_a_redirect_to_a_host_a_person_recorded_works(web):
+    accounts = "https://accounts.amazon.ca/signin"
+    web({accounts: {"state": USERNAME_STEP}}, {HOME: accounts})
+    entry = site_entry(hosts=["amazon.ca", "www.amazon.ca", "accounts.amazon.ca"])
+    hosts = vault_site.hosts_of(entry)
+    found = await find(entry, hosts)
     assert found.url == accounts
-    assert "accounts.amazon.ca" in hosts  # landed on from the gate, so on the gate now
     assert login_flow.origin_allowed(accounts, hosts)
     assert not login_flow.origin_allowed("https://other.amazon.ca/", hosts)
+
+
+async def test_an_entry_from_before_hosts_were_recorded_still_reaches_www(web):
+    """The owner's `amazon` shape: site-only, no ``hosts``, signs in on www."""
+    site = web({SIGN_IN: {"state": USERNAME_STEP}}, {HOME: SIGN_IN})
+    entry = site_entry()
+    assert "hosts" not in entry
+    assert vault_site.hosts_of(entry) == ["amazon.ca", "www.amazon.ca"]
+    found = await find(entry)
+    assert found.url == SIGN_IN
     assert site.visits == [HOME]
+
+
+async def test_a_sign_in_link_to_an_unrecorded_host_of_the_site_is_a_refusal_too(web):
+    site = web(
+        {HOME: {"links": [anchor("Sign in", "https://accounts.amazon.ca/signin")]}}
+    )
+    login_flow._LABEL.set("amazon")
+    outcome, detail = gave_up(await find(site_entry()))
+    assert outcome == "needs_user"
+    assert "accounts.amazon.ca, which this login does not allow" in detail
+    assert "`stealthy login edit amazon --host" in detail
+    assert site.visits == [HOME]  # the link was not followed
 
 
 async def test_a_redirect_that_leaves_the_site_is_not_read_for_links(web):
@@ -842,7 +892,7 @@ def one_login(monkeypatch):
 
     monkeypatch.setattr(vault_store, "entry", lambda _label: entry)
     monkeypatch.setattr(vault_store, "audit", lambda *a, **k: audits.append((a, k)))
-    monkeypatch.setattr(login_flow, "_check_launch", nothing)
+    monkeypatch.setattr(login_launch, "check", nothing)
     monkeypatch.setattr(login_flow, "_open_sealed_tab", nothing)
     monkeypatch.setattr(login_flow, "_sealed_login", sealed)
     monkeypatch.setattr(login_flow, "_finish", closed)
@@ -876,6 +926,55 @@ async def test_a_login_the_walk_did_not_help_leaves_the_result_and_audit_as_befo
     [(args, kwargs)] = one_login
     assert args == ("amazon", "inst-1", "agent", "logged_in")
     assert kwargs["host"] is None
+
+
+async def test_a_login_that_lands_on_an_unrecorded_host_says_which_and_what_to_run(
+    one_login, monkeypatch
+):
+    """T-23723: the whole answer an agent gets: the outcome, the cause, the sentence
+    and the one command a PERSON runs. Nothing was typed."""
+    from stealth_chrome_devtools_mcp.embedded import login_frames
+
+    async def sealed(_tab, _entry):
+        return login_frames.not_allowed("amazon", HOSTS, "accounts.amazon.ca")
+
+    monkeypatch.setattr(login_flow, "_sealed_login", sealed)
+    result = await login_flow.run(_Manager(), "inst-1", "amazon", "agent")
+    assert result["outcome"] == "needs_user"
+    assert result["cause"] == "host_not_allowed"
+    assert result["next"] == (
+        "`stealthy login edit amazon --host amazon.ca --host www.amazon.ca "
+        "--host accounts.amazon.ca`"
+    )
+    assert result["detail"].startswith(
+        "the sign-in is on accounts.amazon.ca, which this login does not allow (it may "
+        "be typed on amazon.ca, www.amazon.ca only), so nothing was typed; if that is "
+        "this site's own sign-in host, a person can run "
+    )
+    [(args, kwargs)] = one_login
+    assert args[3] == "needs_user"
+    assert kwargs["facts"]["cause"] == "host_not_allowed"
+
+
+async def test_a_login_is_typed_under_the_plain_list_of_its_hosts_never_a_walk_gate(
+    monkeypatch,
+):
+    """T-23723: what ``_sealed_login`` hands the walk, the field checks and the typing
+    is ``hosts_of(entry)``, a plain list. The person's discovery gate
+    (``DiscoveryHosts``, every host of the site) must never stand in for it."""
+    seen = []
+
+    async def find(_tab, _entry, hosts):
+        seen.append(hosts)
+        return "needs_user", "stopped here"
+
+    monkeypatch.setattr(login_flow, "_find_form", find)
+    entry = site_entry(hosts=["amazon.ca", "www.amazon.ca", "accounts.amazon.ca"])
+    assert await login_flow._sealed_login(None, entry) == ("needs_user", "stopped here")
+    [hosts] = seen
+    assert type(hosts) is list
+    assert hosts == ["amazon.ca", "www.amazon.ca", "accounts.amazon.ca"]
+    assert not login_flow.origin_allowed("https://other.amazon.ca/", hosts)
 
 
 def test_a_percent_host_is_dropped_even_when_it_is_the_pages_own_host():
@@ -1215,3 +1314,65 @@ SIGN_IN_ON_SITE = "https://example.com/ap/signin"
 
 def test_nothing_to_press_offers_nothing():
     assert login_form.offers_sign_in([]) is False
+
+
+# ------------------------------------------- T-23723: the walk a person's `add` makes
+
+
+@pytest.fixture
+def no_form_notes(monkeypatch):
+    """The form's own frame and action are read in a real browser
+    (``test_login_form``); here the walk's hosts are what is under test."""
+
+    async def none(_tab, _scope, _state):
+        return []
+
+    monkeypatch.setattr(login_pin, "_form_hosts", none)
+
+
+async def test_the_walk_records_the_site_www_and_every_host_of_the_site_it_used(
+    web, no_form_notes
+):
+    accounts = "https://accounts.amazon.ca/signin"
+    web({accounts: {"state": USERNAME_STEP}}, {HOME: accounts})
+    answer = await login_pin._walk(None, "amazon.ca")
+    assert answer == {
+        "found": True,
+        "hosts": ["amazon.ca", "www.amazon.ca", "accounts.amazon.ca"],
+        "form_host": "accounts.amazon.ca",
+        "notes": [],
+    }
+
+
+async def test_a_site_that_signs_in_on_www_records_the_two_it_always_had(
+    web, no_form_notes
+):
+    web({SIGN_IN: {"state": USERNAME_STEP}}, {HOME: SIGN_IN})
+    answer = await login_pin._walk(None, "amazon.ca")
+    assert answer["hosts"] == ["amazon.ca", "www.amazon.ca"]
+    assert answer["form_host"] == "www.amazon.ca"
+
+
+async def test_the_walk_never_records_a_host_that_is_not_of_the_site(
+    web, no_form_notes
+):
+    web(
+        {
+            HOME: {"links": [anchor("Sign in", "https://evil.example/login")]},
+            "https://evil.example/": {"state": BOTH},
+        },
+    )
+    answer = await login_pin._walk(None, "amazon.ca")
+    assert answer["found"] is False
+    assert answer["reason"].startswith("no sign-in form was found")
+
+
+async def test_a_walk_that_finds_no_form_says_so_in_a_sentence_not_a_page(
+    web, no_form_notes
+):
+    web({HOME: {}})
+    answer = await login_pin._walk(None, "amazon.ca")
+    assert answer == {
+        "found": False,
+        "reason": "no sign-in form was found (no sign-in form, link or button was found)",
+    }

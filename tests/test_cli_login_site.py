@@ -52,7 +52,7 @@ def add(term, *argv, typed=(), stdin=None):
 def test_a_site_asks_for_the_username_and_the_password_and_nothing_else(term):
     init(term)
     assert add(term, "amazon.ca", typed=[USER]) == 0
-    assert term.out.strip().endswith("added amazon (amazon.ca)")
+    assert term.out.startswith("added amazon (amazon.ca)")
     # the passphrase first, then the username, then the password twice
     assert term.order == ["hidden", "visible", "hidden", "hidden"]
     assert term.asked == ["username: "]
@@ -67,8 +67,9 @@ def test_a_site_asks_for_the_username_and_the_password_and_nothing_else(term):
         "username": USER,
         "password": PASSWORD,
         "show_username": False,
+        "hosts": ["amazon.ca", "www.amazon.ca"],  # T-23723: written, never implied
         "frozen": None,
-    }  # no login_url and no hosts: the site is the gate
+    }  # no login_url: the gate is the site, www., and what a person recorded
 
 
 def test_with_the_username_given_a_site_asks_nothing_visible(term):
@@ -244,7 +245,9 @@ def test_list_shows_the_site_of_a_site_only_login_and_never_a_secret(term):
     init(term)
     assert add(term, "amazon.ca", "--user", USER) == 0
     assert term.run("list", "--usernames", hidden=[PASSPHRASE]) == 0
-    assert term.out.startswith("amazon  password  amazon.ca  any page of the site")
+    assert term.out.startswith(
+        "amazon  password  amazon.ca  hosts amazon.ca,www.amazon.ca"
+    )
     assert PASSWORD not in term.out + term.err
 
 
@@ -261,13 +264,39 @@ def test_edit_gives_a_site_only_login_a_sign_in_page(term):
     assert entry["hosts"] == ["www.amazon.ca"]
 
 
-def test_edit_refuses_hosts_on_a_site_only_login(term):
+def test_edit_host_records_a_host_of_the_site_on_a_site_only_login(term):
+    init(term)
+    assert add(term, "amazon.ca", "--user", USER) == 0
+    code = term.run("edit", "amazon", "--host", "Signin.Amazon.CA", hidden=[PASSPHRASE])
+    assert code == 0
+    assert decrypted()["amazon"]["hosts"] == [
+        "amazon.ca",
+        "www.amazon.ca",
+        "signin.amazon.ca",
+    ]
+    assert "https://signin.amazon.ca/ only" in term.out
+
+
+def test_edit_host_may_name_a_host_of_another_site_because_a_person_chose_it(term):
+    """Where a password may go is the person's call: `edit --host` is how a sign-in
+    that lives on a partner domain is allowed, exactly as for a login with a page."""
+    init(term)
+    assert add(term, "amazon.ca", "--user", USER) == 0
+    assert term.run("edit", "amazon", "--host", "sso.partner.example",
+                    hidden=[PASSPHRASE]) == 0  # fmt: skip
+    assert decrypted()["amazon"]["hosts"] == [
+        "amazon.ca",
+        "www.amazon.ca",
+        "sso.partner.example",
+    ]
+
+
+def test_edit_host_refuses_a_host_that_is_not_a_hostname(term):
     init(term)
     assert add(term, "amazon.ca", "--user", USER) == 0
     before = vault_store.VAULT_PATH.read_bytes()
-    code = term.run("edit", "amazon", "--host", "x.amazon.ca", hidden=[PASSPHRASE])
+    code = term.run("edit", "amazon", "--host", "a b;c", hidden=[PASSPHRASE])
     assert code == 1
-    assert "hosts" in term.err
     assert vault_store.VAULT_PATH.read_bytes() == before
 
 
@@ -277,7 +306,9 @@ def test_edit_site_says_where_a_site_only_login_may_now_be_typed(term):
     code = term.run("edit", "amazon", "--site", "www.amazon.com", hidden=[PASSPHRASE])
     assert code == 0
     assert decrypted()["amazon"]["site"] == "www.amazon.com"
-    assert "https://amazon.com/ and https://www.amazon.com/ only" in term.out
+    assert "https://amazon.com/, https://www.amazon.com/ only" in term.out
+    # the hosts recorded for the old site are not carried to the new one
+    assert decrypted()["amazon"]["hosts"] == ["amazon.com", "www.amazon.com"]
 
 
 def test_edit_site_of_a_login_with_a_page_says_nothing_about_a_gate(term):

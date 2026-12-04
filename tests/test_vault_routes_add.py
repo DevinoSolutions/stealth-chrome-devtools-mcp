@@ -111,7 +111,12 @@ def test_an_added_login_opens_with_the_passphrase_and_the_others_are_kept(client
     on_disk = entries_on_disk()  # derived from the PASSPHRASE, not the held key
     assert set(on_disk) == {"work", "shop"}
     assert on_disk["work"]["password"] == password_entry()["password"]
-    assert on_disk["shop"] == {**good(), "frozen": None}
+    # a login that names only its site is stored with the two hosts it always meant
+    assert on_disk["shop"] == {
+        **good(),
+        "hosts": ["shop.example", "www.shop.example"],
+        "frozen": None,
+    }
     assert [row["label"] for row in vault_store.public_entries()] == ["shop", "work"]
 
 
@@ -129,6 +134,15 @@ def test_a_login_with_a_sign_in_page_and_hosts_is_added_as_the_cli_builds_it(cli
         hosts=["accounts.shop.example"],
         show_username=True,
     )
+    assert add(client, entry=entry).status_code == 200
+    assert entries_on_disk()["shop"] == {**entry, "frozen": None}
+
+
+def test_a_site_only_login_with_the_hosts_of_its_site_is_added_as_the_cli_builds_it(
+    client,
+):
+    unlocked()
+    entry = good(hosts=["shop.example", "www.shop.example", "accounts.shop.example"])
     assert add(client, entry=entry).status_code == 200
     assert entries_on_disk()["shop"] == {**entry, "frozen": None}
 
@@ -236,7 +250,10 @@ def test_it_cannot_remove_or_unfreeze_a_login(client):
         good(login_url="http://shop.example/", hosts=["shop.example"]),
         good(login_url="https://shop.example/", hosts=["other.example"]),
         good(site="co.uk"),
-        good(hosts=["shop.example"]),  # hosts with no login_url
+        good(hosts=["evil.example"]),  # a recorded host of another site
+        good(hosts=["shop.example", "shop.example.evil.com"]),
+        good(hosts=["Shop.example"]),  # not a bare lowercase host
+        good(hosts=[]),
         [],
         "entry",
         None,

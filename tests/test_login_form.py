@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import http.server
+import json
 import threading
 
 import pytest
@@ -18,6 +19,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_discover,
     login_flow,
     login_form,
+    login_pin,
     vault_site,
 )
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as runtime
@@ -473,7 +475,7 @@ def loopback(monkeypatch):
 async def _walk(tab, site, path):
     """The walk of ``login_discover`` from ``path`` of the local server, over the real
     tab, with the gate of a site-only login on ``127.0.0.1``."""
-    hosts = vault_site.SiteHosts("127.0.0.1")
+    hosts = vault_site.default_hosts("127.0.0.1")
     return await login_discover.discover(
         login_flow._ops(tab, hosts),
         f"{site}{path}",
@@ -673,3 +675,57 @@ def test_a_sign_in_control_is_an_offer_whatever_its_words_say():
     assert offered(text="Sign out", href="https://x.example/logout") is False
     assert offered(text="ログアウト", href="https://x.example/signout") is False
     assert offered(text="Cart", href="https://x.example/cart") is False
+
+
+# ----------------------------------------- T-23723: the hosts a person is shown (pin)
+
+
+async def _pinned(tab, site, path):
+    """What ``login_pin`` learns from ``path`` of the local server: the walk's own hosts
+    (``scope.seen``) and the notes about the form, with nothing typed."""
+    scope = vault_site.DiscoveryHosts("127.0.0.1")
+    found = await login_discover.discover(
+        login_flow._ops(tab, scope, site="127.0.0.1"),
+        f"{site}{path}",
+        login_discover.trusted_hosts("127.0.0.1"),
+        20.0,
+    )
+    assert isinstance(found, login_discover.Found), found
+    return await login_pin._form_hosts(tab, scope, found.state)
+
+
+async def _typed(tab):
+    """The value of every input of the top page, which is empty when nothing was typed."""
+    raw = await tab.evaluate(
+        "JSON.stringify([...document.querySelectorAll('input')].map(i => i.value))"
+    )
+    return json.loads(raw)
+
+
+async def test_pin_reads_a_form_of_the_site_without_a_note_and_types_nothing(
+    site, tmp_path, loopback
+):
+    async with _tab_on(site, "/one-step", tmp_path) as tab:
+        notes = await _pinned(tab, site, "/one-step")
+        assert notes == []
+        assert not any(await _typed(tab))
+
+
+async def test_pin_notes_a_form_that_submits_to_another_domain_and_does_not_record_it(
+    site, tmp_path, loopback
+):
+    async with _tab_on(site, "/action-other", tmp_path) as tab:
+        notes = await _pinned(tab, site, "/action-other")
+        assert not any(await _typed(tab))
+    assert len(notes) == 1
+    assert "evil.example" in notes[0]
+    assert "not a host of 127.0.0.1" in notes[0] or "it was not recorded" in notes[0]
+
+
+async def test_pin_notes_a_form_shown_in_a_frame_of_another_host(
+    site, tmp_path, loopback
+):
+    async with _tab_on(site, "/frame-elsewhere", tmp_path) as tab:
+        notes = await _pinned(tab, site, "/frame-elsewhere")
+        assert not any(await _typed(tab))
+    assert any("localhost" in note and "not recorded" in note for note in notes), notes

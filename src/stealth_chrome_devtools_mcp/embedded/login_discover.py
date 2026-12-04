@@ -7,12 +7,13 @@ link or button (:func:`login_form.rank_links`), at most :data:`HOPS` times, insi
 time budget. It is the ONLY code that follows a link on the strength of its text, so
 the rules below live here and nowhere else.
 
-**What it follows.** An anchor only when its host is the site, ``www.<site>`` or the
-host of the page the anchor is on (``trusted``), and the host gate allows it, and its
-host holds no ``%`` (a name Chrome would not parse as written). A subdomain someone
-else owns (``attacker.medium.com``) is never reached by a link, however well its text
-ranks. A button is pressed through the click tool's one synthetic click, and where the
-tab then is must pass the gate before anything on that page is read.
+**What it follows.** An anchor only when its host is trusted (the site, ``www.<site>``,
+and for a login the hosts its entry records; ``trusted``) or is the host of the page the
+anchor is on, and the host gate allows it, and its host holds no ``%`` (a name Chrome
+would not parse as written). A subdomain someone else owns (``attacker.medium.com``) is
+never reached by a link, however well its text ranks, unless a person recorded it. A
+button is pressed through the click tool's one synthetic click, and where the tab then
+is must pass the gate before anything on that page is read.
 
 **What it accepts as the form** (:func:`_kind`). A password field the page does not
 call ``new-password`` and that is not one of two or more (a confirmation), or a field
@@ -27,7 +28,10 @@ gate BEFORE anything is read from the page.
 
 **Failure.** What the PAGE does not show (no form, no link, a host outside the site, no
 time) is returned as a sentence for the caller to turn into the ``needs_user``
-outcome, the same outcome a login URL that shows no form has always had. A failure of
+outcome, the same outcome a login URL that shows no form has always had. A host OF THE
+SITE that the gate does not allow (the page went there, or the only sign-in link leads
+there) is a :class:`Blocked` instead, so the caller can say which host and the command
+that allows it: a login admits no host of its own accord (``vault_site``). A failure of
 the MECHANISM (the browser refused a step) raises ``ToolError``.
 
 It does not import ``login_flow``: that hands it the tab, the navigation, the URL read
@@ -43,7 +47,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from nodriver.core.connection import ProtocolException
 
-from stealth_chrome_devtools_mcp.embedded import login_form, login_trace
+from stealth_chrome_devtools_mcp.embedded import login_form, login_trace, vault_site
 from stealth_chrome_devtools_mcp.embedded.click_target import InputSent, synthetic_click
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
@@ -83,8 +87,9 @@ class Found(NamedTuple):
 class Ops(NamedTuple):
     """What the walk needs from ``login_flow``: the sealed tab, a navigation (``None``
     or Chrome's own ``net::ERR_`` name), the main frame's ``(URL, loader id)``, the
-    host gate on a URL, a note of where the main frame landed (``SiteHosts.land``) and
-    the login's step tracker."""
+    host gate on a URL, a note of where the main frame landed
+    (``vault_site.DiscoveryHosts.land``), the login's step tracker and the login's
+    ``site`` (``""`` when a refusal need not name a host of it)."""
 
     tab: Tab
     navigate: Callable[[str], Awaitable[str | None]]
@@ -92,6 +97,23 @@ class Ops(NamedTuple):
     allowed: Callable[[str], bool]
     land: Callable[[str], None]
     at: Callable[[str], None]
+    site: str = ""
+
+
+class Blocked(NamedTuple):
+    """The walk met a host of the site the gate does not allow: the page it was taken
+    to, or the best sign-in link on a page. Nothing was typed there."""
+
+    host: str
+
+
+def _held(ops: Ops, url: str) -> str | None:
+    """The host of ``url`` when it is a host of the login's site that the gate does
+    not allow, else ``None``."""
+    host = vault_site.https_host(url)
+    if host and ops.site and vault_site.host_in_site(host, ops.site):
+        return None if ops.allowed(url) else host
+    return None
 
 
 def trusted_hosts(site: str) -> frozenset[str]:
@@ -151,19 +173,40 @@ def _noted(records: list[dict[str, object]], ranked: list[dict[str, object]]) ->
     login_trace.note(controls=len(records), candidates=best)
 
 
+def _blocked_link(ops: Ops, records: list[dict[str, object]]) -> Blocked | None:
+    """The host the likeliest sign-in link of the page leads to, when only the gate
+    keeps it from being followed (an anchor to a host of the site that is not
+    allowed)."""
+
+    def held(href: str) -> bool:
+        return _held(ops, href) is not None
+
+    for record in login_form.rank_links(records, held):
+        host = _held(ops, str(record.get("href") or ""))
+        if host:
+            return Blocked(host)
+    return None
+
+
 async def _page(
     ops: Ops, trusted: frozenset[str], followed: set[tuple[object, ...]], hop: int
-) -> Found | dict[str, object] | str:
+) -> Found | dict[str, object] | Blocked | str:
     """Poll the page for up to :data:`WAIT_S`: its form (a :class:`Found`), else the
-    likeliest not-yet-followed sign-in link, else why there is neither."""
+    likeliest not-yet-followed sign-in link, else why there is neither (a
+    :class:`Blocked` when the way on leads to a host of the site the gate does not
+    allow, else a sentence)."""
     ops.at("looking for the sign-in form or link")
     deadline = time.monotonic() + WAIT_S
     weak: Found | None = None
+    blocked: Blocked | None = None
     while True:
         url, _loader = await ops.main()
         ops.land(url)
         if not ops.allowed(url):
-            return "the page moved to a host outside the site"
+            host = _held(ops, url)
+            return (
+                Blocked(host) if host else "the page moved to a host outside the site"
+            )
         state = await login_form.probe(ops.tab)
         login_trace.fields(state)
         if weak is not None and weak.url != url:
@@ -183,10 +226,11 @@ async def _page(
             _noted(records, fresh)
             if fresh:
                 return fresh[0]
+            blocked = _blocked_link(ops, records) or blocked
             if kind == "weak":
                 weak = Found(state, url, url)
         if time.monotonic() >= deadline:
-            return weak or "no sign-in form, link or button was found"
+            return weak or blocked or "no sign-in form, link or button was found"
         await asyncio.sleep(POLL_S)
 
 
@@ -208,7 +252,7 @@ async def _follow(ops: Ops, record: dict[str, object]) -> str | None:
     return None
 
 
-async def _walk(ops: Ops, home: str, trusted: frozenset[str]) -> Found | str:
+async def _walk(ops: Ops, home: str, trusted: frozenset[str]) -> Found | Blocked | str:
     ops.at("loading the site's home page")
     error = await ops.navigate(home)
     if error:
@@ -233,10 +277,10 @@ async def _walk(ops: Ops, home: str, trusted: frozenset[str]) -> Found | str:
 
 async def discover(
     ops: Ops, home: str, trusted: frozenset[str], budget_s: float
-) -> Found | str:
+) -> Found | Blocked | str:
     """Open ``home`` and walk to a sign-in form (see the module doc): the page that
-    shows it, or why none was found (a sentence, never page content), within
-    ``budget_s`` seconds."""
+    shows it, or why none was found (a :class:`Blocked` host, or a sentence, never
+    page content), within ``budget_s`` seconds."""
     limit = asyncio.timeout(budget_s)
     try:
         async with limit:

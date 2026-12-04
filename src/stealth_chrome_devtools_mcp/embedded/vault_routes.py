@@ -1,5 +1,5 @@
-"""The login vault's five HTTP routes (T-19366): unlock, lock, status, caller-python,
-and (T-22231) add.
+"""The login vault's HTTP routes (T-19366): unlock, lock, status, caller-python,
+(T-22231) add and (T-23723) discover.
 
 Custom routes of the backend's own app, NOT MCP tools: a model cannot call a
 route. They sit behind the backend's bearer-token middleware like every other
@@ -29,6 +29,15 @@ holds the passphrase.
   ``{"added": true, "entries": n}`` or ``409`` ``{"error", "reason"}`` with a reason of
   ``locked``, ``tainted``, ``exists``, ``full`` or ``changed``, ``400`` for a request it
   will not take. The reply holds no entry content and no error text echoes the body.
+* ``POST /_stealth/vault/discover`` body ``{"instance_id", "site"}``: walk the
+  browser ``instance_id`` (one the CLI spawned) from ``https://site/`` to the site's
+  sign-in form and answer which hosts of the site the sign-in used, for the person
+  running ``stealthy vault add SITE`` or ``stealthy login pin LABEL`` to record
+  (:mod:`login_pin`). **Nothing is typed, nothing is read from the vault and nothing is
+  written**; it needs no key. Answers ``{"found": true, "hosts", "form_host",
+  "notes"}`` or ``{"found": false, "reason"}``, ``409`` ``{"error"}`` for a browser the
+  walk may not use or a walk that ran out of time, ``400`` for a request it will not
+  take.
 * ``GET /_stealth/vault/caller-python``: ``{"ran": <tool name>|null}``, the first
   tool that ran caller Python in this backend since it started. The CLI asks every
   backend the registry knows before it creates a vault, and again before an
@@ -66,6 +75,7 @@ STATUS_PATH = "/_stealth/vault/status"
 CALLER_PYTHON_PATH = "/_stealth/vault/caller-python"
 TRACE_PATH = "/_stealth/vault/trace"
 ADD_PATH = "/_stealth/vault/add"
+DISCOVER_PATH = "/_stealth/vault/discover"
 
 #: The fields of a plain password login the CLI builds: nothing else is accepted.
 _ADD_FIELDS = frozenset(
@@ -144,12 +154,27 @@ def _parse_add(body: object) -> tuple[str, dict[str, object]] | str:
         vault_store.validate({label: new})
     except ValueError:
         return "the entry is not valid"
-    if (host := vault_store.login_url_host(new.get("login_url"))) and not (
-        vault_site.site_problem(new["site"]) is None
-        and vault_site.host_in_site(host, str(new["site"]).removeprefix("www."))
-    ):
-        return "the site must be the sign-in page's host, or a parent of it you own"
+    if why := _site_problem(new):
+        return why
     return label, new
+
+
+def _site_problem(entry: dict[str, object]) -> str | None:
+    """Why the entry's site cannot hold what it says (a sign-in page on another site,
+    a recorded host of another site), else ``None``."""
+    site = str(entry["site"]).removeprefix("www.")
+    if host := vault_store.login_url_host(entry.get("login_url")):
+        if vault_site.site_problem(entry["site"]) or not vault_site.host_in_site(
+            host, site
+        ):
+            return "the site must be the sign-in page's host, or a parent of it you own"
+    else:
+        named = entry.get("hosts")
+        if isinstance(named, list) and not all(
+            vault_site.host_in_site(str(h), site) for h in named
+        ):
+            return "a login that names only its site records only hosts of that site"
+    return None
 
 
 def _add_refusal(refusal: Exception) -> tuple[str, str]:
@@ -194,6 +219,40 @@ async def _add(request: Request) -> Response:
     return JSONResponse({"added": True, "entries": count})
 
 
+def _parse_discover(body: object) -> tuple[str, str] | str:
+    """``(instance_id, site)`` of a walk, or the sentence saying why not."""
+    if not isinstance(body, dict) or set(body) != {"instance_id", "site"}:
+        return "the body must be exactly an 'instance_id' and a 'site'"
+    instance, site = body["instance_id"], body["site"]
+    if not isinstance(instance, str) or not isinstance(site, str):
+        return "'instance_id' and 'site' must be strings"
+    return vault_site.site_problem(site) or (instance, site)
+
+
+async def _discover(request: Request) -> Response:
+    # the browser and the page walk are the backend's: nothing of them at import time
+    from stealth_chrome_devtools_mcp.embedded import login_pin
+    from stealth_chrome_devtools_mcp.embedded import tool_runtime as rt
+    from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
+
+    raw = await request.body()
+    try:
+        parsed = (
+            "the request is too large"
+            if len(raw) > _MAX_BODY_BYTES
+            else _parse_discover(await request.json())
+        )
+    except ValueError:
+        parsed = "the body must be JSON"
+    if isinstance(parsed, str):
+        return _bad_request(parsed)
+    try:
+        answer = await login_pin.discover(rt.browser_manager, *parsed)
+    except ToolError as refusal:
+        return JSONResponse({"error": str(refusal)}, status_code=409)
+    return JSONResponse(answer)
+
+
 async def _lock(_request: Request) -> Response:
     vault_store.lock()
     return JSONResponse({"locked": True})
@@ -226,5 +285,8 @@ def install(server: FastMCP) -> None:
         _caller_python
     )
     server.custom_route(ADD_PATH, methods=["POST"], include_in_schema=False)(_add)
+    server.custom_route(DISCOVER_PATH, methods=["POST"], include_in_schema=False)(
+        _discover
+    )
     server.custom_route(TRACE_PATH, methods=["GET"], include_in_schema=False)(_trace)
     _routed.add(server)

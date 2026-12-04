@@ -12,6 +12,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     browser_cmdline,
     browser_trust,
     login_flow,
+    login_launch,
     login_seal,
     vault_crypto,
     vault_store,
@@ -401,7 +402,7 @@ async def test_a_command_line_that_cannot_be_read_is_refused_not_assumed_clean(
     monkeypatch,
 ):
     unlocked_vault({"work": password_entry()})
-    monkeypatch.setattr(login_flow, "_ARGV_RETRY_S", 0)
+    monkeypatch.setattr(login_launch, "_ARGV_RETRY_S", 0)
     monkeypatch.setattr(browser_cmdline, "arguments", lambda pid: [])
     with pytest.raises(ToolError) as caught:
         await login_flow.run(_Manager(), "inst-1", "work", "c")

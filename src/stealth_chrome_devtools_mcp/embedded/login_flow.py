@@ -44,12 +44,11 @@ import contextvars
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, TypeVar, cast
 
 from nodriver import cdp
 
 from stealth_chrome_devtools_mcp.embedded import (
-    browser_cmdline,
     browser_trust,
     debug_port_guard,
     login_cause,
@@ -59,6 +58,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_frames,
     login_freeze,
     login_home,
+    login_launch,
     login_seal,
     login_settle,
     login_trace,
@@ -105,9 +105,6 @@ CLOSE_BUDGET_S = 15.0
 POLL_S = 0.4
 #: The delay between key presses; a person's, so a page's key handlers behave.
 KEY_DELAY_S = 0.03
-#: A live Linux Chrome reads an EMPTY argv for a moment while its launcher execs.
-_ARGV_ATTEMPTS = 5
-_ARGV_RETRY_S = 0.2
 #: Outside-the-login-hosts must be seen on this many polls in a row (redirect chains).
 _STABLE_POLLS = 2
 #: A rejection (and the freeze it causes) needs POSITIVE evidence, seen on this
@@ -136,6 +133,8 @@ def launch_refusal(options: object, cmdline: list[str]) -> str | None:
     ``-flag``, ``/flag``, any case, ``=value``): see :mod:`browser_trust`."""
     return browser_trust.switch_refusal(options, cmdline)
 
+
+_T = TypeVar("_T")
 
 #: What ``run`` answers: outcome, label, detail, ``closed_devtools_windows`` (DevTools
 #: windows the login closed) and its ``trace`` (:mod:`login_trace`, never a secret).
@@ -252,15 +251,36 @@ async def _run(
     if entry.get("frozen"):
         command = login_cause.command(f"stealthy login edit {label}")
         raise ToolError(FROZEN_REFUSAL.format(command=command))
+    answer, windows, closed = await sealed(
+        browser_manager, instance_id, lambda tab: _sealed_login(tab, entry)
+    )
+    result = _answer(label, answer[0], answer[1], windows)
+    if not closed:
+        result["detail"] = f"{result['detail']}{UNCLOSED_NOTE}"
+    return result
+
+
+async def sealed(
+    browser_manager: BrowserManager,
+    instance_id: str,
+    work: Callable[[Tab], Awaitable[_T]],
+) -> tuple[_T, int, bool]:
+    """Run ``work(tab)`` in a tab of this backend's own, sealed (:mod:`login_seal`), in
+    ``instance_id``'s browser: ``(its answer, the DevTools windows closed meanwhile,
+    whether the tab is known closed)``. The ONE place a sealed tab is begun, guarded,
+    bounded by :data:`LOGIN_BUDGET_S` and cleaned up, for a login and for a person's
+    walk to a sign-in form (:mod:`login_pin`) alike; raises :class:`LoginTimedOutError`
+    when the budget runs out."""
     data = await browser_manager.get_instance(instance_id)
     if not data:
         raise instance_not_found(instance_id)
     browser = data["browser"]
-    await _check_launch(data.get("options"), browser)
+    await login_launch.check(data.get("options"), browser)
     login_seal.begin(instance_id, int(browser.config.port))
     tab = None
     timed_out = False
-    result: LoginResult = {}
+    answer: _T | None = None
+    windows = 0
     closed_before = debug_port_guard.closed_windows(browser)
     try:
         # If the guard ends mid-login (its connection dropped, the browser lives)
@@ -277,7 +297,7 @@ async def _run(
                 async with budget:
                     _at("opening its tab")
                     tab = await _open_sealed_tab(browser, instance_id)
-                    outcome, detail = await _sealed_login(tab, entry)
+                    answer = await work(tab)
             except TimeoutError:
                 if not budget.expired():
                     raise
@@ -286,7 +306,6 @@ async def _run(
                 timed_out = True
             else:
                 windows = debug_port_guard.closed_windows(browser) - closed_before
-                result = _answer(label, outcome, detail, windows)
     finally:
         closed = await _finish(browser_manager, instance_id, tab)
     if timed_out:
@@ -297,9 +316,7 @@ async def _run(
             f" (it was {_STEP.get()})"
             + ("; its tab is closed" if closed else UNCLOSED_NOTE)
         )
-    if not closed:
-        result["detail"] = f"{result['detail']}{UNCLOSED_NOTE}"
-    return result
+    return cast("_T", answer), windows, closed
 
 
 def _answer(label: str, outcome: str, detail: str, windows: int) -> LoginResult:
@@ -405,38 +422,6 @@ async def _provider(
         "closed_devtools_windows": inner.get("closed_devtools_windows", 0),
         "trace": inner.get("trace", []),
     }
-
-
-async def _check_launch(options: object, browser: object) -> None:
-    pid = getattr(browser, "_process_pid", None) or getattr(
-        getattr(browser, "_process", None), "pid", None
-    )
-    cmdline: list[str] = []
-    for attempt in range(_ARGV_ATTEMPTS):
-        cmdline = browser_cmdline.arguments(pid) if pid else []
-        if cmdline:
-            break
-        if attempt < _ARGV_ATTEMPTS - 1:
-            await asyncio.sleep(_ARGV_RETRY_S)
-    if not cmdline:
-        raise ToolError(
-            "the browser's command line could not be read, so it cannot be shown "
-            "free of proxy and certificate overrides; vault logins are refused "
-            "(try again, or use a browser from `spawn_browser`)"
-        )
-    reason = (
-        launch_refusal(options, cmdline)
-        or browser_trust.environment_refusal(
-            browser_trust.process_environment(pid) if pid else None
-        )
-        or browser_trust.profile_refusal(
-            getattr(options, "user_data_dir", None)
-            or browser_trust.user_data_dir_of(cmdline)
-        )
-        or browser_trust.policy_refusal()
-    )
-    if reason:
-        raise ToolError(reason)
 
 
 #: Said when the login tab could not be closed (it stays sealed, hidden from tools).
@@ -582,9 +567,9 @@ Ready = Callable[[dict[str, bool], str], bool]
 
 
 def _land(hosts: list[str], url: str) -> None:
-    """Tell a site-only entry's gate where the main frame now is (see
-    ``vault_site.SiteHosts.land``); an entry with a login URL has no such gate."""
-    if isinstance(hosts, vault_site.SiteHosts):
+    """Tell a walk's gate where the main frame now is (``vault_site.DiscoveryHosts``,
+    which a person's ``add`` and ``pin`` use and a login never does)."""
+    if isinstance(hosts, vault_site.DiscoveryHosts):
         hosts.land(url)
 
 
@@ -622,7 +607,9 @@ async def _navigate(tab: Tab, url: str) -> str | None:
     return None
 
 
-def _ops(tab: Tab, hosts: list[str], home: str = "") -> login_discover.Ops:
+def _ops(
+    tab: Tab, hosts: list[str], home: str = "", site: str = ""
+) -> login_discover.Ops:
     """The tab, navigation, URL read, host gate and landing note the walk of
     :mod:`login_discover` uses (looked up at call time, so each stays one function)."""
     return login_discover.Ops(
@@ -632,6 +619,7 @@ def _ops(tab: Tab, hosts: list[str], home: str = "") -> login_discover.Ops:
         login_home.gate(hosts, home),
         lambda url: _land(hosts, url),
         _at,
+        site,
     )
 
 
@@ -698,13 +686,26 @@ async def _find_form(
         budget = login_discover.FALLBACK_BUDGET_S
     else:
         home, budget = f"https://{site}/", login_discover.SITE_BUDGET_S
+    trusted = login_discover.trusted_hosts(site)  # + the hosts a person recorded
+    if login_url is None:
+        trusted |= frozenset(hosts)
     found = await login_discover.discover(
-        _ops(tab, hosts), home, login_discover.trusted_hosts(site), budget
+        _ops(tab, hosts, site=site), home, trusted, budget
     )
     if isinstance(found, login_discover.Found):
         _FORM_HOST.set(urllib.parse.urlsplit(found.url).hostname or "")
         return found
-    return stopped or _no_form_found(site, found)
+    return stopped or _unfound(site, hosts, found)
+
+
+def _unfound(
+    site: str, hosts: list[str], found: login_discover.Blocked | str
+) -> tuple[str, str]:
+    """The outcome of a walk that reached no form: the host it was kept from (a host of
+    the site this login does not allow), else why there was none."""
+    if isinstance(found, login_discover.Blocked):
+        return login_frames.not_allowed(_LABEL.get(), hosts, found.host)
+    return _no_form_found(site, found)
 
 
 async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
@@ -712,7 +713,6 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
         hosts = vault_site.hosts_of(entry)
     except vault_site.SiteError as exc:  # a vault edited by hand: nothing is typed
         raise ToolError(f"this login's site cannot limit a password: {exc}") from None
-    await vault_site.watch(hosts, tab)  # every committed hop, not what a poll sees
     found = await _find_form(tab, entry, hosts)
     if not isinstance(found, login_discover.Found):
         return found

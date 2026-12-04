@@ -310,31 +310,29 @@ async def try_it(
     return result, instance, files
 
 
-def cmd_try(args: argparse.Namespace) -> int:
-    """``stealthy login try LABEL --watch``; see the module docstring."""
+Route = Callable[..., Awaitable[tuple[int, dict[str, object]]]]
+
+
+def reach(backend: dict[str, object]) -> tuple[Call, Route]:
+    """Prove ``backend`` is the one that holds this shell's token, strictly, and give
+    back what talks to it: ``call(tool, arguments)`` and ``route(method, path, body=...,
+    params=..., patience=...)``, which answers ``(HTTP status, JSON object)``. The proof
+    is made again at every send, and the token goes to the listener only while it is the
+    one that proved itself. ``stealthy login try`` and ``stealthy login pin`` (and the
+    walk ``vault add`` makes) all reach a backend this way."""
     import httpx
 
-    from stealth_chrome_devtools_mcp import cli_login_fleet
-    from stealth_chrome_devtools_mcp.cli_login import _RefusedError, _require_terminal
+    from stealth_chrome_devtools_mcp.cli_login import _RefusedError
     from stealth_chrome_devtools_mcp.embedded import (
         backend_client,
         backend_token,
         backend_trust,
         singleton,
-        vault_routes,
     )
 
-    _require_terminal("try")
-    backend = cli_login_fleet.unlocked_backend()
-    if backend is None:
-        raise _RefusedError(
-            "no backend of this release holds the vault unlocked, so nothing can "
-            "be signed in",
-            hint="`stealthy login unlock` first (it asks for the passphrase)",
-        )
-    port = int(backend["port"])  # type: ignore[call-overload]
+    port = int(str(backend["port"]))
     url = singleton._backend_http_url(port)
-    trace_url = url.split("/mcp")[0] + vault_routes.TRACE_PATH
+    root = url.split("/mcp")[0]
     who = f"the backend on port {port}"
     with httpx.Client(trust_env=False, timeout=5.0) as probe:  # again, at the send
         if refused := backend_token.prove(probe, url, who):  # strict, every time
@@ -345,19 +343,53 @@ def cmd_try(args: argparse.Namespace) -> int:
             url, name, arguments, budget_seconds=240.0
         )
 
-    async def poll() -> list[dict[str, object]]:
-        # the token goes to the listener only while it is the one that proved itself
+    async def route(
+        method: str,
+        path: str,
+        *,
+        body: object = None,
+        params: dict[str, str] | None = None,
+        patience: float = 5.0,
+    ) -> tuple[int, dict[str, object]]:
         proved = await backend_trust.avouch(url, who)
         if isinstance(proved, str):
             raise backend_trust.UntrustedBackendError(proved)
-        async with httpx.AsyncClient(trust_env=False, timeout=5.0) as client:
-            reply = await client.get(
-                trace_url,
-                params={"label": args.label},
-                headers=backend_trust.token_headers(trace_url, proved),
+        async with httpx.AsyncClient(trust_env=False, timeout=patience) as client:
+            reply = await client.request(
+                method,
+                root + path,
+                params=params,
+                json=body,
+                headers=backend_trust.token_headers(root + path, proved),
             )
-        body = reply.json()
-        return body.get("steps", []) if isinstance(body, dict) else []
+        answer = reply.json()
+        return reply.status_code, answer if isinstance(answer, dict) else {}
+
+    return call, route
+
+
+def cmd_try(args: argparse.Namespace) -> int:
+    """``stealthy login try LABEL --watch``; see the module docstring."""
+    from stealth_chrome_devtools_mcp import cli_login_fleet
+    from stealth_chrome_devtools_mcp.cli_login import _RefusedError, _require_terminal
+    from stealth_chrome_devtools_mcp.embedded import vault_routes
+
+    _require_terminal("try")
+    backend = cli_login_fleet.unlocked_backend()
+    if backend is None:
+        raise _RefusedError(
+            "no backend of this release holds the vault unlocked, so nothing can "
+            "be signed in",
+            hint="`stealthy login unlock` first (it asks for the passphrase)",
+        )
+    call, route = reach(backend)
+
+    async def poll() -> list[dict[str, object]]:
+        _status, body = await route(
+            "GET", vault_routes.TRACE_PATH, params={"label": args.label}
+        )
+        steps = body.get("steps", [])
+        return steps if isinstance(steps, list) else []
 
     print(cli_style.dim(f"signing {args.label} in, in a window you can watch"))
     result, _instance, _files = asyncio.run(

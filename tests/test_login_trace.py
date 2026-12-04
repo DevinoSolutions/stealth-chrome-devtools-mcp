@@ -22,6 +22,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     debug_port_guard,
     login_cause,
     login_flow,
+    login_launch,
     login_seal,
     login_trace,
     vault_store,
@@ -306,7 +307,7 @@ def scripted(monkeypatch):
     monkeypatch.setattr(vault_store, "entry", lambda _label: entry)
     monkeypatch.setattr(vault_store, "audit", lambda *a, **k: audits.append((a, k)))
     monkeypatch.setattr(vault_store, "freeze", lambda _label: None)
-    monkeypatch.setattr(login_flow, "_check_launch", nothing)
+    monkeypatch.setattr(login_launch, "check", nothing)
     monkeypatch.setattr(login_flow, "_open_sealed_tab", nothing)
     monkeypatch.setattr(login_flow, "_finish", closed)
     monkeypatch.setattr(login_seal, "begin", lambda *_a: None)
