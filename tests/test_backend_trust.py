@@ -1461,14 +1461,16 @@ def test_a_connection_dropped_mid_request_keeps_the_record_of_the_backend_we_lau
     server.listen(8)
     port = server.getsockname()[1]
     resets: list[int] = []
+    # l_onoff=1, l_linger=0: close() sends a reset. Two shorts on Windows, two ints
+    # on POSIX (the wrong width is EINVAL there, and the thread died holding the
+    # connection open).
+    linger = struct.pack("hh" if os.name == "nt" else "ii", 1, 0)
 
     def reset_twice_then_leave() -> None:
         for _ in range(2):
             conn, _addr = server.accept()
             conn.recv(1)  # the request has started; now break it without an answer
-            conn.setsockopt(
-                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh", 1, 0)
-            )
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
             conn.close()
             resets.append(1)
         server.close()  # now nothing listens
