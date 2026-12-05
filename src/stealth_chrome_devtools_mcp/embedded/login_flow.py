@@ -19,7 +19,8 @@ OUTCOME, never a credential: ``logged_in``, ``already_logged_in``, ``needs_totp`
    script) and require :func:`origin_allowed`; a page that fails it gets nothing
    typed and the call raises;
 5. type with :func:`text_entry.type_characters` (real key events, as a person
-   types), Enter, and wait up to :data:`OUTCOME_WAIT_S` for an outcome;
+   types), :func:`login_frames.before_enter` (focus the field again, re-read where the
+   form sends: after the username too), Enter, wait up to :data:`OUTCOME_WAIT_S`;
 6. in ``finally``, always: clear every password field, close the tab, drop the
    seal. A call cancelled mid-login still runs the cleanup to its end.
 
@@ -711,9 +712,12 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
     if refusal := await _framed_elsewhere(tab, hosts, state):
         return refusal
     if state["username"]:
-        if await _type_into(tab, "username", entry["username"], hosts) is None:
+        field = await _type_into(tab, "username", entry["username"], hosts)
+        if field is None:
             return "needs_user", "the username field did not take all of the typed text"
         if not state["password"]:
+            _at("checking where the form sends the username, again")
+            await login_frames.before_enter(tab, _gate(hosts), field, "username")
             stopped = await _after_username(tab, hosts)
             if stopped is not None:
                 return stopped
@@ -800,8 +804,7 @@ async def _password_step(
     marks = await login_evidence.session_marks(tab, urls)
     baseline = _Baseline(urls, marks, form_url, bool(typed.get("error")), home)
     _at("checking where the form sends the password, again")
-    if why := await login_frames.before_enter(tab, _gate(hosts), field):
-        raise ToolError(why)
+    await login_frames.before_enter(tab, _gate(hosts), field, "password")
     _at("pressing Enter after the password")
     await text_entry.press_enter(tab)
     _at("waiting for the page's answer")

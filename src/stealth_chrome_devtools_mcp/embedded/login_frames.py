@@ -33,10 +33,12 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_form,
     login_form_action,
     login_trace,
+    text_entry,
     vault_site,
     vault_store,
 )
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
+from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -224,29 +226,34 @@ async def framed_elsewhere(
 ORIGIN_REFUSAL = (
     "the page is not on a host this login may be used on; nothing was typed"
 )
-#: The same before Enter, when the password is already typed: it is cleared, not sent.
+#: The same before Enter, when the {kind} (username or password) is already typed: it
+#: is cleared, not sent.
 _ORIGIN_REFUSAL_AT_ENTER = (
-    "the page is not on a host this login may be used on; the password was cleared "
+    "the page is not on a host this login may be used on; the {kind} was cleared "
     "and nothing was submitted"
 )
+#: What the trace says of a refusal at Enter (before typing it says "not typed").
+_NOTE_AT_ENTER = "cleared, not submitted"
 _UNREADABLE = (
     "the sign-in form could not be read to check where it sends the password, so {did}"
     "; try again, or watch it"
 )
 
 
-async def _action_refusal(gate: Gate, field: Field, head: str, did: str) -> str:
+async def _action_refusal(
+    gate: Gate, field: Field, head: str, did: str, noted: str = "not typed"
+) -> str:
     """``""`` when the form around ``field`` sends to a login host or to none, else the
     refusal: ``head`` and the clause for a host that is not one, or, for an action that
     cannot be read (never taken for "no form"), a sentence of its own (``did`` says
-    what was and was not done)."""
+    what was and was not done, ``noted`` is how the trace opens its note of it)."""
     try:
         action = await login_form_action.form_action(field)
     except login_form_action.FormActionUnreadableError:
         login_trace.note(gate=f"{did}: the form's action could not be read")
         return _UNREADABLE.format(did=did)
     if action is not None and not gate.allowed(action, gate.hosts):
-        return head + _refused(gate, "the form's action", action)
+        return head + _refused(gate, "the form's action", action, noted)
     return ""
 
 
@@ -277,28 +284,55 @@ async def type_gate(tab: Tab, gate: Gate, field: Field, frame_id: str | None) ->
     return ""
 
 
-async def before_enter(tab: Tab, gate: Gate, field: Field) -> str:
-    """The form-action check again, on the same ``field``, right before Enter submits
-    what was typed in it: ``""`` when it still sends to a login host, else the refusal,
-    after every password field was cleared (:func:`login_form.clear_passwords`).
+async def before_enter(
+    tab: Tab, gate: Gate, field: Field, kind: str = "password"
+) -> None:
+    """Right before Enter submits what was typed into ``field`` (``kind``: the
+    ``"username"`` of a first step or the ``"password"``): focus ``field`` again, so
+    Enter goes to the field the gate judged and not to whatever a script focused since
+    (the one way a field is focused, ``field.focus()``, whichever process it is in),
+    then read the form-action check again on that same field.
+
+    Returns when the form still sends to a login host. Otherwise the typed text is
+    cleared (every password field, :func:`login_form.clear_passwords`, or the username
+    field) and the refusal raised, so nothing is submitted.
 
     It closes the window between the typing and the key (a script that adds a default
     button on the first ``input``). It does not stop a page that changes the form after
     this read, or a script of an allowed host, which can read the field anyway."""
+    await field.focus()
     why = await _action_refusal(
         gate,
         field,
-        _ORIGIN_REFUSAL_AT_ENTER,
-        "the password was cleared and nothing was submitted",
+        _ORIGIN_REFUSAL_AT_ENTER.format(kind=kind),
+        f"the {kind} was cleared and nothing was submitted",
+        _NOTE_AT_ENTER,
     )
     if why:
-        await login_form.clear_passwords(tab)
-    return why
+        await (
+            login_form.clear_passwords(tab)
+            if kind == "password"
+            else _clear_field(field)
+        )
+        raise ToolError(why)
 
 
-def _refused(gate: Gate, what: str, url: str) -> str:
+async def _clear_field(field: Field) -> None:
+    """Set ``field`` to ``""``. Best effort, like :func:`login_form.clear_passwords`: a
+    field that has gone has nothing left to clear, and the tab is closed next."""
+    try:
+        await field.apply(text_entry.CLEAR_JS)
+    except Exception as error:  # noqa: BLE001  PERMANENT(clearing is best effort; the tab is closed next)
+        debug_logger.log_debug(
+            "login_frames",
+            "clear_field",
+            f"the field could not be cleared: {type(error).__name__}",
+        )
+
+
+def _refused(gate: Gate, what: str, url: str, noted: str = "not typed") -> str:
     host = _host(url)
-    login_trace.note(gate=f"not typed: {what} is on {_shown(host)}")
+    login_trace.note(gate=f"{noted}: {what} is on {_shown(host)}")
     clause = f": {what} is on {_shown(host)}"
     if host and gate.allowed(url, [host]):
         if not _of_site(gate.site, host):

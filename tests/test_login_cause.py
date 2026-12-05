@@ -353,3 +353,14 @@ def test_a_refusal_never_carries_the_username_or_password_it_was_typed_with():
         login_trace.end(token)
     for text in (str(error), *facts.values()):
         assert "alice-the-user" not in text and "Tr0ub4dor" not in text, text
+
+
+def test_the_two_causes_a_refusal_at_enter_can_end_in_do_not_claim_nothing_was_typed():
+    """T-24770: a refusal right before Enter comes after the typing, so "nothing was
+    typed" is false for it; the sentence must be true whether the refusal came before
+    the typing or at Enter (typed, cleared, not submitted)."""
+    for cause in ("host_not_allowed", "form_unreadable"):
+        sentence = login_cause.CAUSES[cause]
+        assert "so nothing was typed" not in sentence, cause
+        assert "so nothing was submitted" in sentence, cause
+        assert "what was typed was cleared" in sentence, cause
