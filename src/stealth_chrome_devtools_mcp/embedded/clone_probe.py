@@ -393,7 +393,10 @@ class CloneProbe:
                 await self._own_check(browser)
         except TimeoutError:
             return False
-        except Exception:  # noqa: BLE001  PERMANENT(T-23932: every way our own connection fails is the finding)
+        except Exception as exc:  # noqa: BLE001  PERMANENT(T-23932: every way our own connection fails is the finding)
+            debug_logger.log_info(
+                _COMPONENT, "own_connection", f"failed ({type(exc).__name__})"
+            )
             return True
         return False
 
