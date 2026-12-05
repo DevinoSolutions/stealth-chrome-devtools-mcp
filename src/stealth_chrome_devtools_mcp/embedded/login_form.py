@@ -92,10 +92,23 @@ MIN_BOX_PX = 8
 #: the isolated world's own prototypes, and nothing leaves the page except booleans
 #: and (for :func:`find_field`) one node reference.
 _LIB_JS = (
-    "const MIN_BOX = "
+    page_natives.NATIVE_JS
+    + "const MIN_BOX = "
     + str(MIN_BOX_PX)
     + ";"
     + """
+// A page can name a field like a member of its form (an ``<input name=action>``),
+// which then answers for it, in every world (measured: the document is not shadowed
+// in this one). What a FORM, or an element that may be one, is asked is asked of the
+// interface.
+const [attrOf, parentOf, boxOf] = [
+    native(Element, 'getAttribute'), native(Node, 'parentElement'),
+    native(Element, 'getBoundingClientRect'),
+];
+// ``inert`` is an HTML element's: the getter throws for an SVG one, which has none.
+const inertOf = (el) => {
+    try { return native(HTMLElement, 'inert').call(el); } catch (e) { return false; }
+};
 const visible = (el) => {
     if (el.disabled) return false;
     if (el.getClientRects().length === 0) return false;
@@ -123,9 +136,11 @@ const why = (el) => {
     if (el.getAttribute('tabindex') === '-1') return 'tabindex';
     let [left, top, right, bottom] = [box.left, box.top, box.right, box.bottom];
     let fixed = false;
-    for (let up = el; up; up = up.parentElement) {
+    for (let up = el; up; up = parentOf.call(up)) {
         const style = up === el ? own : getComputedStyle(up);
-        if (up.getAttribute('aria-hidden') === 'true' || up.inert) return 'aria-hidden';
+        if (attrOf.call(up, 'aria-hidden') === 'true' || inertOf(up)) {
+            return 'aria-hidden';
+        }
         if (parseFloat(style.opacity) < 0.05) return 'opacity';
         if (style.position === 'fixed') fixed = true;
         if (/rect\\(\\s*0(px)?[ ,]+0(px)?[ ,]+0(px)?[ ,]+0(px)?\\s*\\)/.test(style.clip)
@@ -136,7 +151,7 @@ const why = (el) => {
         const clipX = style.overflowX !== 'visible';
         const clipY = style.overflowY !== 'visible';
         if (!edge && up !== el && (clipX || clipY)) {
-            const at = up.getBoundingClientRect();
+            const at = boxOf.call(up);
             if (clipX) {
                 left = Math.max(left, at.left);
                 right = Math.min(right, at.right);
@@ -314,21 +329,6 @@ _CLEAR_JS = """(() => {
 })()"""
 
 
-#: Where the form around a field would send what is typed in it: the default
-#: button's ``formaction`` when it has one (implicit submission, which is what Enter
-#: does, clicks that button: the first submit control the form OWNS in tree order,
-#: nested in it or tied to it by ``form=``; a disabled one included, since a page
-#: that enables it would send there), else the form's own ``action``, both RESOLVED
-#: against the document by the browser. ``null`` for a field in no form (a script
-#: submits those).
-_ACTION_JS = """const form = (target) => {
-    if (!target || !target.form) return null;
-    const fallback = submitters(target.form)[0];
-    return fallback && fallback.hasAttribute('formaction')
-        ? fallback.formAction : target.form.action;
-};"""
-
-
 #: The controls a person would press to reach a sign-in form, in document order, as the
 #: browser's own isolated world sees them. ``reach`` is shared by both scripts below.
 _REACH_JS = """
@@ -352,7 +352,7 @@ const activated = (el) => {
 // password field, or an empty required one (the browser's own ``valueMissing``;
 // ``checkValidity`` fires events). An optional email box alone does not count.
 const wantsFilling = (form) => passwords.some((el) => el.form === form)
-    || Array.from(form.elements).some(
+    || Array.from(native(HTMLFormElement, 'elements').call(form)).some(
         (el) => el.willValidate && el.validity.valueMissing);
 // Pressing ``el`` would submit such a form (T-24029): the activated control submits
 // (``isSubmit``), in the form by nesting or by form=. An anchor with an href activates
@@ -891,19 +891,6 @@ def rank_links(
     return [record for _points, record in ranked]
 
 
-async def form_action(tab: Tab, kind: str, frame_id: str) -> str | None:
-    """Where the form around the visible ``kind`` field of ``frame_id`` submits to,
-    as an absolute URL the browser resolved, or ``None`` when that field is in no
-    form (or is gone)."""
-    picked = "usernames()[0]" if kind == "username" else "passwords[0]"
-    script = "(() => {" + _LIB_JS + _ACTION_JS + f"return form({picked}); }})()"
-    if kind not in KINDS:
-        raise ValueError(f"kind must be one of {KINDS}")
-    result = await _evaluate(tab, cdp.page.FrameId(frame_id), script, by_value=True)
-    value = None if result is None else result.value
-    return value if isinstance(value, str) else None
-
-
 async def wait_for_frame(tab: Tab, frame_id: str) -> None:
     """Return once ``frame_id`` has produced a frame (two animation frames), or after
     :data:`FRAME_WAIT_S`. Best effort: it never raises.
@@ -977,7 +964,6 @@ __all__ = [
     "clear_passwords",
     "error_text",
     "find_field",
-    "form_action",
     "frame_count",
     "holds",
     "link_element",

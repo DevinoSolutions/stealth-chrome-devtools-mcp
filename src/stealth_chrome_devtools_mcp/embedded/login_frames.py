@@ -31,6 +31,7 @@ from nodriver import cdp
 from stealth_chrome_devtools_mcp.embedded import (
     login_cause,
     login_form,
+    login_form_action,
     login_trace,
     vault_site,
     vault_store,
@@ -219,7 +220,8 @@ async def type_gate(tab: Tab, gate: Gate, kind: str, frame_id: str | None) -> st
     """The three checks before a ``kind`` field is typed into, each read from the
     browser (never from page script): the field's own frame is on a login host, the TOP
     frame is too (a login host's page framed inside another site is not typed into),
-    and the form around the field submits to a login host.
+    and the form around the field submits to a login host (a destination that cannot
+    be read is refused, never read as "no form").
 
     ``""`` when all pass; otherwise a clause for the refusal that says which check
     failed, on which host, and the command that would allow it when one would."""
@@ -231,7 +233,11 @@ async def type_gate(tab: Tab, gate: Gate, kind: str, frame_id: str | None) -> st
     for what, url in checks:
         if not gate.allowed(url, gate.hosts):
             return _refused(gate, what, url)
-    action = await login_form.form_action(tab, kind, frame_id)
+    try:
+        action = await login_form_action.form_action(tab, kind, frame_id)
+    except login_form_action.FormActionUnreadableError:
+        login_trace.note(gate="not typed: the form's action could not be read")
+        return ": the form's action could not be read, so where it sends is unknown"
     if action is not None and not gate.allowed(action, gate.hosts):
         return _refused(gate, "the form's action", action)
     login_trace.note(
