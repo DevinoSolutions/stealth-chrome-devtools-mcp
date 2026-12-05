@@ -36,6 +36,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     build_identity,
     client_presence,
     display_context,
+    reader_gone,
     scheduling_lag,
 )
 from stealth_chrome_devtools_mcp.embedded.backend_registry import (
@@ -971,21 +972,20 @@ async def _proxy_streams(client_read, client_write, port: int) -> None:
 
 
 async def _bridge(port: int):
-    """Bind real stdio and run the fast-handshake proxy."""
+    """Bind real stdio and run the proxy; a client that left ends it quietly."""
     from mcp.server.stdio import stdio_server
 
-    async with stdio_server() as (client_read, client_write):
-        try:
-            await _proxy_streams(client_read, client_write, port)
-        finally:
-            # The client disconnected. mcp's stdio_server holds its __aexit__
-            # open until its stdout-writer task finishes, and that task only
-            # ends when the write stream is closed. Without this the process
-            # hangs after every disconnect instead of exiting — one stranded
-            # entrypoint per disconnect. Closing both streams lets stdio_server
-            # tear down so the entrypoint returns and the process exits.
-            await client_write.aclose()
-            await client_read.aclose()
+    with reader_gone.quiet_when_reader_gone():
+        async with stdio_server() as (client_read, client_write):
+            try:
+                await _proxy_streams(client_read, client_write, port)
+            finally:
+                # The client disconnected. stdio_server's __aexit__ waits for its
+                # stdout-writer task, which only ends when the write stream is
+                # closed; without these the process hangs after every disconnect
+                # (one stranded entrypoint each). Close both so it can exit.
+                await client_write.aclose()
+                await client_read.aclose()
 
 
 def run_stdio_proxy(port: int):

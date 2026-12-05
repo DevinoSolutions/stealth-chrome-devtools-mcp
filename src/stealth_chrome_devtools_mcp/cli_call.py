@@ -52,6 +52,7 @@ import sys
 from typing import TYPE_CHECKING
 
 from stealth_chrome_devtools_mcp import cli_render
+from stealth_chrome_devtools_mcp.embedded import reader_gone
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterable, Sequence
@@ -414,71 +415,25 @@ def _unauthorized(exc: BaseException) -> bool:
 
 
 def _reader_gone(exc: BaseException) -> bool:
-    """Is ``exc`` a write to a stdout whose reader has left? Two measured
-    spellings of ONE event: ``BrokenPipeError`` (EPIPE) everywhere, and a bare
-    ``OSError(EINVAL)`` on WINDOWS ONLY (round 4: ``tools --json`` into a real
-    closed pipe answered 3 under the type-keyed row). EINVAL is a broad errno —
-    a cold start's own ``OSError(22)`` would read as 141 — so the arm is scoped
-    to the one platform it was measured on; finding §6.14 owns what is left."""
-    import errno
+    """Is ``exc`` a write to a stdout whose reader has left?
 
-    return isinstance(exc, BrokenPipeError) or (
-        isinstance(exc, OSError)
-        and (exc.errno == errno.EPIPE or (_WINDOWS and exc.errno == errno.EINVAL))
-    )
+    The definition is ``reader_gone``'s, shared with the stdio proxy so the two
+    cannot drift (T-23933); this name stays because the suite patches
+    :data:`_WINDOWS` and a wrapper resolves it at call time.
+    """
+    return reader_gone.is_reader_gone(exc, windows=_WINDOWS)
 
 
 def _abandon_stdout() -> None:
     """Point this process's stdout at the void, once the reader has gone.
 
-    Returning :data:`EXIT_BROKEN_PIPE` is not enough on its own. Whatever
-    ``print`` had buffered is still flushed when the interpreter finalises, that
-    write fails again OUTSIDE every handler there is, and CPython answers with
-    ``Exception ignored in: <_io.TextIOWrapper name='<stdout>'>`` on stderr and
-    exit **120** — a code outside the set this file advertises, produced after
-    the set had been honoured. Re-pointing fd 1 at the null device makes that
-    final flush a no-op, so the code we chose is the code the shell sees.
-
-    Tolerating a missing ``fileno`` is the whole mechanism and not laziness: a
-    captured or replaced ``sys.stdout`` has no descriptor, and a stream that
-    owns none cannot fail to flush one.
-
     Called from TWO places — the verdict in :func:`_run` when a pipe error
-    surfaced inside a tool verb's body, and the ONE flush that ends
-    ``cli.main`` for every verb of both tables (F-891 delta review M1, S2). It
-    is idempotent and costs one ``open``.
-
-    **Nothing in this body may raise.** Both callers sit inside a handler, so
-    an escape here reaches ``sys.excepthook`` — traceback, exit 1, a Sentry
-    ship — from the function whose job is to keep the set closed (round-4 M1:
-    ``os.open`` sat unguarded between two guarded calls and EMFILE took it).
+    surfaced inside a tool verb's body, and the ONE flush that ends ``cli.main``
+    for every verb of both tables (F-891 delta review M1, S2). The mechanism, and
+    why returning :data:`EXIT_BROKEN_PIPE` is not enough without it, is
+    ``reader_gone.abandon_stdout``'s; this name stays because the suite patches it.
     """
-    import os
-
-    try:
-        target = sys.stdout.fileno()
-    except (OSError, ValueError, AttributeError):
-        # A captured or replaced stdout owns no descriptor, so there is no
-        # final flush of one to fail — asked FIRST so the null device is never
-        # opened for a stream that cannot use it (review nit: the old single
-        # statement opened the fd and then abandoned it when `fileno` raised).
-        return
-    try:
-        spare = os.open(os.devnull, os.O_WRONLY)
-    except OSError:
-        # Descriptor exhaustion. The exit flush may then still fail and cost
-        # us 120, but that is the interpreter's code and not an escape of ours.
-        return
-    try:
-        os.dup2(spare, target)
-    except OSError:
-        # A `dup2` that fails leaves fd 1 exactly as it was — the redirect did
-        # not happen, nothing was half-done — so the worst outcome is the 120
-        # this function exists to prevent, never a traceback out of `main`.
-        pass
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(spare)
+    reader_gone.abandon_stdout()
 
 
 def _run(args: argparse.Namespace, body: VerbBody) -> int:
