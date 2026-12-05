@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### One tab whose scan never answers no longer holds the captcha auto-click back by more than a sweep (T-24024)
+
+The captcha monitor scans each tab in a task of its own, but a sweep waited for ALL the scans it had started, up to `SWEEP_WAIT` (1 s), and the loop then slept a whole interval (0.25 s) on top. So when one tab's scan did not answer (a tab Chrome was creating or closing), every other tab went unscanned for 1.25 s: a widget that appeared on the healthy tab right after that sweep began was not even seen until 1.25 s later, then waited its first-click age (0.15 s for hCaptcha, 0.3 s for reCAPTCHA) and the press. The module's own docstring said a stuck tab "holds up no other tab"; it did, for a second. A sweep now waits at most ONE interval for its scans (`SWEEP_WAIT` still caps it for intervals above 1 s), and the loop counts that wait as its sleep, so a stuck scan costs the other tabs nothing beyond the interval they would have waited anyway. Nothing else about the click changed.
+
+- **Seen in CI:** the Linux integration job's `test_the_monitor_clicks_the_widget_fast[hcaptcha]` failed at 1083 ms (publish run 47073770481 attempt 1, v2.1.71) and 1032 ms (PR 441) against its 1 s budget, with 0 ms of page hold; both timelines show one scan "raised CancelledError after 1251-1252 ms" in the sweep before the widget appeared, and the next sweep's scan 1.25 s after the previous one began. The same job passed on the PR run of the same commit. With a tab whose scan never answers listed for the first 1.3 s (run on Windows, 6 runs each): before 797-1027 ms from ready to click, after 98-368 ms. Not reproduced: why that tab's scan hung on Linux. Not changed: the 1 s budget.
+- **Pinned** by `tests/test_captcha_clicker.py::TestMonitor::test_a_stuck_scan_delays_no_other_tab_by_more_than_a_sweep`, at the real `SWEEP_WAIT` and the default interval (the older stuck-tab test shrinks `SWEEP_WAIT` to 50 ms, which hid this): 1.28 s before, 0.27 s after (five runs).
+
 ### A client leaving no longer reports "Error in standalone SSE writer" to Sentry (T-23931)
 
 When a client's session ended (a client's DELETE such as the stdio proxy exiting, or the backend shutting down), the MCP SDK logged `Error in standalone SSE writer` at ERROR with an `anyio.ClosedResourceError` because the stream it was writing had just been closed. Nothing had failed, but each one became a Sentry event (about 1,650 on 2.1.68 to 2.1.70). That one record, matched by logger, message and exception type, is no longer sent; the SDK still writes it to the backend's stderr as before, and every other error from the same logger still is.

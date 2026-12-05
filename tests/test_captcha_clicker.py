@@ -952,6 +952,40 @@ class TestMonitor:
         assert monitor._scans["i1"]["T-1"] is stuck_scan
         assert not stuck_scan.done()
 
+    async def test_a_stuck_scan_delays_no_other_tab_by_more_than_a_sweep(
+        self, monkeypatch
+    ):
+        """T-24024, at the real ``SWEEP_WAIT`` and the DEFAULT interval (the test
+        above shrinks ``SWEEP_WAIT`` to 50 ms, which hides this). A tab whose scan
+        never answers (the Linux CI runner's, twice: a scan cancelled 1.25 s after
+        it began, and a widget clicked 1032-1083 ms after its checkbox was ready)
+        held its whole sweep for ``SWEEP_WAIT`` (1 s), then the loop slept an
+        interval, so a widget that appeared on a healthy tab right after that
+        sweep began was first seen 1.25 s later. A sweep now waits at most one
+        interval (and the loop counts that wait as its sleep), so the widget is
+        seen by the very next sweep: its worst case is the stuck-free one."""
+
+        class Stuck(CaptchaTab):
+            async def send(self, *args, **kwargs):
+                await asyncio.Event().wait()
+
+        interval = captcha_clicker.DEFAULT_INTERVAL
+        busy = CaptchaTab(target_id="T-2")
+        fresh = CaptchaMonitor()  # the default interval, not the fixture's 10 ms
+        try:
+            fresh.start("i1", manager_with(Stuck(target_id="T-1"), busy))
+            await until(lambda: "Target.getTargets" in busy.methods())
+            await asyncio.sleep(0.02)  # the healthy tab's first scan has ended
+            appeared = asyncio.get_running_loop().time()
+            busy.frames.append(frame("hcaptcha", frame_id="F-1"))
+            await until(lambda: presses(busy), seconds=3.0)
+            delay = busy.press_times[0] - appeared
+            # one sweep still held by the stuck scan, then the next sweep's scan
+            assert delay < 2 * interval + 0.1, delay
+            assert not fresh._scans["i1"]["T-1"].done()
+        finally:
+            fresh.cleanup("i1")
+
     async def test_a_failing_tab_does_not_stop_another_tab_forgetting(self, monitor):
         class Broken(CaptchaTab):
             def _reply(self, method, params):

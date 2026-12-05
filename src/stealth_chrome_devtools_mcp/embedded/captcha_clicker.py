@@ -69,8 +69,13 @@ checkbox offset scales with a CSS ``transform: scale()`` on the widget, read
 off its box's quad against its layout width.
 
 Tabs are scanned concurrently, each in a task of its own, and a sweep waits
-for them at most ``SWEEP_WAIT`` seconds: a tab whose renderer is stuck is not
-scanned again until its last scan ends, and holds up no other tab.
+for the scans it started at most ONE INTERVAL (``SWEEP_WAIT`` caps it): a tab
+whose renderer is stuck is not scanned again until its last scan ends, and holds
+up no other tab by more than that. The wait counts as the sweep's sleep, so a
+stuck scan does not stretch the sweep period past the interval either. (Waiting
+``SWEEP_WAIT`` (1 s) and then sleeping an interval, as 2.1.71 did, put a widget
+that appeared just after such a sweep began 1.25 s from its first sight: the
+Linux CI runner's hCaptcha click came 1032 and 1083 ms after ready, T-24024.)
 """
 
 from __future__ import annotations
@@ -114,8 +119,9 @@ JITTER_PX = 3
 #: Bound on every CDP send, so a broken tab cannot hang the scan loop.
 SEND_TIMEOUT = 5.0
 
-#: The most one sweep waits for its tabs' scans; a scan still running then
-#: finishes in the background, and its tab is skipped until it does.
+#: The most one sweep waits for its tabs' scans, whatever the interval (a sweep
+#: waits at most one interval, so this only bites above 1 s); a scan still
+#: running then finishes in the background, and its tab is skipped until it does.
 SWEEP_WAIT = 1.0
 
 #: How old a widget's frame must be before its FIRST click (module docstring).
@@ -744,7 +750,10 @@ class CaptchaMonitor:
             running[key] = asyncio.create_task(self._scan_tab(instance_id, tab))
             started.append(running[key])
         if started:
-            await asyncio.wait(started, timeout=SWEEP_WAIT)
+            # One interval, not SWEEP_WAIT: a scan that has not answered by then
+            # must not hold the sweep, and so every healthy tab, any longer.
+            wait = min(SWEEP_WAIT, self._intervals.get(instance_id, MIN_INTERVAL))
+            await asyncio.wait(started, timeout=wait)
         answered: dict[str, set[str]] = {}
         for key, task in list(running.items()):
             if task.done():
@@ -763,6 +772,7 @@ class CaptchaMonitor:
 
     async def _loop(self, instance_id: str, browser_manager: BrowserManager) -> None:
         while True:
+            began = time.monotonic()
             try:
                 data = await browser_manager.get_instance(instance_id)
                 if not data:
@@ -778,11 +788,14 @@ class CaptchaMonitor:
                 debug_logger.log_debug(
                     "captcha_clicker", "loop", f"scan failed: {type(err).__name__}"
                 )
-            await asyncio.sleep(self._pause(instance_id))
+            await asyncio.sleep(self._pause(instance_id, began))
 
-    def _pause(self, instance_id: str) -> float:
-        """Until the next sweep: the interval, or less when a widget is due sooner."""
+    def _pause(self, instance_id: str, began: float) -> float:
+        """Until the next sweep, which began at *began* (``time.monotonic()``): what
+        is left of the interval, or less when a widget is due sooner. The time a
+        sweep spent waiting on a slow scan is part of its interval."""
         interval = self._intervals.get(instance_id, MIN_INTERVAL)
+        interval = max(0.0, interval - (time.monotonic() - began))
         due = self._next_due.get(instance_id)
         if due is None:
             return interval
