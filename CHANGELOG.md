@@ -10,6 +10,10 @@ Looking for a sign-in form from a site's home page follows the likeliest "sign i
 - **A page that offers "Sign in" only through such a button still counts as offering to sign in** when the walk asks whether a sign-in worked, so it is not mistaken for a signed-in page.
 - **This does not explain github.com.** There, discovery follows one link (a navigation) to `/login` and presses nothing. The page's own script already checks the validity of its autofocused, empty username field as it loads (an `invalid` event with no click, key or submit, seen with a plain navigation and no discovery at all), so what showed the bubble on `https://github.com/login` is not established.
 
+### Two documents no longer name a stale tool count (T-24029)
+
+`CLAUDE.md` told a contributor to update "the `100` in the docs" and `CONTRIBUTING.md` to move "the `97` in the root docs" while the registry serves 102 tools in 14 sections (every other document already said so). No test saw them: the count tests look for "N tools", "N sections" and a few fixed phrasings, and neither sentence has those words. Both sentences now name no number, and a new test reads a backticked number before "in the docs" and a number word before "modules" against the registry.
+
 ### A client leaving no longer reports "Error in standalone SSE writer" to Sentry (T-23931)
 
 When a client's session ended (a client's DELETE such as the stdio proxy exiting, or the backend shutting down), the MCP SDK logged `Error in standalone SSE writer` at ERROR with an `anyio.ClosedResourceError` because the stream it was writing had just been closed. Nothing had failed, but each one became a Sentry event (about 1,650 on 2.1.68 to 2.1.70). That one record, matched by logger, message and exception type, is no longer sent; the SDK still writes it to the backend's stderr as before, and every other error from the same logger still is.

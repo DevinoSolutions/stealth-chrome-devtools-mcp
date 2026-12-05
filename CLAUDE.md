@@ -95,5 +95,5 @@ the result into `server`'s namespace — so the count derives from what the four
 export, not from anything typed. The CLI's `--list-sections` and description string derive
 their numbers from `SECTION_TOOLS`, and a test asserts the printed total equals the
 registry count — so no hand-maintained number can drift. If you add a function to a
-section module's `TOOLS` tuple (or remove one), the count updates itself; update the `100`
+section module's `TOOLS` tuple (or remove one), the count updates itself; update the count
 in the docs to match (the count-assertion test will remind you).

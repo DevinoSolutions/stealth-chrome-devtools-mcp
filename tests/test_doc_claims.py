@@ -435,6 +435,36 @@ class TestDocumentedCountsDeriveFromTheRegistry:
                     wrong.append(f"{doc}: {m.group(0)!r} (registry: {sections})")
         assert not wrong, "\n".join(wrong)
 
+    def test_a_count_named_without_the_word_tools_is_the_registry_count_too(self):
+        """T-24029: CLAUDE.md told a contributor to "update the `100` in the docs" and
+        CONTRIBUTING.md to move "the `97` in the root docs" while every "N tools" and "N
+        sections" claim was right: neither phrase has the word the scans above look for.
+        A backticked number in front of "in the docs", and "the fourteen modules" a
+        section count rides on, are claims about the registry as well."""
+        total = sum(len(v) for v in server.SECTION_TOOLS.values())
+        sections = len(server.SECTION_TOOLS)
+        claims = []  # (doc, the words, what they say, what the registry says)
+        for doc in COUNT_DOCS:
+            text = (REPO / doc).read_text(encoding="utf-8")
+            claims += [
+                (doc, m.group(0), int(m.group(1)), total)
+                for m in re.finditer(
+                    r"`(\d{2,3})`\s+in\s+(?:the\s+)?(?:root\s+)?docs", text
+                )
+            ]
+            claims += [
+                (doc, m.group(0), _NUMBER_WORDS[m.group(1).lower()], sections)
+                for m in re.finditer(
+                    r"\b(twelve|thirteen|fourteen|fifteen)\s+modules\b", text
+                )
+            ]
+        wrong = [
+            f"{doc}: {said!r} (registry: {truth})"
+            for doc, said, n, truth in claims
+            if n != truth
+        ]
+        assert not wrong, "\n".join(wrong)
+
     def test_the_sizes_claude_md_names_are_floors_the_files_meet(self):
         """CLAUDE.md keeps NAVMAP and CHANGELOG out of every session by their size
         ("~290K chars" while NAVMAP was 403K). A size it names must be one the file
