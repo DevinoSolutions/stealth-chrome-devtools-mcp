@@ -100,7 +100,7 @@ async def spawn_browser(
             larger than that desktop lands smaller.
         viewport_height (int): Requested browser WINDOW height in pixels, same
             best-effort clamping as viewport_width.
-        proxy (Optional[str]): Proxy server URL. Schemes: http, https, socks4 (not with credentials), socks5, socks, socks5h; a bare host:port is http.
+        proxy (Optional[str]): Proxy server URL. Schemes: http, https, socks4 (not with credentials), socks5, socks, socks5h; a bare host:port is http. Write a username or password containing `/`, `?` or `#` percent-encoded, and a literal `%` as `%25` (a `%` plus two hex digits is an escape); `@` and `:` in a password work either way, a `:` in a username must be `%3A`.
         browser_args (List[str]): Additional browser launch args. While a login vault exists only --window-size, --window-position, --start-maximized, --lang, --accept-lang, --user-agent, --disable-blink-features=AutomationControlled (that one value) and http(s) start pages are accepted (the other feature-list switches --disable-features, --enable-features and --enable-blink-features are not); any other switch is refused (`stealthy login destroy` removes the vault).
         timezone_id (Optional[str]): IANA timezone ID applied via CDP timezone override.
         idle_timeout_seconds (Optional[int]): Idle timeout override in seconds for automatic instance cleanup.

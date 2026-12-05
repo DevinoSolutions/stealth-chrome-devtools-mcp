@@ -50,7 +50,7 @@ def decode_userinfo(value: str) -> str:
     except UnicodeDecodeError:
         raise ProxyConfigError(
             "Invalid proxy URL (a username or password is not UTF-8 once "
-            "percent-decoded)"
+            "percent-decoded; write a literal % as %25)"
         ) from None
 
 
