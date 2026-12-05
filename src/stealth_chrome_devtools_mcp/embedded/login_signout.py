@@ -1,8 +1,10 @@
 """What a sign-out control looks like, in the records ``login_form.link_records`` reads
 (T-24029: moved out of ``login_form``, which is at its line cap).
 
-A page that has one is a signed-in page; ``login_form.rank_links`` never follows one
-and ``login_form.offers_sign_in`` and ``login_home`` ask whether a page has one. A leaf:
+A page that has one is a signed-in page. ``login_form.rank_links`` never follows a
+control by its words saying so (it scores them 0; a link to a logout path whose words
+say "account" is still ranked by those words), and ``login_form.offers_sign_in`` and
+``login_home`` ask whether a page has one. A leaf:
 stdlib only, no page content is read here (the caller hands it the records).
 """
 

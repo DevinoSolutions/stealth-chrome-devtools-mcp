@@ -65,6 +65,20 @@ PAGES = {
     "/submit-input": WEAK + '<input id=go type=submit value="Sign in"></form>',
     "/image-input": WEAK
     + '<input id=go type=image alt="Sign in" src="/none.png"></form>',
+    # Pressed through a child or a label: the browser activates the button around the
+    # child, or the control the label points at.
+    "/child-of-button": WEAK
+    + "<button id=go type=submit><span id=inner role=button>Sign in</span></button></form>",
+    "/child-of-label": WEAK
+    + "<label for=s><span id=inner role=link>Sign in</span></label>"
+    + "<input id=s type=submit value=Go></form>",
+    # A submit control of a form with nothing to fill is a way on, as on main: Rails'
+    # button_to, and an ASP.NET page whose one form holds only an optional search box.
+    "/button-to": '<form action="/signin" method=get>'
+    + "<input type=hidden name=token value=t><button id=go>Sign in</button></form>",
+    "/webforms": '<form action="/signin" method=get>'
+    + "<input type=text name=q placeholder=Search>"
+    + '<input id=go type=submit value="Sign In"></form>',
     "/button-of-form": WEAK.replace("<form ", "<form id=f ")
     + "</form><button id=go form=f>Sign in</button>",
     "/button-in-form-with-a-link": WEAK
@@ -191,19 +205,24 @@ async def test_a_page_shaped_like_github_login_is_the_form_and_nothing_is_presse
         "/submit-button",
         "/untyped-button",
         "/submit-input",
-        "/image-input",
         "/button-of-form",
+        "/child-of-button",
+        "/child-of-label",
     ],
 )
 async def test_a_submit_control_is_never_pressed_to_reach_a_sign_in_form(
     site, tmp_path, loopback, path
 ):
-    """A ``<button>`` (typed or not), an ``<input type=submit|image>`` and a button
-    owned by a form through ``form=`` all say "Sign in" and submit the form around
-    them: discovery leaves them alone, whatever their words."""
-    _base, _found, events, submitted, pressed = await _discover(site, path, tmp_path)
+    """A ``<button>`` (typed or not), an ``<input type=submit>``, a button owned by a
+    form through ``form=``, a child of a submit button and the child of a label whose
+    control is a submit input all say "Sign in" and would submit a form of a required
+    email box: discovery leaves them alone, whatever their words, and ends on the
+    page it was on (the email box alone, taken only when nothing is left to follow)."""
+    base, found, events, submitted, pressed = await _discover(site, path, tmp_path)
     _nothing_was_submitted(events, submitted)
     assert pressed == []
+    assert isinstance(found, login_discover.Found), found
+    assert found.form_url == f"{base}{path}"
 
 
 async def test_the_link_is_followed_when_the_submit_control_is_what_ranks_first(
@@ -218,12 +237,15 @@ async def test_the_link_is_followed_when_the_submit_control_is_what_ranks_first(
     assert found.form_url == f"{base}/signin"
 
 
-async def test_an_anchor_that_is_a_button_is_not_pressed_either(
-    site, tmp_path, loopback
+@pytest.mark.parametrize("path", ["/image-input", "/anchor-in-form"])
+async def test_controls_discovery_never_offered_stay_unpressed(
+    site, tmp_path, loopback, path
 ):
-    _base, _found, events, submitted, pressed = await _discover(
-        site, "/anchor-in-form", tmp_path
-    )
+    """NOT a pin of the submit rule: an ``<input type=image>`` is not in the list of
+    controls discovery reads, and an ``<a role=button>`` with no href reads as an
+    anchor that cannot be followed, so neither was pressed before T-24029 either. This
+    keeps it so."""
+    _base, _found, events, submitted, pressed = await _discover(site, path, tmp_path)
     _nothing_was_submitted(events, submitted)
     assert pressed == []
 
@@ -241,9 +263,36 @@ async def test_a_button_that_submits_nothing_is_still_pressed(
     assert pressed == ["click&go"]
 
 
+@pytest.mark.parametrize(
+    ("path", "lands_on"),
+    [("/button-to", "/signin?token=t"), ("/webforms", "/signin?q=")],
+)
+async def test_a_submit_control_of_a_form_with_nothing_to_fill_is_still_pressed(
+    site, tmp_path, loopback, path, lands_on
+):
+    """Rails' ``button_to`` (a form of a hidden token and one button) and an ASP.NET
+    page (one form around the page, whose only field is an optional search box) use a
+    submit control as a link. Pressing it sends nothing a person was to fill in and
+    reaches the sign-in form, as it did before T-24029."""
+    base, found, events, _submitted, pressed = await _discover(site, path, tmp_path)
+    assert isinstance(found, login_discover.Found), found
+    assert found.form_url == f"{base}{lands_on}"
+    assert [e for e in events if e.startswith("invalid&")] == []
+    assert pressed == ["click&go"]
+
+
 async def test_the_records_name_the_controls_that_submit_a_form(site, tmp_path):
     base = f"http://127.0.0.1:{site.server_port}"
-    async with _tab_on(f"{base}/untyped-button", tmp_path) as tab:
-        records = await login_form.link_records(tab)
-    by_text = {r["text"]: r for r in records}
-    assert by_text["Sign in"]["submits"] is True
+    for path, expected in (
+        ("/untyped-button", True),
+        ("/child-of-button", True),
+        ("/child-of-label", True),
+        ("/menu-button-in-form", False),
+        ("/button-to", False),
+        ("/webforms", False),
+    ):
+        async with _tab_on(f"{base}{path}", tmp_path) as tab:
+            records = await login_form.link_records(tab)
+        sign_in = [r for r in records if "sign in" in str(r["text"]).lower()]
+        assert sign_in, (path, records)
+        assert {r["submits"] for r in sign_in} == {expected}, (path, sign_in)

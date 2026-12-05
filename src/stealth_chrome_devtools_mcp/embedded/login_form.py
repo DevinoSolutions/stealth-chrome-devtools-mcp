@@ -327,13 +327,37 @@ const reach = Array.from(document.querySelectorAll(
 )).filter((el) => why(el) === '').slice(0, 200);
 const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
 const textOf = (el) => clean(el.innerText || el.value);
-// A control that submits the form it belongs to (by nesting or by form=): a button of
-// type submit (the default) or an input of type submit or image. Pressing one is a
-// submit, with whatever the fields hold, never a way to a sign-in form (T-24029).
-const submitsForm = (el) => !!el.form && (
-    (el.localName === 'button' && el.type === 'submit')
-    || (el.localName === 'input' && (el.type === 'submit' || el.type === 'image'))
-);
+// The control a press of ``el`` activates: the nearest enclosing button, else the
+// control a label points at, else ``el`` itself (the browser does the same).
+const activated = (el) => {
+    const button = el.closest('button');
+    if (button) return button;
+    const label = el.closest('label');
+    return (label && label.control) || el;
+};
+// A form a person is meant to fill, or that the browser would turn back: it holds a
+// password field or a username/email field (the recognisers above), or an empty
+// required one (the browser's own ``valueMissing``; ``checkValidity`` fires events).
+const wantsFilling = (form) => passwords.some((el) => el.form === form)
+    || usernames().some((el) => el.form === form)
+    || Array.from(form.elements).some(
+        (el) => el.willValidate && el.validity.valueMissing);
+// Pressing ``el`` would submit such a form (T-24029): the activated control is a button
+// of type submit (the default) or an input of type submit or image, in the form by
+// nesting or by form=. An anchor that is followed, not pressed, never does. A form
+// with nothing to fill (a button used as a link, a page-wide form holding only an
+// optional search box) is a way to the sign-in form like any other control.
+const submitsForm = (el) => {
+    if (el.localName === 'a' && !/^javascript:/i.test(el.getAttribute('href') || '')) {
+        return false;
+    }
+    const control = activated(el);
+    return !!control.form && wantsFilling(control.form) && (
+        (control.localName === 'button' && control.type === 'submit')
+        || (control.localName === 'input'
+            && (control.type === 'submit' || control.type === 'image'))
+    );
+};
 """
 
 #: Answers a list of ``{"index", "text", "label", "title", "href", "submits"}``;
@@ -837,10 +861,11 @@ def rank_links(
     document order). An anchor is kept only when its target passes ``allowed`` (the
     caller's host gate), and one whose target could not be resolved is dropped; a
     ``javascript:`` anchor has no target and is kept like a button, whose press is
-    judged by where the tab then is. A control that submits a form (``submits``: a
-    ``<button>`` of type submit or no type, an ``<input type=submit|image>``, in a form
-    or owned by one through ``form=``) is never one, whatever it says: pressing it
-    sends the form's fields, empty ones included (T-24029)."""
+    judged by where the tab then is. A record marked ``submits`` is never
+    one, whatever it says (T-24029): pressing it (its enclosing button, or the control
+    its label points at) would submit a form that holds a password or a username/email
+    field or an empty required one, so the fields go as they are (``LINKS_JS``). A
+    submit control of any other form (a button used as a link) is ranked as usual."""
 
     def reachable(record: dict[str, object]) -> bool:
         if record.get("submits") is True:  # pressing it submits a form, whoever's words
