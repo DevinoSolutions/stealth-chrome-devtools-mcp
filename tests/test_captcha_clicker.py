@@ -140,6 +140,9 @@ class CaptchaTab(FakeTab):
         self.main = main
         self.session_gone = session_gone
         self.scroll = scroll
+        #: Seconds each method takes to answer; ``sent_at``: when each arrived.
+        self.delays: dict[str, float] = {}
+        self.sent_at: list[tuple[str, float]] = []
 
     def methods(self):
         return [f["method"] for f in self.cdp_frames]
@@ -309,6 +312,9 @@ class CaptchaTab(FakeTab):
             request = {**request, "sessionId": kwargs["sessionId"]}
         self.cdp_frames.append(request)
         self.send_calls.append(request["method"])
+        self.sent_at.append((request["method"], asyncio.get_running_loop().time()))
+        if request["method"] in self.delays:
+            await asyncio.sleep(self.delays[request["method"]])
         #: The flattened session the command went to (None: the page's own).
         self.session = kwargs.get("sessionId")
         reply = self._reply(request["method"], request.get("params", {}))
@@ -764,14 +770,17 @@ class TestMonitor:
     async def test_a_widget_solved_after_its_click_is_not_retried(
         self, monitor, monkeypatch
     ):
-        monkeypatch.setitem(RETRY_AFTER, "turnstile", 0.0)
+        # A retry due 0.2 s after the click: with 0.0 the next scan, which now
+        # starts the moment the click's sweep ends (``interval`` counts from a
+        # sweep's start), raced the line below that sets ``solved``.
+        monkeypatch.setitem(RETRY_AFTER, "turnstile", 0.2)
         tab = CaptchaTab(frame())
         monitor.start("i1", manager_with(tab))
         await until(lambda: monitor.status("i1")["clicks"])
         tab.frames[0]["solved"] = True
         clicked = len(presses(tab))
-        await scans(tab, 5)
-        assert len(presses(tab)) == clicked
+        await asyncio.sleep(0.45)  # past the retry's due time, many scans
+        assert len(presses(tab)) == clicked == 1
 
     async def test_the_first_click_waits_for_its_kinds_age(self, monitor, monkeypatch):
         monkeypatch.setitem(FIRST_CLICK_AGE, "recaptcha-v2", 0.2)
@@ -955,7 +964,7 @@ class TestMonitor:
     async def test_a_stuck_scan_delays_no_other_tab_by_more_than_a_sweep(
         self, monkeypatch
     ):
-        """T-24024, at the real ``SWEEP_WAIT`` and the DEFAULT interval (the test
+        """T-24024, at the real ``SWEEP_WAIT`` and a 0.5 s interval (the test
         above shrinks ``SWEEP_WAIT`` to 50 ms, which hides this). A tab whose scan
         never answers (the Linux CI runner's, twice: a scan cancelled 1.25 s after
         it began, and a widget clicked 1032-1083 ms after its checkbox was ready)
@@ -963,28 +972,105 @@ class TestMonitor:
         interval, so a widget that appeared on a healthy tab right after that
         sweep began was first seen 1.25 s later. A sweep now waits at most one
         interval (and the loop counts that wait as its sleep), so the widget is
-        seen by the very next sweep: its worst case is the stuck-free one."""
+        seen by the very next sweep: its worst case is the stuck-free one. 1.25 s
+        was the real interval's figure; here it is 1.5 s."""
 
         class Stuck(CaptchaTab):
             async def send(self, *args, **kwargs):
                 await asyncio.Event().wait()
 
-        interval = captcha_clicker.DEFAULT_INTERVAL
+        interval = 0.5
         busy = CaptchaTab(target_id="T-2")
-        fresh = CaptchaMonitor()  # the default interval, not the fixture's 10 ms
+        fresh = CaptchaMonitor(interval=interval)
         try:
             fresh.start("i1", manager_with(Stuck(target_id="T-1"), busy))
             await until(lambda: "Target.getTargets" in busy.methods())
             await asyncio.sleep(0.02)  # the healthy tab's first scan has ended
             appeared = asyncio.get_running_loop().time()
             busy.frames.append(frame("hcaptcha", frame_id="F-1"))
-            await until(lambda: presses(busy), seconds=3.0)
+            await until(lambda: presses(busy), seconds=4.0)
             delay = busy.press_times[0] - appeared
-            # one sweep still held by the stuck scan, then the next sweep's scan
-            assert delay < 2 * interval + 0.1, delay
+            # The next sweep begins one interval after the first (its wait is its
+            # sleep): ~0.52 s. A half fix that shortens the wait but still sleeps an
+            # interval after it measures ~1.0 s, the 2.1.71 code 1.5 s. The
+            # bound (0.75 s) sits 0.22 s above the one and 0.28 s below the others: the fake answers in microseconds, so
+            # only a stall of the event loop of that size could move the fixed side.
+            assert delay < 1.5 * interval, delay
             assert not fresh._scans["i1"]["T-1"].done()
         finally:
             fresh.cleanup("i1")
+
+    async def test_a_slow_healthy_scan_is_rescanned_no_later_than_it_was(self):
+        """T-24024 review: a scan that runs longer than one interval but does answer.
+        The sweep that stops waiting for it must not make its tab wait a whole extra
+        sweep: the next sweep after the scan ends starts the next scan. The gap
+        between two scans is ``ceil(d / interval) * interval`` (0.8 s here); it was
+        ``d + interval`` (1.0 s) before T-24024 and 1.2 s when only the wait was
+        shortened. 0.3 s of room on the fixed side, 0.1 s on the 1.2 s side."""
+        d, interval = 0.6, 0.4
+        tab = CaptchaTab()
+        tab.delays["Page.getFrameTree"] = d
+        fresh = CaptchaMonitor(interval=interval)
+        try:
+            fresh.start("i1", manager_with(tab))
+            await until(
+                lambda: tab.methods().count("Page.getFrameTree") >= 2, seconds=4.0
+            )
+            first, second = [t for m, t in tab.sent_at if m == "Page.getFrameTree"][:2]
+            assert second - first < d + interval + 0.1, (first, second)
+        finally:
+            fresh.cleanup("i1")
+
+    async def test_the_dropped_click_retry_is_not_later_on_a_slow_page(self):
+        """The dropped-click check at ``DROPPED_AFTER`` (0.5 s) after a first click,
+        on a page answering each CDP call in 20 ms, so a scan runs for ~0.25 s, the
+        interval. Measured, press to press (five runs each): 0.71-0.72 s here, 0.78-0.79 s
+        before T-24024 (6de3695f), 0.98 s with only the wait shortened (d869a688). The
+        bound is the old figure plus 0.06 s."""
+        tab = CaptchaTab(frame("hcaptcha", checkbox="idle"))
+        for method in (
+            "Page.getFrameTree",
+            "Target.getTargets",
+            "Page.getLayoutMetrics",
+            "DOM.getFrameOwner",
+            "DOM.getBoxModel",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
+            "Runtime.releaseObjectGroup",
+            "Page.createIsolatedWorld",
+            "Runtime.evaluate",
+            "DOM.getNodeForLocation",
+            "Target.attachToTarget",
+            "Input.dispatchMouseEvent",
+        ):
+            tab.delays[method] = 0.02
+        fresh = CaptchaMonitor()
+        try:
+            fresh.start("i1", manager_with(tab))
+            await until(
+                lambda: len(tab.__dict__.get("press_times", [])) >= 2, seconds=5.0
+            )
+            gap = tab.press_times[1] - tab.press_times[0]
+            assert gap < 0.85, gap
+        finally:
+            fresh.cleanup("i1")
+
+    async def test_a_scan_that_ends_after_its_sweep_still_wakes_the_loop(
+        self, monkeypatch
+    ):
+        """The dropped-click check is set by the scan that clicked, which can end
+        after its sweep stopped waiting for it and the loop chose its sleep: at a
+        long interval the loop must still wake for it, not after the interval."""
+        monkeypatch.setattr(captcha_clicker, "SWEEP_WAIT", 0.05)
+        monkeypatch.setattr(captcha_clicker, "DROPPED_AFTER", 0.1)
+        slow = CaptchaMonitor(interval=30.0)
+        tab = CaptchaTab(frame("hcaptcha", checkbox="idle"))
+        tab.delays["Input.dispatchMouseEvent"] = 0.15
+        try:
+            slow.start("i1", manager_with(tab))
+            await until(lambda: len(presses(tab)) == 2, seconds=3.0)
+        finally:
+            slow.cleanup("i1")
 
     async def test_a_failing_tab_does_not_stop_another_tab_forgetting(self, monitor):
         class Broken(CaptchaTab):
