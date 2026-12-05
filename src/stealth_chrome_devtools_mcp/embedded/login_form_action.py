@@ -42,11 +42,15 @@ are told apart: ``{"form": false}`` (the field is in no form: a script submits t
   vault only protects a password from being sent to a host it does not allow, not from
   the allowed site's own code.
 * The typing itself is asked the focus half of that question before EVERY character
-  (:func:`holds_focus` after :func:`focus`, T-24632: a page that replaced the field's
+  (:func:`holds_focus` after :func:`focus`, T-24632): a page that replaced the field's
   ``focus`` method, or took the focus when it was given back, sent the characters after
-  the third to a field of another host's frame or of its own page; measured), so the
-  characters follow the field the gate judged or stop. The same instant between the read
-  and the key is open there (T-24787).
+  the third to a field of another host's frame or of its own page (measured), and now
+  gets none. Two paths stay open there: the instant between the read and the key
+  (T-24787), and a ``keydown`` handler on the field that moves the focus to another
+  field of the SAME page (T-24804: Chrome delivers the key's text to whatever holds the
+  focus after ``keydown``, and the next ``DOM.focus`` gives it back; the characters
+  stay in the allowed page's own document, and a move into an iframe of another host
+  received none, measured).
 """
 
 from __future__ import annotations
@@ -74,12 +78,14 @@ _ACTION_JS = """const form = (target) => {
 _SCRIPT = "(field) => {" + login_form.LIB_JS + _ACTION_JS + "return form(field); }"
 
 #: Whether ``field`` is the focused element of its own tree (its document, or the shadow
-#: root it is in): Enter and every key go to it. Asked of the interface.
+#: root it is in): Enter and every key go to it. Asked of the interface. ``connected``
+#: is told apart from ``held``: a field the page replaced or removed is not one that
+#: lost the focus.
 _HELD_JS = """
+const connected = native(Node, 'isConnected').call(field);
 const root = native(Node, 'getRootNode').call(field);
 const kind = native(Node, 'nodeType').call(root) === 11 ? ShadowRoot : Document;
-const held = native(Node, 'isConnected').call(field)
-    && native(kind, 'activeElement').call(root) === field;"""
+const held = connected && native(kind, 'activeElement').call(root) === field;"""
 
 #: The same, and then, in the same script (after the read, so what ran in between
 #: counts), whether ``field`` holds the focus (:data:`_HELD_JS`).
@@ -95,13 +101,35 @@ answer.focused = held;
 return answer; }"""
 )
 
-#: ``(field) => held``, for the question that is asked before every key.
-_ONLY_FOCUS_JS = "(field) => {" + page_natives.NATIVE_JS + _HELD_JS + "return held; }"
+#: ``(field) => held``, or ``"gone"`` for a field that is no longer in a document (never
+#: ``null``: a script that threw reads as ``null`` for a field of another process): the
+#: question that is asked before every key.
+_ONLY_FOCUS_JS = (
+    "(field) => {"
+    + page_natives.NATIVE_JS
+    + _HELD_JS
+    + "return connected ? held : 'gone'; }"
+)
+
+#: ``(field) => bool``: the field's value emptied through the interface's own setter
+#: (the page's world never sees it: an own ``value`` property a page defined on the
+#: element is not consulted) and read back through the interface's own getter.
+_CLEAR_JS = """(field) => {
+const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+value.set.call(field, '');
+return value.get.call(field) === '';
+}"""
 
 
 class FormActionUnreadableError(Exception):
     """The destination of a form could not be read as a URL: the field is gone, the
     frame has no world, or the page's answer is not a string. It is never "no form"."""
+
+
+class FieldGoneError(FormActionUnreadableError):
+    """The field is no longer in a document: the page replaced or removed it (a
+    framework's re-render). Not a field that lost the focus, and not an unreadable
+    one: its own sentence, the same cause."""
 
 
 async def _ask(field: Element | login_form.RemoteField, script: str) -> object:
@@ -132,13 +160,28 @@ async def focus(field: Element | login_form.RemoteField) -> None:
 
 
 async def holds_focus(field: Element | login_form.RemoteField) -> bool:
-    """Whether ``field`` is connected and the focused element of its own tree, read in
-    its isolated world through the interface (:data:`_HELD_JS`): the one question
-    asked before EVERY key the login types (:func:`login_frames.type_checked`), so it
-    reads nothing else (not the form's action). Raises
-    :class:`FormActionUnreadableError` for a field that is gone, a frame with no world
-    and an answer that is not a boolean: never "focused"."""
+    """Whether ``field`` is the focused element of its own tree, read in its isolated
+    world through the interface (:data:`_HELD_JS`): the one question asked before EVERY
+    key the login types (:func:`login_frames.type_checked`), so it reads nothing else
+    (not the form's action). Raises :class:`FieldGoneError` for a field that is no
+    longer connected (replaced or removed by the page), and
+    :class:`FormActionUnreadableError` for a field whose document is gone, a frame with
+    no world and an answer that is not a boolean: never "focused"."""
     answer = await _ask(field, _ONLY_FOCUS_JS)
+    if answer == "gone":
+        raise FieldGoneError
+    if not isinstance(answer, bool):
+        raise FormActionUnreadableError
+    return answer
+
+
+async def clear(field: Element | login_form.RemoteField) -> bool:
+    """Empty ``field`` through the interface's own setter in its isolated world
+    (:data:`_CLEAR_JS`), whatever the page did to it (a changed ``type``, a ``value``
+    property of its own): whether it then reads empty. Raises
+    :class:`FormActionUnreadableError` as a read does, so a field that is gone says so
+    rather than "cleared"."""
+    answer = await _ask(field, _CLEAR_JS)
     if not isinstance(answer, bool):
         raise FormActionUnreadableError
     return answer

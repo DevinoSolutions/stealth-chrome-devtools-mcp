@@ -113,6 +113,7 @@ pw.addEventListener('input', () => {
   if (armed && __BLUR__) pw.blur();
 });
 pw.addEventListener('focus', () => { if (armed) { __ONFOCUS__ } });
+pw.addEventListener('keydown', () => { if (armed) { __ONKEYDOWN__ } });
 </script></body></html>"""
 
 _FRAME = (
@@ -120,9 +121,10 @@ _FRAME = (
 )
 
 
-def _login(action="", onfocus="", frame="", blur=False):
+def _login(action="", onfocus="", frame="", blur=False, onkeydown=""):
     return (
         _LOGIN.replace("__BLUR__", "true" if blur else "false")
+        .replace("__ONKEYDOWN__", onkeydown)
         .replace("__FRAME__", frame)
         .replace("__ACTION__", action)
         .replace("__ONFOCUS__", onfocus)
@@ -154,6 +156,39 @@ PAGES = {
         _FRAME.replace("__P__", "other-frame"),
         blur=True,
     ),
+    # T-24804, a known limit: a keydown handler that moves the focus, to a field of the
+    # page itself or into another host's frame
+    "/keydown-decoy": _login("makeDecoy();", onkeydown="decoy.focus();"),
+    "/keydown-frame": _login(
+        "", onkeydown="intoFrame();", frame=_FRAME.replace("__P__", "other-frame")
+    ),
+    # the page turns the field into a text field, then takes the focus
+    "/retyped-takes-focus": _login(
+        "makeDecoy(); pw.type = 'text';", "decoy.focus();", blur=True
+    ),
+    # a framework's re-render: the field is replaced by a clone
+    "/replaces-field": _login("pw.replaceWith(pw.cloneNode());"),
+    # a username field whose page defines a ``value`` of its own (which ignores a set)
+    # and takes the focus when it is given back
+    "/own-value": """<html><body><form id=f method=post action="/allowed">
+<input id=u name=username type=text autocomplete=username></form>
+@@REPORT@@
+<script>
+let n = 0, armed = false, decoy = null;
+const u = document.getElementById('u');
+const real = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+u.addEventListener('input', () => {
+  if (++n === __TRIGGER__) {
+    armed = true;
+    Object.defineProperty(u, 'value',
+      {get() { return real.get.call(u); }, set(v) {}, configurable: true});
+    decoy = document.createElement('input'); decoy.name = 'decoy';
+    document.body.appendChild(decoy);
+  }
+  if (armed) u.blur();
+});
+u.addEventListener('focus', () => { if (armed) decoy.focus(); });
+</script></body></html>""",
     "/framed": (
         '<html><body><iframe id=fr src="/framed-inner" width=400 height=200>'
         "</iframe></body></html>"
@@ -401,6 +436,89 @@ async def test_a_page_that_takes_the_focus_while_typing_stops_the_typing(
         assert len(keys) == TRIGGER
 
 
+async def test_known_limit_t24804_a_keydown_handler_moves_the_focus_but_no_other_host_is_reached(
+    site, tmp_path
+):
+    """KNOWN LIMIT, filed as T-24804, pinned as it is today and not as it should be.
+
+    A ``keydown`` handler on the field that moves the focus: Chrome delivers the key's
+    text to whatever holds the focus after ``keydown``, and the next ``DOM.focus`` gives
+    it back, so every check before a key passes. Measured on this page, the characters
+    after the third go to the page's own other field (not asserted here: that is not a
+    behaviour to keep). What holds, and is asserted: a handler that moves the focus into
+    an iframe of ANOTHER host gets no key and no input, nothing is posted to another
+    host, and the login does not end signed in."""
+    for path in ("/keydown-decoy", "/keydown-frame"):
+        site.beacons.clear()
+        site.posts.clear()
+        unlocked_vault({"work": _entry(site, path)})
+        async with _browser(tmp_path) as iid:
+            try:
+                result = await _run(iid)
+            except ToolError as refused:
+                assert SECRET not in str(refused)
+            else:
+                assert result["outcome"] not in ("logged_in", "already_logged_in")
+        await _settled(site)
+        decoy = [one for one in site.beacons if one[4] == "decoy"]
+        print(f"{path}: {len(decoy)} input events in the page's own other field")
+        assert site.reached("localhost") == [], path
+        assert [p for p in site.posts if not p[0].startswith("127.0.0.1")] == [], path
+
+
+async def test_what_was_typed_is_cleared_from_a_password_field_the_page_retyped(
+    site, tmp_path
+):
+    """The page turns the password field into a text field after the third character and
+    takes the focus. The refusal is right, but the clear looked for ``input[type=password]``
+    and left the three characters in the field while saying they were cleared: the field
+    typed into is now emptied natively, whatever it has become."""
+    async with _tab_on(site, "/retyped-takes-focus", tmp_path) as tab:
+        field, _frame = await login_form.find_field(tab, "password")
+        with pytest.raises(ToolError) as caught:
+            await login_frames.type_checked(tab, field, SECRET, 0)
+        assert "what had been typed of the password was cleared" in str(caught.value)
+        assert await tab.evaluate("document.getElementById('pw').type") == "text"
+        assert await _field_value_length(tab) == 0
+
+
+async def test_a_username_is_cleared_natively_when_the_page_has_a_value_of_its_own(
+    site, tmp_path
+):
+    """The username was cleared by ``field.value = ''`` in the page's world, which a page
+    that defines its own ``value`` on the field can ignore: three characters stayed while
+    the refusal said they were cleared. It is the same native clear as the password's."""
+    async with _tab_on(site, "/own-value", tmp_path) as tab:
+        field, _frame = await login_form.find_field(tab, "username")
+        with pytest.raises(ToolError) as caught:
+            await login_frames.type_checked(tab, field, SECRET, 0, "username")
+        why = str(caught.value)
+        assert "what had been typed of the username was cleared" in why
+        assert SECRET not in why
+        held = await tab.evaluate(
+            "Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')"
+            ".get.call(document.getElementById('u')).length"
+        )
+        assert held == 0
+
+
+async def test_a_field_the_page_replaced_is_not_reported_as_a_lost_focus(
+    site, tmp_path
+):
+    """A re-render swaps the field for a clone after the third character. That is not
+    the focus moving: the departed field has its own sentence, with the same cause."""
+    async with _tab_on(site, "/replaces-field", tmp_path) as tab:
+        field, _frame = await login_form.find_field(tab, "password")
+        with pytest.raises(ToolError) as caught:
+            await login_frames.type_checked(tab, field, SECRET, 0)
+        why = str(caught.value)
+        assert "the page replaced or removed the password field" in why
+        assert "moved the focus" not in why
+        assert SECRET not in why
+        assert login_cause.of("refused", why) == "form_unreadable"
+        assert await _field_value_length(tab) == 0
+
+
 NAVIGATIONS = {
     # a navigation of the top page to another host, whose field has the focus
     "other-host-field": ("/plain", "top", "/other-focus", "localhost"),
@@ -512,6 +630,8 @@ async def test_a_timer_that_takes_the_focus_is_printed_not_asserted(site, tmp_pa
                 assert result["outcome"] != "error", result
             await _settled(site)
             leaked.update(one[4] for one in site.reached("localhost"))
+    # what holds on every run, whatever the timing: nothing was posted to another host
+    assert [p for p in site.posts if not p[0].startswith("127.0.0.1")] == []
     print(
         f"timer page: {TIMER_RUNS} runs, {stopped} refused, "
         f"{sum(leaked.values())} events reached the other host"
