@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.74
 
 ### The closed-pipe test hung on Windows Python 3.13.18 because the test never drained its child's stderr (T-24808)
 
