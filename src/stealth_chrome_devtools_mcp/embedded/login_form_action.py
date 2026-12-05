@@ -1,9 +1,9 @@
 """Where the form around a field sends what is typed in it (T-24770).
 
-The sealed login asks this before it types a password, and again right before it
-presses Enter, and refuses when the answer is not a host the login allows. So the
-answer has to be the one the browser acts on, and "I could not tell" must never read as
-"nowhere".
+The sealed login asks this before it types into a field, and again right before it
+presses Enter (after the username of a first step, and after the password), and refuses
+when the answer is not a host the login allows. So the answer has to be the one the
+browser acts on, and "I could not tell" must never read as "nowhere".
 
 Enter in a field clicks the form's DEFAULT BUTTON: the first submit control, in tree
 order, that the form OWNS (nested in it, or tied to it by ``form=``; a nested control

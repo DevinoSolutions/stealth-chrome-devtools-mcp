@@ -69,6 +69,24 @@ PAGES = {
         document.body.insertBefore(b, document.body.firstChild);
       }, {once: true});
       </script>""",
+    # the first typed character adds a default button that sends to the other host, in a
+    # form whose only field is the username
+    "/user-button-on-input": """<form id=f action="/allowed" method=post>
+        <input id=u type=text name=username autocomplete=username></form>
+      <script>
+      document.getElementById('u').addEventListener('input', () => {
+        const b = document.createElement('button');
+        b.setAttribute('form', 'f');
+        b.setAttribute('formaction', '@@OTHER@@/collect');
+        b.textContent = 'x';
+        document.body.insertBefore(b, document.body.firstChild);
+      }, {once: true});
+      </script>""",
+    # a button of another form, which a script can hand the focus to
+    "/focus-decoy": """<form id=f action="/allowed" method=post>
+        <input id=pw type=password autocomplete=current-password>
+        <button>go</button></form>
+      <form action="@@OTHER@@/collect" method=post><button id=decoy>x</button></form>""",
     "/plain": """<form id=f action="/allowed" method=post>
         <input id=pw type=password autocomplete=current-password>
         <button>go</button></form>""",
@@ -184,12 +202,14 @@ async def test_before_enter_refuses_and_clears_a_form_a_script_changed(site, tmp
     async with _tab_on(site, "/button-on-input", tmp_path) as tab:
         field = await login_form.find_field(tab, "password")
         assert await login_frames.type_gate(tab, gate, *field) == ""
-        assert await login_frames.before_enter(tab, gate, field[0]) == ""
+        assert await login_frames.before_enter(tab, gate, field[0]) is None
         await tab.evaluate(
             "(() => { const p = document.getElementById('pw'); p.value = "
             f"'{fake}'; p.dispatchEvent(new Event('input', {{bubbles: true}})); }})()"
         )
-        why = await login_frames.before_enter(tab, gate, field[0])
+        with pytest.raises(ToolError) as caught:
+            await login_frames.before_enter(tab, gate, field[0])
+        why = str(caught.value)
         assert "the password was cleared and nothing was submitted" in why
         assert "the form's action is on localhost" in why
         assert fake not in why
@@ -201,5 +221,37 @@ async def test_before_enter_leaves_an_unchanged_allowed_form_alone(site, tmp_pat
     async with _tab_on(site, "/plain", tmp_path) as tab:
         field = await login_form.find_field(tab, "password")
         await tab.evaluate("document.getElementById('pw').value = 'kept'")
-        assert await login_frames.before_enter(tab, gate, field[0]) == ""
+        assert await login_frames.before_enter(tab, gate, field[0]) is None
         assert (await login_form.probe(tab))["password_has_value"] is True
+
+
+async def test_before_enter_on_the_username_refuses_and_clears_a_changed_form(
+    site, tmp_path
+):
+    """The username-only form of a first step gets the same second look: the typed
+    username is cleared and nothing is submitted."""
+    fake = secrets.token_urlsafe(12)
+    async with _tab_on(site, "/user-button-on-input", tmp_path) as tab:
+        gate = login_flow._gate(HOSTS)
+        field = await login_flow._type_into(tab, "username", fake, HOSTS)
+        assert field is not None
+        assert await tab.evaluate("document.getElementById('u').value") == fake
+        with pytest.raises(ToolError) as caught:
+            await login_frames.before_enter(tab, gate, field, "username")
+        why = str(caught.value)
+        assert "the username was cleared and nothing was submitted" in why
+        assert "the form's action is on localhost" in why
+        assert fake not in why
+        assert await tab.evaluate("document.getElementById('u').value") == ""
+
+
+async def test_before_enter_puts_focus_back_on_the_field_it_checked(site, tmp_path):
+    """Enter goes to whatever has focus; a script that moved it to a button of another
+    form would have that button pressed."""
+    gate = login_flow._gate(HOSTS)
+    async with _tab_on(site, "/focus-decoy", tmp_path) as tab:
+        field = await login_form.find_field(tab, "password")
+        await tab.evaluate("document.getElementById('decoy').focus()")
+        assert await tab.evaluate("document.activeElement.id") == "decoy"
+        assert await login_frames.before_enter(tab, gate, field[0]) is None
+        assert await tab.evaluate("document.activeElement.id") == "pw"

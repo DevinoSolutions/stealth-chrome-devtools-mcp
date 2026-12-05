@@ -84,6 +84,26 @@ f.password.addEventListener('input', () => {{
   document.body.insertBefore(b, document.body.firstChild);
 }}, {{once: true}});
 </script></body></html>"""
+#: A username-only first step: the first typed character adds a default button that
+#: sends to ANOTHER host, so Enter on the username would post it there (T-24770).
+USER_BUTTON_ON_INPUT = """<html><body><form id=f method=post action="/two/user">
+<input name=username type=email></form><script>
+f.username.addEventListener('input', () => {{
+  const b = document.createElement('button');
+  b.setAttribute('form', 'f'); b.setAttribute('formaction', '{other}');
+  document.body.insertBefore(b, document.body.firstChild);
+}}, {{once: true}});
+</script></body></html>"""
+#: A script moves the focus to a button of ANOTHER form on every typed character (the
+#: typing takes it back before the next one), so after the last one it is what Enter
+#: would press (T-24770).
+FOCUS_STOLEN = """<html><body><form id=f method=post action="/login">
+<input name=username type=text autocomplete=username>
+<input name=password type=password autocomplete=current-password>
+<button>go</button></form>
+<form method=post action="{other}"><button id=decoy>x</button></form><script>
+f.password.addEventListener('input', () => decoy.focus());
+</script></body></html>"""
 USERNAME_STEP = """<html><body><form method=post action="/two/user">
 <input name=username type=email></form></body></html>"""
 #: A single-page app: Enter blanks the password field at once, the request goes
@@ -212,6 +232,12 @@ def _handler(site):
             if path == "/button-on-input":
                 other = site.url("/collect", host="localhost")
                 return self._send(200, BUTTON_ON_INPUT.format(other=other))
+            if path == "/user-button-on-input":
+                other = site.url("/collect", host="localhost")
+                return self._send(200, USER_BUTTON_ON_INPUT.format(other=other))
+            if path == "/focus-stolen":
+                other = site.url("/collect", host="localhost")
+                return self._send(200, FOCUS_STOLEN.format(other=other))
             if path == "/clobbered-action":
                 other = site.url("/collect", host="localhost")
                 return self._send(200, CLOBBERED_ACTION.format(other=other))
@@ -777,6 +803,41 @@ async def test_a_form_a_script_changed_after_the_check_is_not_submitted(site, tm
         assert RIGHT not in message
     assert site.posts == []
     assert not login_seal.any_sealing(), sealed_state()
+
+
+async def test_a_username_form_a_script_changed_after_the_check_is_not_submitted(
+    site, tmp_path
+):
+    """T-24770 (review of 434475f1): the username step pressed Enter with no second
+    look, so a username-only form whose script adds an other-host default button on
+    ``input`` posted the username to that host. It is asked again right before the
+    username's Enter: the username is cleared, nothing is sent, and the login refuses
+    like the password step does."""
+    unlocked_vault({"work": _entry(site, "/user-button-on-input")})
+    async with _browser(tmp_path) as iid:
+        with pytest.raises(ToolError) as caught:
+            await _run(iid)
+        message = str(caught.value)
+        assert "the username was cleared and nothing was submitted" in message
+        assert "the form's action is on localhost" in message
+        assert USER not in message
+        assert RIGHT not in message
+    assert site.posts == []
+    assert not login_seal.any_sealing(), sealed_state()
+
+
+async def test_enter_goes_to_the_checked_field_when_a_script_moved_the_focus(
+    site, tmp_path
+):
+    """T-24770 (review of 434475f1): Enter goes to whatever has focus. A script that
+    moves it to a button of another form after the last typed character used to get the
+    key; the checked field is focused again right before Enter, so the form the check
+    read is the one submitted and the other form's button is never pressed."""
+    unlocked_vault({"work": _entry(site, "/focus-stolen")})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+        assert result["outcome"] == "logged_in", (result, site.posts)
+    assert [p["path"] for p in site.posts] == ["/login"]
 
 
 async def test_a_login_form_framed_by_another_page_is_not_typed_into(
