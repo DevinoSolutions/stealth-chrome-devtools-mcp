@@ -37,12 +37,12 @@ CAUSES: dict[str, str] = {
     "no_form": "no sign-in form was found on the page",
     "covered_by_dialog": "a dialog (a cookie or consent banner) is open over the "
     "sign-in form, so nothing was typed",
-    "host_not_allowed": "the form, or where it sends the password, is on a host this "
+    "host_not_allowed": "the form, or where it sends what is typed, is on a host this "
     "login does not allow, so nothing was submitted (nothing was typed, or what was "
     "typed was cleared)",
     "form_unreadable": "the sign-in form could not be read to check where it sends "
-    "the password, so nothing was submitted (nothing was typed, or what was typed was "
-    "cleared)",
+    "what is typed (or the page moved the focus off the field), so nothing was "
+    "submitted (nothing was typed, or what was typed was cleared)",
     "typing_failed": "a field did not take the typed text, so nothing was submitted",
     "no_password_step": "the page did not ask for a password after the username",
     "code_needed": "the site asked for a one-time code",

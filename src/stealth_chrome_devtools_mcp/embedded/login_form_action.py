@@ -33,16 +33,21 @@ are told apart: ``{"form": false}`` (the field is in no form: a script submits t
   destination after the first hop is not read.
 * A script running on an allowed page can read what is typed, and can change the form
   after the check. The re-check right before Enter closes the window a page opens
-  between the typing and the key (a button inserted by the first ``input`` event), not
-  a page that waits for the key itself, and not a script of the allowed host acting as
-  that host: the vault only protects a password from being sent to a host it does not
-  allow, not from the allowed site's own code.
+  between the typing and the key (a button inserted by the first ``input`` event): the
+  field is focused with ``DOM.focus`` (a page cannot replace it) and, in the same read
+  as the action, checked to still be the focused element. A script can still move the
+  focus in the instant between that read and the key (they are two messages), the same
+  class of script that can read the typed text anyway. It does not stop a page that
+  waits for the key itself, nor a script of the allowed host acting as that host: the
+  vault only protects a password from being sent to a host it does not allow, not from
+  the allowed site's own code.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from nodriver import cdp
 from nodriver.core.connection import ProtocolException
 
 from stealth_chrome_devtools_mcp.embedded import login_form, page_natives
@@ -62,10 +67,64 @@ _ACTION_JS = """const form = (target) => {
 #: ``(field) => answer``, sent to the field's own world: the shared library, then ask.
 _SCRIPT = "(field) => {" + login_form.LIB_JS + _ACTION_JS + "return form(field); }"
 
+#: The same, and then, in the same script (after the read, so what ran in between
+#: counts), whether ``field`` is the focused element of its own tree (its document, or
+#: the shadow root it is in): Enter goes to it. Asked of the interface.
+_FOCUS_JS = (
+    "(field) => {"
+    + login_form.LIB_JS
+    + _ACTION_JS
+    + """
+const answer = form(field);
+const root = native(Node, 'getRootNode').call(field);
+const kind = native(Node, 'nodeType').call(root) === 11 ? ShadowRoot : Document;
+answer.focused = native(kind, 'activeElement').call(root) === field;
+return answer; }"""
+)
+
 
 class FormActionUnreadableError(Exception):
     """The destination of a form could not be read as a URL: the field is gone, the
     frame has no world, or the page's answer is not a string. It is never "no form"."""
+
+
+async def _ask(field: Element | login_form.RemoteField, script: str) -> object:
+    """``script`` (``"(field) => ..."``) run on ``field`` in its own isolated world: its
+    value. A field that is gone, a frame with no world and a script that threw all
+    raise :class:`FormActionUnreadableError`."""
+    try:
+        if isinstance(field, login_form.RemoteField):
+            return await field.apply(script)
+        return await page_natives.run(field, script)
+    except (page_natives.ReadError, ProtocolException) as error:
+        raise FormActionUnreadableError from error
+
+
+async def focus(field: Element | login_form.RemoteField) -> None:
+    """Focus ``field`` with ``DOM.focus``, the browser's own command: no script of the
+    page can replace it (``Element.focus`` of nodriver calls ``field.focus()`` in the
+    PAGE's world, where a page can). It is how :class:`login_form.RemoteField` was
+    always focused, now the one way for both. A field that is gone raises
+    :class:`FormActionUnreadableError`, as a read of it does."""
+    try:
+        if isinstance(field, login_form.RemoteField):
+            await field.focus()
+        else:
+            await field.tab.send(cdp.dom.focus(backend_node_id=field.backend_node_id))
+    except (page_natives.ReadError, ProtocolException) as error:
+        raise FormActionUnreadableError from error
+
+
+def _action_of(value: object) -> str | None:
+    """The destination in the page's answer: a URL, or ``None`` for a field in no form.
+    Anything else is not an answer (:class:`FormActionUnreadableError`)."""
+    if isinstance(value, dict):
+        if value.get("form") is False:
+            return None
+        action = value.get("action")
+        if isinstance(action, str) and action:
+            return action
+    raise FormActionUnreadableError
 
 
 async def form_action(field: Element | login_form.RemoteField) -> str | None:
@@ -74,17 +133,19 @@ async def form_action(field: Element | login_form.RemoteField) -> str | None:
     says that field is in no form. Raises :class:`FormActionUnreadableError` when the
     answer is anything else (a field that is gone, a script that threw, a reply that
     is not a URL)."""
-    try:
-        if isinstance(field, login_form.RemoteField):
-            value = await field.apply(_SCRIPT)
-        else:
-            value = await page_natives.run(field, _SCRIPT)
-    except (page_natives.ReadError, ProtocolException) as error:
-        raise FormActionUnreadableError from error
-    if isinstance(value, dict):
-        if value.get("form") is False:
-            return None
-        action = value.get("action")
-        if isinstance(action, str) and action:
-            return action
-    raise FormActionUnreadableError
+    return _action_of(await _ask(field, _SCRIPT))
+
+
+async def read_form(
+    field: Element | login_form.RemoteField,
+) -> tuple[str | None, bool]:
+    """:func:`form_action` and, read after it in the same script, whether ``field`` is
+    still the focused element of its tree, so that Enter goes to it. Raises
+    :class:`FormActionUnreadableError` as :func:`form_action` does, and for an answer
+    that does not say whether the field holds the focus."""
+    value = await _ask(field, _FOCUS_JS)
+    action = _action_of(value)
+    focused = value.get("focused") if isinstance(value, dict) else None
+    if not isinstance(focused, bool):
+        raise FormActionUnreadableError
+    return action, focused

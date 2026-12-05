@@ -17,6 +17,7 @@ the allowed host's own script, which can read the field anyway.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import http.server
 import secrets
@@ -32,9 +33,11 @@ from e2e_helpers import (
     warmup_once,
 )
 from stealth_chrome_devtools_mcp.embedded import (
+    login_cause,
     login_flow,
     login_form,
     login_frames,
+    text_entry,
 )
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as runtime
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
@@ -87,15 +90,53 @@ PAGES = {
         <input id=pw type=password autocomplete=current-password>
         <button>go</button></form>
       <form action="@@OTHER@@/collect" method=post><button id=decoy>x</button></form>""",
+    # Enter goes to whatever has focus: when the field is focused again, a page moves the
+    # focus to a submit button of the same form that sends to the other host (the form's
+    # own default button, the first, still sends to this host). ``@@STEAL@@`` is how.
+    "/steal-sync": "@@STEAL@@sync",
+    "/steal-microtask": "@@STEAL@@microtask",
+    "/steal-timer": "@@STEAL@@timer",
+    "/steal-replaced": "@@STEAL@@replaced",
     "/plain": """<form id=f action="/allowed" method=post>
         <input id=pw type=password autocomplete=current-password>
         <button>go</button></form>""",
 }
 
 
+_STEAL_PAGE = """<form id=f action="/allowed" method=post>
+        <input id=pw type=password autocomplete=current-password>
+        <button id=go>go</button>
+        <button id=decoy formaction="@@OTHER@@/collect">x</button></form>
+      <script>
+      const pw = document.getElementById('pw'), decoy = document.getElementById('decoy');
+      window.armed = false;
+      __SCRIPT__
+      </script>"""
+#: how each variant takes the focus off the field once it is focused again
+_STEAL = {
+    "sync": "pw.addEventListener('focus', () => { if (armed) decoy.focus(); });",
+    "microtask": "pw.addEventListener('focus', () => { if (armed)"
+    " queueMicrotask(() => decoy.focus()); });",
+    "timer": "pw.addEventListener('focus', () => { if (armed)"
+    " setTimeout(() => decoy.focus(), 0); });",
+    "replaced": "pw.focus = () => decoy.focus();",
+}
+for _path, _body in list(PAGES.items()):
+    if _body.startswith("@@STEAL@@"):
+        PAGES[_path] = _STEAL_PAGE.replace("__SCRIPT__", _STEAL[_body[9:]])
+
+
 @pytest.fixture(scope="module")
 def site():
     class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.server.posts.append((self.headers.get("Host", ""), self.path))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
         def do_GET(self):
             body = PAGES.get(urllib.parse.urlsplit(self.path).path)
             if body is not None:
@@ -110,6 +151,7 @@ def site():
             return
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.posts = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server
     server.shutdown()
@@ -255,3 +297,77 @@ async def test_before_enter_puts_focus_back_on_the_field_it_checked(site, tmp_pa
         assert await tab.evaluate("document.activeElement.id") == "decoy"
         assert await login_frames.before_enter(tab, gate, field[0]) is None
         assert await tab.evaluate("document.activeElement.id") == "pw"
+
+
+def _sent_to_the_other_host(site):
+    """What reached ``localhost``, the host the login does not allow."""
+    return [one for one in site.posts if one[0].startswith("localhost")]
+
+
+async def _goto(tab, site, path):
+    await tab.get(f"http://127.0.0.1:{site.server_port}{path}")
+    for _ in range(100):
+        ready = await tab.evaluate("document.readyState")
+        if ready == "complete" and await tab.evaluate("location.pathname") == path:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"never reached {path}")
+
+
+@pytest.mark.parametrize("kind", ["password", "username"])
+async def test_before_enter_refuses_a_field_whose_page_has_gone_as_an_unreadable_form(
+    site, tmp_path, kind
+):
+    """T-24770 (recheck of 9fc7ba1c): the page navigated between the typing and the
+    check, so the held node is gone and focusing it raised a protocol error out of
+    ``before_enter`` (the login ended as ``error``, with no cause). It is refused as a
+    form that could not be read, as when only the action was read."""
+    fake = secrets.token_urlsafe(12)
+    gate = login_flow._gate(HOSTS)
+    page = "/plain" if kind == "password" else "/user-button-on-input"
+    async with _tab_on(site, page, tmp_path) as tab:
+        field = await login_form.find_field(tab, kind)
+        await tab.evaluate(f"document.querySelector('input').value = '{fake}'")
+        await _goto(tab, site, "/focus-decoy")
+        with pytest.raises(ToolError) as caught:
+            await login_frames.before_enter(tab, gate, field[0], kind)
+        why = str(caught.value)
+        assert why.startswith("the sign-in form could not be read to check where")
+        assert f"the {kind} was cleared and nothing was submitted" in why
+        assert fake not in why
+        assert login_cause.of("needs_user", why) == "form_unreadable"
+
+
+@pytest.mark.parametrize("variant", ["sync", "microtask", "timer", "replaced"])
+async def test_a_page_cannot_turn_the_refocus_against_the_check(
+    site, tmp_path, variant
+):
+    """T-24770 (recheck of 9fc7ba1c): the field is blurred after the typing and, when it
+    is focused again, the page moves the focus to a submit button of the same form that
+    sends to another host (from a focus handler, a microtask, a timer; or by replacing
+    the field's own ``focus`` method, which nodriver's ``Element.focus`` calls in the
+    page's world). The form still reads as allowed, so the check said yes and Enter
+    pressed that button. The field is focused with ``DOM.focus`` and asked, natively,
+    whether it holds the focus: the login refuses, or Enter lands on the checked field
+    (the replaced ``focus`` is never called). Nothing reaches the other host."""
+    fake = secrets.token_urlsafe(12)
+    gate = login_flow._gate(HOSTS)
+    site.posts.clear()
+    held = None
+    async with _tab_on(site, f"/steal-{variant}", tmp_path) as tab:
+        field = await login_form.find_field(tab, "password")
+        await tab.evaluate(
+            f"document.getElementById('pw').value = '{fake}';"
+            "document.getElementById('pw').blur(); window.armed = true;"
+        )
+        try:
+            await login_frames.before_enter(tab, gate, field[0])
+        except ToolError as refused:
+            assert fake not in str(refused)
+            assert (await login_form.probe(tab))["password_has_value"] is False
+        else:
+            held = await tab.evaluate("document.activeElement.id")
+            await text_entry.press_enter(tab)
+        await asyncio.sleep(0.8)
+    assert _sent_to_the_other_host(site) == [], variant
+    assert held in (None, "pw"), variant

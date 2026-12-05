@@ -29,6 +29,7 @@ from e2e_helpers import (
 from stealth_chrome_devtools_mcp.embedded import (
     login_flow,
     login_form,
+    login_frames,
     login_persistence,
     login_seal,
     tab_open,
@@ -103,6 +104,21 @@ FOCUS_STOLEN = """<html><body><form id=f method=post action="/login">
 <button>go</button></form>
 <form method=post action="{other}"><button id=decoy>x</button></form><script>
 f.password.addEventListener('input', () => decoy.focus());
+</script></body></html>"""
+#: Once the typing is over the page blurs the field, and when it is focused again
+#: (``before_enter``) a timer 20 ms later moves the focus to a submit button of the same
+#: form that sends to ANOTHER host (T-24770, recheck of 9fc7ba1c).
+TIMER_STEAL = """<html><body><form id=f method=post action="/timer-login">
+<input name=username type=text autocomplete=username>
+<input name=password type=password autocomplete=current-password>
+<button>go</button><button id=decoy formaction="{other}">x</button></form><script>
+let armed = false;
+f.password.addEventListener('input', () => {{
+  armed = true; setTimeout(() => f.password.blur(), 0);
+}});
+f.password.addEventListener('focus', () => {{
+  if (armed) setTimeout(() => decoy.focus(), 20);
+}});
 </script></body></html>"""
 USERNAME_STEP = """<html><body><form method=post action="/two/user">
 <input name=username type=email></form></body></html>"""
@@ -235,6 +251,9 @@ def _handler(site):
             if path == "/user-button-on-input":
                 other = site.url("/collect", host="localhost")
                 return self._send(200, USER_BUTTON_ON_INPUT.format(other=other))
+            if path == "/timer-steal":
+                other = site.url("/collect", host="localhost")
+                return self._send(200, TIMER_STEAL.format(other=other))
             if path == "/focus-stolen":
                 other = site.url("/collect", host="localhost")
                 return self._send(200, FOCUS_STOLEN.format(other=other))
@@ -823,6 +842,81 @@ async def test_a_username_form_a_script_changed_after_the_check_is_not_submitted
         assert USER not in message
         assert RIGHT not in message
     assert site.posts == []
+    assert not login_seal.any_sealing(), sealed_state()
+
+
+@pytest.mark.parametrize("path", ["/login", "/two/login"])
+async def test_a_page_that_navigated_before_the_check_ends_as_an_unreadable_form(
+    site, tmp_path, monkeypatch, path
+):
+    """T-24770 (recheck of 9fc7ba1c): the page moves on between the typing and the
+    second look at it, so the held field is gone. That ended the sealed login as
+    ``error`` with no cause (focusing the field raised a protocol error out of
+    ``before_enter``); it is a refusal with the cause ``form_unreadable`` and the next
+    step ``--watch``, at the password step (``/login``) and at the username step
+    (``/two/login``)."""
+    real = login_frames.before_enter
+
+    async def after_a_navigation(tab, gate, field, kind="password"):
+        await tab.get(site.url("/unknown"))
+        for _ in range(100):
+            if await tab.evaluate("location.pathname") == "/unknown":
+                break
+            await asyncio.sleep(0.05)
+        return await real(tab, gate, field, kind)
+
+    monkeypatch.setattr(login_frames, "before_enter", after_a_navigation)
+    unlocked_vault({"work": _entry(site, path)})
+    async with _browser(tmp_path) as iid:
+        with pytest.raises(ToolError) as caught:
+            await _run(iid)
+        message = str(caught.value)
+        assert "could not be read to check where it sends what is typed" in message
+        assert "was cleared and nothing was submitted" in message
+        assert RIGHT not in message
+        assert USER not in message
+    audit = json.loads(vault_store.AUDIT_PATH.read_text().splitlines()[-1])
+    assert (audit["outcome"], audit["cause"]) == ("refused", "form_unreadable")
+    assert audit["next"] == "`stealthy login try work --watch`"
+    assert site.posts == []
+    assert not login_seal.any_sealing(), sealed_state()
+
+
+#: How many sealed logins the timer page gets.
+TIMER_RUNS = 12
+
+
+async def test_a_timer_that_takes_the_focus_during_the_check_is_refused_not_submitted(
+    site, tmp_path
+):
+    """T-24770 (recheck of 9fc7ba1c): 20 ms after the field is focused again the page
+    moves the focus to a submit button that sends to another host. The check read the
+    form (allowed), the focus had moved, and Enter posted the password there. The field
+    is now focused with ``DOM.focus`` and asked, in the same read as the action, whether
+    it still holds the focus, so a timer that fires before that read ends in a refusal
+    (``form_unreadable``) and nothing is submitted.
+
+    A timer that fires in the instant BETWEEN that read and the key is not stopped (the
+    two are separate messages to the browser; documented in ``login_form_action``), and
+    on this page a share of the runs is that: the count is printed, not asserted. What
+    is pinned: some runs are refused (on 9fc7ba1c none was), and a REFUSED run never
+    sent anything to the other host."""
+    unlocked_vault({"work": _entry(site, "/timer-steal")})
+    refused = leaked_after_refusal = 0
+    async with _browser(tmp_path) as iid:
+        for _ in range(TIMER_RUNS):
+            before = len([p for p in site.posts if p["path"] == "/collect"])
+            try:
+                await _run(iid)
+            except ToolError as error:
+                refused += 1
+                assert RIGHT not in str(error)
+                after = len([p for p in site.posts if p["path"] == "/collect"])
+                leaked_after_refusal += after - before
+    leaked = [p for p in site.posts if p["path"] == "/collect"]
+    print(f"timer page: {TIMER_RUNS} runs, {refused} refused, {len(leaked)} leaked")
+    assert refused > 0
+    assert leaked_after_refusal == 0
     assert not login_seal.any_sealing(), sealed_state()
 
 
