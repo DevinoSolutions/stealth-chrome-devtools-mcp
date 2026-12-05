@@ -938,8 +938,8 @@ class TestTheKillNamesItself:
                 PORT,
                 reusable=lambda: False,
                 protecting=list,
-                terminate_backend=lambda: None,
+                terminate_backend=lambda: True,  # a backend of ours was terminated
             )
-        [rec] = [r for r in caplog.records if "evicting" in r.getMessage()]
+        [rec] = [r for r in caplog.records if "evicted" in r.getMessage()]
         assert f"port {PORT}" in rec.getMessage()
         assert "no live browser" in rec.getMessage()

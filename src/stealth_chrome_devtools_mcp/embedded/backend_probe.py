@@ -62,6 +62,18 @@ and the cold-start and self-heal paths consult it, so it asks :func:`probe` and 
 never evicted, never replaced, never answered DEAD. :func:`await_ready` logs the same
 cause once while it keeps polling.
 
+**A fourth verdict: a listener that is not ours** (T-24097). A refused proof used to be
+ignored here: the probe went on and asked the listener, without the token, so a program
+that answered 200 to everything was ALIVE. Now a listener that ANSWERED the proof with
+something that is not this user's proof (``backend_trust.is_stranger``) and does not
+answer the anonymous request with OUR 401 is :data:`VERDICT_STRANGER`: not alive, not
+reusable, and not a reason to wait (``refusal`` is ``False`` for it). Our own 401 still
+wins (a backend whose secret this shell does not hold is alive and refusing us), and
+only an ANSWER counts: a timeout, a reset or a dropped connection is
+:data:`VERDICT_DEAD` as before and condemns nothing new. Nothing is terminated for any
+verdict here; the one kill site acts only on a process it identifies as one of our
+backends.
+
 **Never raises.** Every failure — connection refused, timeout, a malformed
 answer — resolves to False. That is ``singleton._server_is_healthy``'s
 fail-closed contract: a probe error reads as "not ready" and never propagates,
@@ -125,10 +137,16 @@ _NO_ROUTE_STATUS = 404
 #: (``backend_token``): proof that it is alive and that THIS client cannot talk to it.
 _UNAUTHORIZED_STATUS = 401
 
-#: The three things a :class:`Heartbeat` beat can conclude.
+#: The things a :class:`Heartbeat` beat or a :func:`probe` can conclude.
 VERDICT_ALIVE = "alive"
 VERDICT_UNAUTHORIZED = "unauthorized"
 VERDICT_DEAD = "dead"
+#: The listener ANSWERED the proof request with something that is not this user's proof
+#: (``backend_trust.is_stranger``) and is not our backend refusing us: it is some other
+#: program on the port (T-24097). Not a backend that may be reused, not alive, and not
+#: DEAD either, because nothing here says our backend died: it says whose listener this
+#: is, and the answer never leads to terminating anything.
+VERDICT_STRANGER = "stranger"
 
 #: What a probe calls itself, so a backend's logs can tell the two apart from
 #: each other and from a real client.
@@ -186,16 +204,42 @@ def _headers(
     return {**_HEADERS, **backend_trust.token_headers(url, proved)}
 
 
+def _prove(
+    client: httpx.Client, url: str, timeout: float
+) -> backend_trust.Ticket | str | None:
+    """``backend_trust.vouch`` of ``url`` bounded to ``timeout``, or nothing inside
+    :func:`withhold_token` (no token goes, so nothing is proved). ``httpx.HTTPError``
+    is the caller's."""
+    return (
+        None if _WITHHOLD.get() else backend_trust.vouch(client, url, seconds=timeout)
+    )
+
+
+def _judged(verdict: str, proved: backend_trust.Ticket | str | None) -> str:
+    """What the answer ``verdict`` to a request made WITHOUT a proved token is, given
+    what the proof of that listener said (T-24097). A listener that answered the proof
+    with something that is not this user's proof is another program, so whatever else it
+    answered (a 200 to the ``initialize`` included, which used to read ALIVE) it is
+    :data:`VERDICT_STRANGER`; the one exception is OUR backend's own 401, which a
+    backend whose secret this shell does not hold (a token rotated under it, one
+    started before an update) answers, and which stays :data:`VERDICT_UNAUTHORIZED`:
+    alive, refusing only us, and never replaced for that (T-6550). Only the proof's
+    positive refusal counts: a proof that timed out, was dropped or has no route
+    (a backend from before the proof, which this cannot tell from another program) is
+    judged by the request alone, as it was."""
+    if backend_trust.is_stranger(proved) and verdict != VERDICT_UNAUTHORIZED:
+        return VERDICT_STRANGER
+    return verdict
+
+
 def _proved_headers(client: httpx.Client, url: str, timeout: float) -> dict[str, str]:
     """The headers of ONE request to ``url``: the listener is proved first
-    (``backend_trust.vouch``, bounded to ``timeout``) and the token is in them only if
-    it passed. A request is one use of a proof (T-24164), so a probe's session
-    ``DELETE`` asks again instead of riding on the ``initialize``'s; where a process
-    is remembered that is a look at one process, and where none can be (a single-use
-    ticket) it is one more loopback proof. ``httpx.HTTPError`` is the caller's."""
-    if _WITHHOLD.get():
-        return dict(_HEADERS)
-    return _headers(url, backend_trust.vouch(client, url, seconds=timeout))
+    (:func:`_prove`) and the token is in them only if it passed. A request is one use
+    of a proof (T-24164), so a probe's session ``DELETE`` asks again instead of riding
+    on the ``initialize``'s; where a process is remembered that is a look at one
+    process, and where none can be (a single-use ticket) it is one more loopback
+    proof. ``httpx.HTTPError`` is the caller's."""
+    return _headers(url, _prove(client, url, timeout))
 
 
 async def _aproved_headers(url: str, attempt: float) -> dict[str, str]:
@@ -249,12 +293,11 @@ def probe(url: str, timeout: float, *, client_name: str = LIVENESS_CLIENT) -> st
         with httpx.Client(timeout=httpx.Timeout(timeout), trust_env=False) as client:
             # the token goes only if it passes, and a proof is good for one request:
             # the cleanup DELETE below is its own request and is proved first too
+            proved = _prove(client, url, timeout)
             resp = client.post(
-                url,
-                json=_request(client_name),
-                headers=_proved_headers(client, url, timeout),
+                url, json=_request(client_name), headers=_headers(url, proved)
             )
-            verdict = _verdict_of(resp)
+            verdict = _judged(_verdict_of(resp), proved)
             if verdict == VERDICT_ALIVE:
                 _discard_session(
                     client.delete,
@@ -329,10 +372,17 @@ def refusal(url: str, *, ours: Callable[[], bool]) -> bool | None:
     cannot vouch that the process answering is our own backend (a stranger on the
     port is a stranger, and gets no more trust for answering 401); ``True`` to
     reuse a backend that is merely refusing us; ``False`` once that has gone on
-    past :data:`PERSISTENT_UNAUTHORIZED_SECONDS`, so only a restart cures it.
+    past :data:`PERSISTENT_UNAUTHORIZED_SECONDS`, so only a restart cures it, and at
+    once for :data:`VERDICT_STRANGER` (T-24097): a listener that answered the proof
+    with something that is not ours is not a backend that is slow, and waiting out
+    the patience window for it only delays the proxy moving to a port of its own.
+    Nothing is terminated either way (that is ``backend_eviction``'s rule, which
+    only ever acts on a backend this tree launched and can name).
 
     Reads the probe the gate just made, so a gate pass costs ONE ``initialize``."""
     seen, _last.seen = getattr(_last, "seen", None), None
+    if seen == (url, VERDICT_STRANGER):
+        return False  # another program: not reusable, and no patience will change it
     if seen != (url, VERDICT_UNAUTHORIZED) or not ours():
         return None
     since = _unauthorized_since.get(url, _clock())
@@ -370,17 +420,19 @@ class Heartbeat:
         self._said_unauthorized = False
 
     def alive(self, timeout: float) -> bool:
-        """False only for :data:`VERDICT_DEAD`: the session manager is running, or
-        the backend answered and refused us (:data:`VERDICT_UNAUTHORIZED`, which is
-        not a strike). See the module doc; :meth:`verdict` says which."""
-        return self.verdict(timeout) != VERDICT_DEAD
+        """False for :data:`VERDICT_DEAD` and :data:`VERDICT_STRANGER` (another
+        program answers on the port, which is no backend of ours being alive) and
+        true when the session manager is running or the backend answered and refused
+        us (:data:`VERDICT_UNAUTHORIZED`, which is not a strike). See the module doc;
+        :meth:`verdict` says which."""
+        return self.verdict(timeout) not in (VERDICT_DEAD, VERDICT_STRANGER)
 
     def verdict(self, timeout: float) -> str:
-        """One beat: :data:`VERDICT_ALIVE`, :data:`VERDICT_UNAUTHORIZED` or
-        :data:`VERDICT_DEAD`. Never raises."""
+        """One beat: :data:`VERDICT_ALIVE`, :data:`VERDICT_UNAUTHORIZED`,
+        :data:`VERDICT_STRANGER` or :data:`VERDICT_DEAD`. Never raises."""
         if self._legacy:
             verdict = probe(self._mcp_url, timeout)
-            if verdict == VERDICT_DEAD:
+            if verdict in (VERDICT_DEAD, VERDICT_STRANGER):
                 self._legacy = False  # a replaced backend may serve the route now
             return verdict
         try:
@@ -399,6 +451,9 @@ class Heartbeat:
             backend_trust.forget(self._mcp_url)  # whatever answers next proves itself
             self._said_unauthorized = False  # a 401 after an outage is a new run
             return VERDICT_DEAD
+        if backend_trust.is_stranger(proved) and not _is_ours_401(resp):
+            self._said_unauthorized = False
+            return VERDICT_STRANGER  # whatever it answered, 200 included (T-24097)
         if resp.status_code == _NO_ROUTE_STATUS:
             _logger.debug(
                 "backend has no %s route; probing with initialize", HEALTH_PATH

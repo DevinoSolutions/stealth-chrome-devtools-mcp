@@ -76,6 +76,19 @@ answers the proof too slowly is refused with a sentence that says so. The refusa
 remembered (:func:`refusal_for`) so the client that cannot go on, the stdio proxy, can
 answer a call with the sentence instead of waiting.
 
+**Whose listener it is, and what is no evidence of it (T-24097).** A refusal says the
+token was not sent; whether the listener is ANOTHER PROGRAM is a narrower question, and
+:func:`is_stranger` answers it: only when the listener ANSWERED the proof with something
+that is not this user's proof (``backend_token.Unproven.answered``: a body that is not
+the proof, an encoded or oversized one, bytes that are not HTTP). A proof that times
+out, a connection that is refused, reset or closed (all raised, and the last two
+leave their sentence in :func:`refusal_for`), a listener with no proof route (a
+backend from before it, or another program), and a listener that did prove itself but
+whose process the OS could not show are NOT evidence, and a slow backend of ours is
+never read as a stranger.
+``backend_probe`` turns the evidence into the ``stranger`` verdict, and nothing here or
+there ever terminates anything.
+
 A leaf over ``backend_token``; ``httpx``, ``anyio``, ``psutil`` and ``pid_alive`` are
 imported inside the functions that use them, so the proxy's cold start pays for none of
 them before it needs one.
@@ -288,6 +301,19 @@ def refusal_for(url: str) -> str | None:
     return _refused.get(key) if key is not None else None
 
 
+def is_stranger(proved: Ticket | str | None) -> bool:
+    """Whether what :func:`vouch` returned says the listener is NOT this user's backend
+    (T-24097): it was refused AND it answered the proof request with something that is
+    not a proof (``backend_token.Unproven.answered``). THE one place that reads it.
+
+    A refusal that is not that is no such evidence and stays what it was: the proof
+    could not be asked (this shell has no secret), the listener has no proof route (a
+    backend from before the proof, or another program), the OS could not show the one
+    process that listens (the listener DID prove itself), or the answer was too slow or
+    never came (those raise, and are no verdict about whose listener it is)."""
+    return isinstance(proved, backend_token.Unproven) and proved.answered
+
+
 def token_headers(url: str, proved: Ticket | str | None = None) -> dict[str, str]:
     """``backend_token.auth_headers()`` for a request to ``url``, and ``{}`` for a
     listener that is not :func:`vouched` and has no :class:`Ticket` of its own: the one
@@ -385,8 +411,9 @@ def vouch(
     cannot name one, a ticket that is the proof, good for one request.
 
     ``httpx.HTTPError`` from a connection that cannot be made (nobody is listening
-    there either) or a proof that does not finish in time is the caller's: a dead or
-    stalled listener is not a stranger."""
+    there either), a proof that does not finish in time or a connection dropped without
+    an answer is the caller's: a dead, stalled or dying listener is not a stranger (the
+    last two leave a sentence for :func:`refusal_for`, which says what was seen)."""
     if vouched(base_url):
         return Ticket(base_url, once=False)
     key = _origin(base_url)
@@ -409,6 +436,18 @@ def vouch(
                 f"{who} answered too slowly to prove itself (the proof did not finish "
                 f"in {seconds:g} s); `stealthy restart` starts a backend that answers; "
                 "nothing was sent to it",
+            )
+        elif isinstance(
+            exc, (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)
+        ):
+            _refuse(
+                key,
+                _not_shown(
+                    who,
+                    port,
+                    "it took the proof request and dropped the connection without "
+                    "answering it",
+                ),
             )
         raise
     if sentence:

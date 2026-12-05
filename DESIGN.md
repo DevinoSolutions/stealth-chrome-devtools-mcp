@@ -479,8 +479,33 @@ machine, or another OS user: anything that could reach the port could `initializ
   them can receive the request that carries the token on a NEW connection (a connection already open to the proven process cannot be
   taken over). Closing that needs the token to travel with the proof on one connection, which the protocol does not offer; the
   window is narrowed to one look-up per use, not closed. (2) An OLD client (before this change) talking to a new backend still sends
-  its token unproven: the fix is in the client. (3) A squatter that fails the proof is still reported alive by the heartbeat (its own
-  finding).
+  its token unproven: the fix is in the client. (3) A program that answers the proof with something that is not a proof is named and moved off (next bullet), but the
+  proof says nothing of a program that mimics a backend from BEFORE the proof route (it answers 404 there and 200 to an anonymous
+  `initialize`): that is what a real older backend does, and the two cannot be told apart by the proof, so it keeps the verdict it
+  had. It is never sent the token.
+* **A listener that is not our backend is named, and the proxy moves off its port (T-24097).** The probes used to ignore a refused
+  proof and ask the listener, without the token, whether it was ready, so a program on the recorded port that answered 200 was ALIVE
+  (the proxy then settled into refuse-and-back-off on it for ever) and one that spoke garbage made the readiness wait run to its
+  deadline. The proof now says what the listener did (`backend_token.Unproven.answered`, read by `backend_trust.is_stranger`):
+  ANSWERED with something that is not this user's proof (a body that is not the proof, an encoded or oversized one, bytes that are
+  not HTTP) is evidence that it is not our backend; everything else is not. The verdicts, for a probe and a heartbeat:
+
+  | the listener | verdict | what follows |
+  |---|---|---|
+  | answered the proof with something else, and answers an anonymous request anything but OUR 401 (200 included) | `stranger` | not reusable, not alive; the reuse gate stops waiting for it (`refusal` is `False`); `_select_backend_port` sees a foreign occupant and binds elsewhere |
+  | answered the proof wrongly but answers an anonymous request with OUR 401 (a token or secret rotated under a backend) | `unauthorized` | as before (T-6550): alive, refusing only us, never replaced for that |
+  | no proof route (404, or the 401 of 2.1.40 to 2.1.70), or this shell has no secret | as before | a backend from before the proof is judged by the request alone; a program that mimics one is not told apart |
+  | too slow to prove itself, never answers, resets or closes the connection | `dead`, as before | NO verdict about whose it is: the proof raises, the sentence is kept for `refusal_for` ("answered too slowly", "dropped the connection"), nothing is condemned for it |
+  | proves itself | `alive` | the token goes |
+
+  A slow answer is never a stranger: a proof that does not finish in its budget is a timeout, and timeouts are what a backend at
+  100% CPU produces. Garbage ends the readiness wait after its grace and says so; a reset or a silent listener is waited for to
+  the deadline (a dying backend resets too) and the wait then ends naming what it saw. **Nothing is ever terminated for any of
+  this**: the only kill site (`backend_eviction.terminate`) acts on a pid it positively identifies as one of OUR backends
+  (`_is_our_backend`, by command line), so a stranger is never a candidate; the registry entry of a port a stranger holds is
+  handled as a dead backend's is (superseded by the backend started elsewhere), unless `backend_eviction.protected` says its
+  recorded backend still owns live browsers. `clear_stale` logs what it did: "evicted" (WARNING) only when a backend of ours was
+  terminated, else "nothing to evict" (INFO), which a first cold start in an empty state directory now says truthfully.
 * **What a 401 does.** The middleware runs after FastMCP's guard, so a foreign Host is still `421` and a foreign Origin `403` before the
   token is looked at. A missing token, another scheme and a wrong value are the same 401 (constant-time compare, no hint, one throttled
   WARNING). The health route is behind it too. `backend_probe.ready` reads a 401 as "not ready", but the reuse gate and the heartbeat read OUR backend's own 401 (its body and `www-authenticate`) as alive and refusing only this client

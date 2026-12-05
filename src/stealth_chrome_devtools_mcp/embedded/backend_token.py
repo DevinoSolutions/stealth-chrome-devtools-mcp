@@ -723,10 +723,36 @@ def prove_pid(
     why, pid = _bounded(lambda stop: _unproven(client, base_url, stop), seconds)
     if why is None:
         return None, pid
-    return (
+    return Unproven(
         f"{who} could not be shown to be this user's backend ({why}); "
-        "nothing was sent to it"
+        "nothing was sent to it",
+        answered=isinstance(why, _Answered),
     ), None
+
+
+class Unproven(str):
+    """The sentence :func:`prove_pid` refuses a listener with, and ONE more fact about
+    it (T-24097): ``answered`` is true when the listener ANSWERED the proof request and
+    what it answered is not a proof for this user and this port (a body that is not the
+    proof, one that is encoded or too long, or bytes that are not HTTP). It is false
+    where the listener did not answer in a way that says anything about it: this shell
+    has no secret to check against, or the proof route is not there (HTTP 404, or the
+    401 of 2.1.40 to 2.1.70: a backend from before the proof, or another program, which
+    this cannot tell apart). Only ``answered`` is evidence that the listener is not this
+    user's backend; a timeout, a refused connection and a dropped one raise instead and
+    are no evidence at all."""
+
+    answered: bool
+
+    def __new__(cls, sentence: str, *, answered: bool) -> Unproven:
+        self = super().__new__(cls, sentence)
+        self.answered = answered
+        return self
+
+
+class _Answered(str):
+    """A ``why`` that marks a listener that answered the proof request with something
+    that is not a proof (:class:`Unproven`'s ``answered``)."""
 
 
 def _bounded(
@@ -811,6 +837,8 @@ def _unproven(
 ) -> tuple[str | None, int | None]:
     """``(sentence, None)`` when the listener is not shown to be ours, else
     ``(None, pid)``, with the pid the backend signed (``None`` when it said none)."""
+    import httpx
+
     secret = read_proof()
     if not secret:
         return (
@@ -824,31 +852,58 @@ def _unproven(
     url = parts._replace(path=PROOF_PATH, query=f"nonce={nonce}", fragment="")
     # Asked for unencoded: httpx would otherwise send ``Accept-Encoding: gzip, deflate``
     # and inflate each chunk in full before the cap could be looked at.
-    with client.stream(
-        "GET", url.geturl(), headers={"Accept-Encoding": "identity"}
-    ) as reply:
-        if reply.status_code != 200:  # noqa: PLR2004  PERMANENT(HTTP OK)
-            return _NO_PROOF.format(status=reply.status_code), None
-        if _encoded(reply):
-            return _ENCODED, None
-        body = _read_capped(reply, stop)
-        said = (
-            reply.headers.get(PID_HEADER, ""),
-            reply.headers.get(PID_PROOF_HEADER, ""),
-        )
+    try:
+        with client.stream(
+            "GET", url.geturl(), headers={"Accept-Encoding": "identity"}
+        ) as reply:
+            if reply.status_code != 200:  # noqa: PLR2004  PERMANENT(HTTP OK)
+                return _NO_PROOF.format(status=reply.status_code), None
+            if _encoded(reply):
+                return _Answered(_ENCODED), None
+            body = _read_capped(reply, stop)
+            said = (
+                reply.headers.get(PID_HEADER, ""),
+                reply.headers.get(PID_PROOF_HEADER, ""),
+            )
+    except httpx.RemoteProtocolError as exc:
+        if not _not_http(exc):
+            raise  # a connection closed before it said anything: no evidence
+        return _Answered(_NOT_HTTP.format(port=port)), None
     # Bytes against bytes: ``compare_digest`` raises ``TypeError`` on a ``str`` with a
     # non-ASCII character, and a listener that is not ours writes what it likes. A body
     # past the cap is not a proof (a real one is 64 hex characters), whatever it holds.
     if body is None or not hmac.compare_digest(
         body.strip(), proof_of(secret, port, nonce).encode("ascii")
     ):
-        return (
+        return _Answered(
             "it answered the proof request with a proof that is not this user's, or "
             f"one made on another port than {port}: a backend started before an "
             "update, or by one that rotated the token since, answers so too and "
             "`stealthy restart` replaces it; anything else is not this user's backend"
         ), None
     return None, _signed_pid(secret, port, nonce, *said)
+
+
+#: Said when the listener answers the proof request with bytes that are not an HTTP
+#: response at all. No backend of ours, healthy or dying, sends those.
+_NOT_HTTP = (
+    "it answered the proof request with bytes that are not HTTP, which no backend of "
+    "ours sends: another program is listening on port {port}, and `stealthy restart` "
+    "starts a backend that can be named, on a free port"
+)
+
+#: What h11 (inside httpx) says of bytes that are not a response, as against a
+#: connection that was closed or cut ("Server disconnected without sending a
+#: response", "peer closed connection without sending complete message body", which a
+#: backend that is dying does too and which say nothing about whose it was).
+_NOT_HTTP_WORDS = ("illegal ", "malformed", "buffer too long")
+
+
+def _not_http(exc: Exception) -> bool:
+    """Whether the ``RemoteProtocolError`` is the listener sending bytes that are not
+    HTTP, and not a connection that ended early. Anything it does not know is the
+    second: no evidence."""
+    return any(word in str(exc).lower() for word in _NOT_HTTP_WORDS)
 
 
 def _signed_pid(secret: str, port: int, nonce: str, pid: str, proof: str) -> int | None:
