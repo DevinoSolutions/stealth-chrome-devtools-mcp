@@ -24,6 +24,7 @@ import io
 import subprocess
 import sys
 import textwrap
+from typing import TYPE_CHECKING
 
 import anyio
 import pytest
@@ -32,6 +33,9 @@ from mcp.server.stdio import stdio_server
 from mcp.shared.message import SessionMessage
 
 from stealth_chrome_devtools_mcp.embedded import reader_gone, singleton
+
+if TYPE_CHECKING:
+    import pathlib
 
 BOUND = 20
 
@@ -240,6 +244,7 @@ def test_the_cli_and_the_proxy_share_one_definition_of_a_gone_reader(monkeypatch
 
 _CHILD = textwrap.dedent(
     """
+    import faulthandler
     import sys
     import anyio
     from mcp import types
@@ -248,6 +253,10 @@ _CHILD = textwrap.dedent(
     from stealth_chrome_devtools_mcp.embedded import reader_gone
 
     quiet = sys.argv[1] == "quiet"
+    sys.stderr.write("." * int(sys.argv[2]))  # stderr volume the parent must survive
+    sys.stderr.flush()
+    # A child still here at the parent's bound says where, on stderr.
+    faulthandler.dump_traceback_later(int(sys.argv[3]), exit=False)
 
     async def body():
         async with stdio_server() as (_read, write):
@@ -267,34 +276,65 @@ _CHILD = textwrap.dedent(
     """
 )
 
-
-def _run_child(mode: str) -> subprocess.CompletedProcess:
-    """The real thing: a child whose stdout pipe has really lost its reader."""
-    child = subprocess.Popen(
-        [sys.executable, "-c", _CHILD, mode],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    try:
-        assert child.stdout is not None and child.stdin is not None
-        child.stdout.close()  # nobody reads the child's stdout any more...
-        child.stdin.close()  # ...and nobody writes its stdin: the client is gone
-        code = child.wait(timeout=BOUND * 3)
-        assert child.stderr is not None
-        return subprocess.CompletedProcess(child.args, code, b"", child.stderr.read())
-    finally:
-        child.kill()
-        for stream in (child.stdin, child.stderr):
-            if stream is not None:
-                stream.close()
+CHILD_BOUND = BOUND * 3
 
 
-def test_a_real_closed_pipe_ends_the_child_with_exit_0_and_a_silent_stderr():
-    raised = _run_child("loud")
+def _run_child(
+    mode: str, tmp_path: pathlib.Path, *, noise: int = 0
+) -> subprocess.CompletedProcess:
+    """The real thing: a child whose stdout pipe has really lost its reader.
+
+    Its stderr goes to a FILE, never to a pipe. A pipe the parent does not drain
+    while it waits holds 4096 bytes on Windows, and the loud child's traceback is
+    about that long (3672 B on 3.11.14, 4074 B on 3.13.18, more under a longer
+    path), so on the release gate's Windows py3.13 cell (T-24808) the child blocked
+    in ``traceback.print`` on a full pipe and ``wait`` timed out at 60 s with
+    nothing said: the test, not the proxy, was what hung. ``noise`` is that many
+    bytes written to stderr first, to pin the volume whatever the paths are.
+    """
+    stderr_path = tmp_path / f"{mode}-stderr.txt"
+    with stderr_path.open("wb") as stderr:
+        child = subprocess.Popen(
+            [sys.executable, "-c", _CHILD, mode, str(noise), str(CHILD_BOUND - 5)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+        )
+        try:
+            assert child.stdout is not None and child.stdin is not None
+            child.stdout.close()  # nobody reads the child's stdout any more...
+            child.stdin.close()  # ...and nobody writes its stdin: the client is gone
+            try:
+                code = child.wait(timeout=CHILD_BOUND)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+                pytest.fail(
+                    f"the {mode} child was still running {CHILD_BOUND} s after its "
+                    "client went; its threads then (faulthandler, from its stderr):\n"
+                    + stderr_path.read_text(errors="replace")[-3000:]
+                )
+        finally:
+            child.kill()
+            for stream in (child.stdin, child.stdout):
+                if stream is not None:
+                    stream.close()
+    return subprocess.CompletedProcess(child.args, code, b"", stderr_path.read_bytes())
+
+
+def test_a_real_closed_pipe_ends_the_child_with_exit_0_and_a_silent_stderr(tmp_path):
+    raised = _run_child("loud", tmp_path)
     assert raised.returncode != 0, "premise: without the fix the child crashes"
     assert b"Error" in raised.stderr, raised.stderr
 
-    quiet = _run_child("quiet")
+    quiet = _run_child("quiet", tmp_path)
     assert quiet.returncode == 0, quiet.stderr
     assert quiet.stderr == b"", quiet.stderr
+
+
+def test_a_child_whose_stderr_outgrows_a_pipe_is_still_waited_for_and_read(tmp_path):
+    """T-24808: 64 KiB is sixteen pipes' worth, whatever the paths in a traceback."""
+    raised = _run_child("loud", tmp_path, noise=64 * 1024)
+    assert raised.returncode != 0
+    assert raised.stderr.startswith(b"." * 1024)
+    assert b"Error" in raised.stderr
