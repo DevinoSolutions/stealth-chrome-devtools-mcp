@@ -212,6 +212,12 @@ NATIVE_JS = """const native = (iface, name) => {
         return own.get !== undefined ? own.get : own.value;
     };"""
 
+#: ``setter(iface, name)``: the accessor's own setter, of ``iface.prototype`` --
+#: ``setter(HTMLInputElement, 'value').call(field, '')``. The write that
+#: :data:`NATIVE_JS` is the read of, and meaningful in the same world only.
+SETTER_JS = """const setter = (iface, name) =>
+        Object.getOwnPropertyDescriptor(iface.prototype, name).set;"""
+
 #: What :func:`run` wraps every script in: ``native`` defined once for the script,
 #: and the :data:`FOREIGN` answer for a node of another frame's document.
 WRAPPER_JS = """(elem) => {

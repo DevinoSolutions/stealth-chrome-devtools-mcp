@@ -60,7 +60,7 @@ from typing import TYPE_CHECKING
 from nodriver import cdp
 from nodriver.core.connection import ProtocolException
 
-from stealth_chrome_devtools_mcp.embedded import login_form, page_natives
+from stealth_chrome_devtools_mcp.embedded import click_target, login_form, page_natives
 
 if TYPE_CHECKING:
     from nodriver.core.element import Element
@@ -81,11 +81,15 @@ _SCRIPT = "(field) => {" + login_form.LIB_JS + _ACTION_JS + "return form(field);
 #: root it is in): Enter and every key go to it. Asked of the interface. ``connected``
 #: is told apart from ``held``: a field the page replaced or removed is not one that
 #: lost the focus.
-_HELD_JS = """
-const connected = native(Node, 'isConnected').call(field);
+_HELD_JS = (
+    "\n"
+    + click_target.CONNECTIVITY_JS
+    + """
+const connected = connectivity(field) === "__YES__";
 const root = native(Node, 'getRootNode').call(field);
 const kind = native(Node, 'nodeType').call(root) === 11 ? ShadowRoot : Document;
 const held = connected && native(kind, 'activeElement').call(root) === field;"""
+).replace("__YES__", click_target.CONNECTED_YES)
 
 #: The same, and then, in the same script (after the read, so what ran in between
 #: counts), whether ``field`` holds the focus (:data:`_HELD_JS`).
@@ -119,12 +123,14 @@ _ONLY_FOCUS_JS = (
 _CLEAR_JS = (
     "(field) => {"
     + page_natives.NATIVE_JS
+    + page_natives.SETTER_JS
+    + click_target.CONNECTIVITY_JS
     + """
-const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
-value.set.call(field, '');
-return native(Node, 'isConnected').call(field) && value.get.call(field) === '';
+setter(HTMLInputElement, 'value').call(field, '');
+return connectivity(field) === "__YES__"
+    && native(HTMLInputElement, 'value').call(field) === '';
 }"""
-)
+).replace("__YES__", click_target.CONNECTED_YES)
 
 
 class FormActionUnreadableError(Exception):
