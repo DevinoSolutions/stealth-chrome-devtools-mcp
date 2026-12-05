@@ -1021,29 +1021,63 @@ class TestMonitor:
         finally:
             fresh.cleanup("i1")
 
+    async def test_a_widget_a_newer_scan_recorded_is_not_forgotten_on_an_older_answer(
+        self, monkeypatch
+    ):
+        """A scan that outlives its sweep answers late, and by then a newer scan of
+        the same tab has recorded a widget the older one never saw. Forgetting that
+        widget on the older answer reset its attempts and ``first_seen``, so a
+        Turnstile was pressed again within ``RETRY_AFTER`` (60 s here). Two
+        Turnstiles on one tab, mouse events of 0.1 s each so a clicking scan runs
+        ~0.4 s, longer than the 0.25 s interval; B appears while A's press is in
+        progress, so the scan that is clicking A never lists it."""
+        monkeypatch.setitem(RETRY_AFTER, "turnstile", 60.0)
+        tab = CaptchaTab(frame(frame_id="F-A", x=100))
+        tab.delays["Input.dispatchMouseEvent"] = 0.1
+        fresh = CaptchaMonitor(interval=0.25)
+        try:
+            fresh.start("i1", manager_with(tab))
+            await until(lambda: presses(tab), seconds=3.0)
+            tab.frames.append(frame(frame_id="F-B", x=600))
+            await until(lambda: any(e["x"] > 500 for e in presses(tab)), seconds=3.0)
+            await asyncio.sleep(1.5)  # six sweeps, any of which could press B again
+            on_b = [e for e in presses(tab) if e["x"] > 500]
+            assert len(on_b) == 1, len(on_b)
+            (record,) = (
+                w
+                for (_, frame_id), w in fresh._widgets["i1"].items()
+                if frame_id == "F-B"
+            )
+            assert record.clicks == 1
+        finally:
+            fresh.cleanup("i1")
+
+    def test_a_monitor_stopped_under_one_event_loop_runs_under_the_next(self):
+        """``stop()`` kept the loop's wake ``Event``, which belongs to the first loop
+        that waited on it: ``start()`` under a new loop died after one sweep."""
+        monitor = CaptchaMonitor(interval=0.01)
+        tab = CaptchaTab()
+
+        async def run_once():
+            monitor.start("i1", manager_with(tab))
+            await scans(tab, 3)
+            assert monitor.status("i1")["active"]
+            monitor.stop("i1")
+
+        asyncio.run(run_once())
+        asyncio.run(run_once())
+
     async def test_the_dropped_click_retry_is_not_later_on_a_slow_page(self):
         """The dropped-click check at ``DROPPED_AFTER`` (0.5 s) after a first click,
-        on a page answering each CDP call in 20 ms, so a scan runs for ~0.25 s, the
-        interval. Measured, press to press (five runs each): 0.71-0.72 s here, 0.78-0.79 s
-        before T-24024 (6de3695f), 0.98 s with only the wait shortened (d869a688). The
-        bound is the old figure plus 0.06 s."""
+        on a page whose mouse events take 0.15 s each, so the scan that clicks runs
+        ~0.5 s, twice the interval. Press to press (four runs each): 0.55-0.56 s
+        here and before T-24024 (6de3695f), 1.03 s with only the wait shortened
+        (d869a688), which cost that scan's tab a whole extra sweep. One long delay
+        instead of many short ones, so a slow runner's sleep overshoot adds only a
+        few ms to a gap of ~0.55 s; the bound, ``DROPPED_AFTER`` + 0.3 s, sits
+        0.25 s above the fixed gap and 0.23 s below d869a688's."""
         tab = CaptchaTab(frame("hcaptcha", checkbox="idle"))
-        for method in (
-            "Page.getFrameTree",
-            "Target.getTargets",
-            "Page.getLayoutMetrics",
-            "DOM.getFrameOwner",
-            "DOM.getBoxModel",
-            "DOM.resolveNode",
-            "Runtime.callFunctionOn",
-            "Runtime.releaseObjectGroup",
-            "Page.createIsolatedWorld",
-            "Runtime.evaluate",
-            "DOM.getNodeForLocation",
-            "Target.attachToTarget",
-            "Input.dispatchMouseEvent",
-        ):
-            tab.delays[method] = 0.02
+        tab.delays["Input.dispatchMouseEvent"] = 0.15
         fresh = CaptchaMonitor()
         try:
             fresh.start("i1", manager_with(tab))
@@ -1051,7 +1085,7 @@ class TestMonitor:
                 lambda: len(tab.__dict__.get("press_times", [])) >= 2, seconds=5.0
             )
             gap = tab.press_times[1] - tab.press_times[0]
-            assert gap < 0.85, gap
+            assert gap < captcha_clicker.DROPPED_AFTER + 0.3, gap
         finally:
             fresh.cleanup("i1")
 

@@ -628,6 +628,9 @@ class CaptchaMonitor:
         """Stop scanning ``instance_id``; the click history stays readable."""
         task = self._monitors.pop(instance_id, None)
         self._intervals.pop(instance_id, None)
+        # An Event belongs to the first loop that waits on it: a start() under a
+        # new loop (a test, a restarted backend loop) gets a new one.
+        self._wake.pop(instance_id, None)
         for running in self._scans.pop(instance_id, {}).values():
             running.cancel()
         if task is None:
@@ -768,7 +771,11 @@ class CaptchaMonitor:
         widgets = self._widgets.setdefault(instance_id, {})
         for tab_key, frame_id in list(widgets):
             if tab_key not in tabs or (
-                tab_key in answered and frame_id not in answered[tab_key]
+                tab_key in answered
+                # a scan of this tab still running may have recorded this widget
+                # since the one that answered: forget nothing on the older word
+                and tab_key not in running
+                and frame_id not in answered[tab_key]
             ):
                 del widgets[(tab_key, frame_id)]
 
