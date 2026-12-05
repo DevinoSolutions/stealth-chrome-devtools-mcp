@@ -1,0 +1,190 @@
+"""The login's typing is checked before every key, hermetically (T-24632).
+
+No browser: a tab that records the commands sent to it, and fields whose focus and
+focus check the test scripts. The real-Chrome side (a page that replaces ``focus``,
+takes the focus, navigates) is ``test_login_typing_host_check``.
+"""
+
+from __future__ import annotations
+
+import pytest
+from nodriver.core.connection import ProtocolException
+
+from stealth_chrome_devtools_mcp.embedded import (
+    login_cause,
+    login_form,
+    login_form_action,
+    login_frames,
+    text_entry,
+)
+from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
+
+SECRET = "Zq7-fake-secret-9"
+
+
+class FakeTab:
+    """Records every command (the key events are the ``keyDown`` ones with text)."""
+
+    def __init__(self):
+        self.sent = []
+
+    async def send(self, command):
+        self.sent.append(next(command))  # the command's own dict, before any reply
+
+    def pressed(self):
+        return sum(
+            1
+            for event in self.sent
+            if event["method"] == "Input.dispatchKeyEvent"
+            and event["params"].get("text")
+        )
+
+
+class FakeField:
+    """A field whose own ``focus`` the page controls: calling it is the defect."""
+
+    def __init__(self):
+        self.page_world_focus_calls = 0
+
+    async def focus(self):
+        self.page_world_focus_calls += 1
+
+
+async def test_without_before_key_every_character_is_focused_by_the_element():
+    tab, field = FakeTab(), FakeField()
+    await text_entry.type_characters(tab, field, "abc", 0)
+    assert field.page_world_focus_calls == 3
+    assert tab.pressed() == 3
+
+
+async def test_before_key_runs_before_each_key_instead_of_the_elements_own_focus():
+    tab, field, order = FakeTab(), FakeField(), []
+
+    async def before_key(element):
+        assert element is field
+        order.append(("check", tab.pressed()))
+
+    await text_entry.type_characters(tab, field, "abc", 0, before_key=before_key)
+    assert order == [("check", 0), ("check", 1), ("check", 2)]
+    assert field.page_world_focus_calls == 0
+    assert tab.pressed() == 3
+
+
+async def test_what_before_key_raises_stops_the_typing_before_the_next_key():
+    tab, field = FakeTab(), FakeField()
+
+    async def before_key(_element):
+        if tab.pressed() == 2:
+            raise RuntimeError("stop")
+
+    with pytest.raises(RuntimeError):
+        await text_entry.type_characters(tab, field, "abcdef", 0, before_key=before_key)
+    assert tab.pressed() == 2
+
+
+@pytest.fixture
+def cleared(monkeypatch):
+    """What the refusal cleared: ``("passwords",)`` or ``("field", field)``."""
+    done = []
+
+    async def clear_passwords(tab):
+        done.append(("passwords",))
+
+    async def clear_field(field):
+        done.append(("field", field))
+
+    monkeypatch.setattr(login_form, "clear_passwords", clear_passwords)
+    monkeypatch.setattr(login_frames, "_clear_field", clear_field)
+    return done
+
+
+def _script(monkeypatch, *, focus=None, held=None):
+    async def focus_it(field):
+        if focus is not None:
+            await focus(field)
+
+    async def holds_focus(field):
+        return True if held is None else await held(field)
+
+    monkeypatch.setattr(login_form_action, "focus", focus_it)
+    monkeypatch.setattr(login_form_action, "holds_focus", holds_focus)
+
+
+@pytest.mark.parametrize("kind", ["password", "username"])
+async def test_a_field_that_cannot_be_focused_is_refused_and_cleared(
+    monkeypatch, cleared, kind
+):
+    """The page moved on: ``DOM.focus`` of the held node fails. Typing stops after the
+    keys already sent, what was typed is cleared (every password, or the username
+    field), and the refusal is an unreadable form that never carries the text."""
+    tab, field = FakeTab(), FakeField()
+
+    async def focus(_field):
+        if tab.pressed() == 2:
+            raise login_form_action.FormActionUnreadableError
+
+    _script(monkeypatch, focus=focus)
+    with pytest.raises(ToolError) as caught:
+        await login_frames.type_checked(tab, field, SECRET, 0, kind)
+    why = str(caught.value)
+    assert tab.pressed() == 2
+    assert why.startswith(
+        "the sign-in form could not be read to check where it sends what is typed, so "
+    )
+    assert f"what had been typed of the {kind} was cleared" in why
+    assert "nothing was submitted" in why
+    assert SECRET not in why
+    assert login_cause.of("refused", why) == "form_unreadable"
+    assert cleared == [("passwords",) if kind == "password" else ("field", field)]
+
+
+async def test_a_field_that_lost_the_focus_stops_the_typing(monkeypatch, cleared):
+    tab, field = FakeTab(), FakeField()
+
+    async def held(_field):
+        return tab.pressed() < 1
+
+    _script(monkeypatch, held=held)
+    with pytest.raises(ToolError) as caught:
+        await login_frames.type_checked(tab, field, SECRET, 0)
+    why = str(caught.value)
+    assert tab.pressed() == 1
+    assert "the page moved the focus off the password field" in why
+    assert SECRET not in why
+    assert login_cause.of("refused", why) == "form_unreadable"
+    assert cleared == [("passwords",)]
+
+
+async def test_a_field_that_holds_the_focus_is_typed_in_full(monkeypatch, cleared):
+    tab, field = FakeTab(), FakeField()
+    _script(monkeypatch)
+    await login_frames.type_checked(tab, field, SECRET, 0)
+    assert tab.pressed() == len(SECRET)
+    assert field.page_world_focus_calls == 0
+    assert cleared == []
+
+
+@pytest.mark.parametrize("kind", ["password", "username"])
+async def test_a_read_back_of_a_field_that_has_gone_is_an_unreadable_form(
+    monkeypatch, cleared, kind
+):
+    async def gone(_field, _length):
+        raise ProtocolException("No node with given id found")
+
+    monkeypatch.setattr(login_form, "holds", gone)
+    field = FakeField()
+    with pytest.raises(ToolError) as caught:
+        await login_frames.holds(FakeTab(), field, 5, kind)
+    why = str(caught.value)
+    assert login_cause.of("refused", why) == "form_unreadable"
+    assert "nothing was submitted" in why
+    assert cleared == [("passwords",) if kind == "password" else ("field", field)]
+
+
+async def test_a_read_back_that_answers_is_passed_on(monkeypatch):
+    async def answers(_field, length):
+        return length == 5
+
+    monkeypatch.setattr(login_form, "holds", answers)
+    assert await login_frames.holds(FakeTab(), FakeField(), 5) is True
+    assert await login_frames.holds(FakeTab(), FakeField(), 6) is False
