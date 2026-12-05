@@ -767,7 +767,10 @@ class CaptchaMonitor:
         self._harvest(running, answered)
         # A widget that is gone may come back (a reset re-renders it in a NEW
         # frame, so it is a new key anyway). Forget it once its tab answered
-        # without it, or its tab is gone; a tab that failed forgets nothing.
+        # without it and has no scan in flight, or its tab is gone; a tab that
+        # failed forgets nothing. A tab whose every scan outlives the interval
+        # always has one in flight, so there a gone widget's record stays (with
+        # its click count) until a scan ends inside the wait or the tab closes.
         widgets = self._widgets.setdefault(instance_id, {})
         for tab_key, frame_id in list(widgets):
             if tab_key not in tabs or (
