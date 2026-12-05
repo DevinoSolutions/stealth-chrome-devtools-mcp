@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### The closed-pipe test hung on Windows Python 3.13.18 because the test never drained its child's stderr (T-24808)
+
+The release gate's `unit-tests (Windows/X64 py3.13)` cell failed twice (run 47533380410, attempts 1 and 2; Python 3.13.18) on `test_a_real_closed_pipe_ends_the_child_with_exit_0_and_a_silent_stderr`: `TimeoutExpired` after 60 s, the only failure of 10086 tests. The Python 3.11 cells of ordinary PRs passed it. The test, not the proxy, was what hung: it ran its child with `stderr=subprocess.PIPE` and read the pipe only after `wait`, and a Windows pipe holds 4096 bytes. The unwrapped ("loud") child's traceback is 3672 bytes on 3.11.14 and 4074 on 3.13.18 here (the length also follows the install paths), so on the runner it was longer than the pipe and the child blocked inside `traceback.print` for ever. Reproduced with Python 3.13.18 and the locked dependencies by installing the project under a longer directory: the old test fails the same way (`wait` at line 283), the new one passes.
+
+- **Test-only fix; no product code changed.** The child's stderr now goes to a file, the wait stays bounded at 60 s, and a child still running then is killed and reported by name with its threads (`faulthandler`, written by the child 5 s earlier). A second test pins the volume (64 KiB of stderr before the traceback).
+- **The product was measured and is not affected.** The real stdio proxy, started with an isolated state directory on a port of its own, whose client closes its stdout and then its stdin, exits 0 with nothing on stderr on 3.11.14, 3.13.11 and 3.13.18 (3 runs each; the write failing on the closed pipe was observed in every run).
+
 ### A program on the backend's port is named, and the proxy moves to a new port (T-24097)
 
 Since 2.1.72 a client sends the bearer token only to a listener that has proved itself, but the readiness probe and the heartbeat ignored a refused proof and asked the listener, without the token, whether it was ready. A program on the recorded port that answered 200 to everything was therefore reported alive: the proxy settled into refusing it and backing off on that port, for ever, instead of starting a backend elsewhere. One that spoke garbage or reset the connection made the start wait run its whole deadline and end with a bare "did not become ready". No token went to any of them.
