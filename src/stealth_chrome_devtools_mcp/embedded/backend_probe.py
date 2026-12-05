@@ -84,6 +84,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 import logging
 import threading
 import time
@@ -185,6 +186,26 @@ def _headers(
     return {**_HEADERS, **backend_trust.token_headers(url, proved)}
 
 
+def _proved_headers(client: httpx.Client, url: str, timeout: float) -> dict[str, str]:
+    """The headers of ONE request to ``url``: the listener is proved first
+    (``backend_trust.vouch``, bounded to ``timeout``) and the token is in them only if
+    it passed. A request is one use of a proof (T-24164), so a probe's session
+    ``DELETE`` asks again instead of riding on the ``initialize``'s; where a process
+    is remembered that is a look at one process, and where none can be (a single-use
+    ticket) it is one more loopback proof. ``httpx.HTTPError`` is the caller's."""
+    if _WITHHOLD.get():
+        return dict(_HEADERS)
+    return _headers(url, backend_trust.vouch(client, url, seconds=timeout))
+
+
+async def _aproved_headers(url: str, attempt: float) -> dict[str, str]:
+    """:func:`_proved_headers` for the async readiness poll (its own short-lived proof
+    client, off the event loop), bounded to ``attempt``."""
+    if _WITHHOLD.get():
+        return dict(_HEADERS)
+    return _headers(url, await backend_trust.avouch(url, budget_seconds=attempt))
+
+
 def _request(client_name: str) -> dict[str, object]:
     """THE one ``initialize`` payload. Both probes send exactly this."""
     from mcp.types import DEFAULT_NEGOTIATED_VERSION
@@ -226,20 +247,20 @@ def probe(url: str, timeout: float, *, client_name: str = LIVENESS_CLIENT) -> st
     verdict = VERDICT_DEAD
     try:
         with httpx.Client(timeout=httpx.Timeout(timeout), trust_env=False) as client:
-            # the token goes only if it passes
-            proved = (
-                None
-                if _WITHHOLD.get()
-                else backend_trust.vouch(client, url, seconds=timeout)
+            # the token goes only if it passes, and a proof is good for one request:
+            # the cleanup DELETE below is its own request and is proved first too
+            resp = client.post(
+                url,
+                json=_request(client_name),
+                headers=_proved_headers(client, url, timeout),
             )
-            headers = _headers(
-                url, proved
-            )  # once: a proof for one use covers both calls
-            resp = client.post(url, json=_request(client_name), headers=headers)
             verdict = _verdict_of(resp)
             if verdict == VERDICT_ALIVE:
                 _discard_session(
-                    client.delete, url, resp.headers.get("mcp-session-id"), headers
+                    client.delete,
+                    url,
+                    resp.headers.get("mcp-session-id"),
+                    lambda: _proved_headers(client, url, timeout),
                 )
     except Exception as exc:
         _logger.debug("liveness probe attempt failed", exc_info=exc)
@@ -464,9 +485,11 @@ async def await_ready(
                     interval = min(interval * 1.5, _POLL_MAX_SECONDS)
                     continue
                 refused_since = None
-                headers = _headers(url, proved)  # once, as in :func:`probe`
                 resp = await client.post(
-                    url, json=_request(client_name), headers=headers, timeout=attempt
+                    url,
+                    json=_request(client_name),
+                    headers=_headers(url, proved),
+                    timeout=attempt,
                 )
                 verdict = _verdict_of(resp)
                 _note(url, verdict)
@@ -475,7 +498,8 @@ async def await_ready(
                         client.delete,
                         url,
                         resp.headers.get("mcp-session-id"),
-                        headers,
+                        # its own request, proved on its own
+                        functools.partial(_aproved_headers, url, attempt),
                     )
                     backend_exit.ready(port)
                     return True
@@ -534,9 +558,13 @@ def _discard_session(
     delete: Callable[..., object],
     url: str,
     session_id: str | None,
-    headers: dict[str, str],
+    headers: Callable[[], dict[str, str]],
 ) -> None:
     """Terminate the throwaway session the probe just minted.
+
+    ``headers`` builds the headers of the ``DELETE`` (:func:`_proved_headers`): it is a
+    request of its own and carries its own proof, so it is called here and a failure
+    to prove is the same non-event as a failure to delete.
 
     Best-effort and never fatal: the probe has ALREADY succeeded by the time
     this runs, so a failure here must not turn a ready backend into a not-ready
@@ -546,7 +574,7 @@ def _discard_session(
     if not session_id:
         return
     try:
-        delete(url, headers={**headers, "mcp-session-id": session_id})
+        delete(url, headers={**headers(), "mcp-session-id": session_id})
     except Exception:
         _logger.debug("probe session cleanup failed", exc_info=True)
 
@@ -555,12 +583,12 @@ async def _discard_session_async(
     delete: Callable[..., Awaitable[object]],
     url: str,
     session_id: str | None,
-    headers: dict[str, str],
+    headers: Callable[[], Awaitable[dict[str, str]]],
 ) -> None:
     """:func:`_discard_session`, awaited — same contract, same reasons."""
     if not session_id:
         return
     try:
-        await delete(url, headers={**headers, "mcp-session-id": session_id})
+        await delete(url, headers={**await headers(), "mcp-session-id": session_id})
     except Exception:
         _logger.debug("probe session cleanup failed", exc_info=True)

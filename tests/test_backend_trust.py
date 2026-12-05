@@ -826,12 +826,13 @@ def test_when_the_os_cannot_say_a_proving_backend_is_proved_again_at_every_use(
     start = len(backend.seen)
     for _ in range(3):
         assert backend_probe.probe(backend.url, 2.0) == backend_probe.VERDICT_ALIVE
-    # every use is its own proof, then the token for that use (the call and its cleanup)
+    # every REQUEST is its own proof, then the token for that request (T-24164: the
+    # ``initialize`` and the cleanup ``DELETE`` are two)
     kinds = [
         "proof" if s.path.startswith(bt.PROOF_PATH) else s.method
         for s in backend.seen[start:]
     ]
-    assert kinds == ["proof", "POST", "DELETE"] * 3
+    assert kinds == ["proof", "POST", "proof", "DELETE"] * 3
     assert all(s.authorization for s in backend.seen[start:] if s.method != "GET")
     assert backend_trust.refusal_for(backend.url) is None
     assert backend_trust.token_headers(backend.url) == {}  # nothing is left over

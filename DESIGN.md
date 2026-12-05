@@ -460,7 +460,12 @@ machine, or another OS user: anything that could reach the port could `initializ
   **Where the OS cannot answer** (an old backend on macOS, a process it will not describe) nothing can be remembered, so every use
   is proved first, and the proof is a single-use `Ticket` handed to the caller that made it and to nobody else (it is stored
   nowhere, so a request that is cancelled or fails before it is sent takes its grant with it); that costs one loopback round trip per
-  request instead of a look at one process. The token is never sent on an earlier proof, and a backend that proves itself is never refused for the OS's silence. Nobody listening is a
+  request instead of a look at one process. A request is ONE use: a readiness probe's `initialize` and the `DELETE` that ends its
+  throwaway session are two requests, and each is proved first (T-24164). A ticket is also bound to the listener it was made for,
+  and says so itself (T-24164): `Ticket.headers(url)` returns the token only for a request whose `(host, port)` is the ticket's, the
+  host lower-cased and the port its scheme's default when unwritten, and nothing else is compared, so `127.0.0.1`, `localhost` and
+  `[::1]` are three listeners (a name can resolve to several addresses, and the proof was of the one dialled) and a ticket for one
+  is no ticket for another; that no shipped caller passes a ticket with another URL is no longer what the guarantee rests on. The token is never sent on an earlier proof, and a backend that proves itself is never refused for the OS's silence. Nobody listening is a
   connection that cannot be made, not a refusal (a cold start polls a port nothing has bound, in a state directory with no
   `backend.proof` yet, and the proof's "no secret" comes before any network): the table says so, or, where it cannot be read, a
   refused connection does. The readiness wait gives a refusal 5 s before it gives up on the listener, caps each proof at what is left
