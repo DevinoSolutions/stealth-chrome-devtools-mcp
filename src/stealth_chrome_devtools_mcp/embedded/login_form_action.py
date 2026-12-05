@@ -113,12 +113,18 @@ _ONLY_FOCUS_JS = (
 
 #: ``(field) => bool``: the field's value emptied through the interface's own setter
 #: (the page's world never sees it: an own ``value`` property a page defined on the
-#: element is not consulted) and read back through the interface's own getter.
-_CLEAR_JS = """(field) => {
+#: element is not consulted) and read back through the interface's own getter. ``true``
+#: only for a field that is still in a document AND reads empty: a field the page
+#: replaced is detached, and its replacement is not the node that was emptied.
+_CLEAR_JS = (
+    "(field) => {"
+    + page_natives.NATIVE_JS
+    + """
 const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
 value.set.call(field, '');
-return value.get.call(field) === '';
+return native(Node, 'isConnected').call(field) && value.get.call(field) === '';
 }"""
+)
 
 
 class FormActionUnreadableError(Exception):
@@ -178,7 +184,8 @@ async def holds_focus(field: Element | login_form.RemoteField) -> bool:
 async def clear(field: Element | login_form.RemoteField) -> bool:
     """Empty ``field`` through the interface's own setter in its isolated world
     (:data:`_CLEAR_JS`), whatever the page did to it (a changed ``type``, a ``value``
-    property of its own): whether it then reads empty. Raises
+    property of its own): whether it is still in its page AND reads empty (a field the
+    page replaced is detached: its replacement is not the node emptied). Raises
     :class:`FormActionUnreadableError` as a read does, so a field that is gone says so
     rather than "cleared"."""
     answer = await _ask(field, _CLEAR_JS)

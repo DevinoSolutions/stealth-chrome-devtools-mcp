@@ -174,7 +174,7 @@ def test_a_form_that_could_not_be_read_is_its_own_cause_not_a_wrong_host():
     watch command, whether it happened before typing or before Enter."""
     for did in (
         "nothing was typed",
-        "the password was cleared and nothing was submitted",
+        "the password was cleared (the page can put it back) and nothing was submitted",
     ):
         sentence = (
             "the sign-in form could not be read to check where it sends what is typed, "

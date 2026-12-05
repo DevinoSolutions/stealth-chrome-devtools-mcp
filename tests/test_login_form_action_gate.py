@@ -252,7 +252,10 @@ async def test_before_enter_refuses_and_clears_a_form_a_script_changed(site, tmp
         with pytest.raises(ToolError) as caught:
             await login_frames.before_enter(tab, gate, field[0])
         why = str(caught.value)
-        assert "the password was cleared and nothing was submitted" in why
+        assert (
+            "the password was cleared (the page can put it back) and nothing was submitted"
+            in why
+        )
         assert "the form's action is on localhost" in why
         assert fake not in why
         assert (await login_form.probe(tab))["password_has_value"] is False
@@ -281,7 +284,10 @@ async def test_before_enter_on_the_username_refuses_and_clears_a_changed_form(
         with pytest.raises(ToolError) as caught:
             await login_frames.before_enter(tab, gate, field, "username")
         why = str(caught.value)
-        assert "the username was cleared and nothing was submitted" in why
+        assert (
+            "the username was cleared (the page can put it back) and nothing was submitted"
+            in why
+        )
         assert "the form's action is on localhost" in why
         assert fake not in why
         assert await tab.evaluate("document.getElementById('u').value") == ""
@@ -333,7 +339,10 @@ async def test_before_enter_refuses_a_field_whose_page_has_gone_as_an_unreadable
             await login_frames.before_enter(tab, gate, field[0], kind)
         why = str(caught.value)
         assert why.startswith("the sign-in form could not be read to check where")
-        assert f"the {kind} was cleared and nothing was submitted" in why
+        assert (
+            f"the {kind} was cleared (the page can put it back) and nothing was submitted"
+            in why
+        )
         assert fake not in why
         assert login_cause.of("needs_user", why) == "form_unreadable"
 

@@ -817,7 +817,10 @@ async def test_a_form_a_script_changed_after_the_check_is_not_submitted(site, tm
         with pytest.raises(ToolError) as caught:
             await _run(iid)
         message = str(caught.value)
-        assert "the password was cleared and nothing was submitted" in message
+        assert (
+            "the password was cleared (the page can put it back) and nothing was submitted"
+            in message
+        )
         assert "the form's action is on localhost" in message
         assert RIGHT not in message
     assert site.posts == []
@@ -837,7 +840,10 @@ async def test_a_username_form_a_script_changed_after_the_check_is_not_submitted
         with pytest.raises(ToolError) as caught:
             await _run(iid)
         message = str(caught.value)
-        assert "the username was cleared and nothing was submitted" in message
+        assert (
+            "the username was cleared (the page can put it back) and nothing was submitted"
+            in message
+        )
         assert "the form's action is on localhost" in message
         assert USER not in message
         assert RIGHT not in message
@@ -872,7 +878,10 @@ async def test_a_page_that_navigated_before_the_check_ends_as_an_unreadable_form
             await _run(iid)
         message = str(caught.value)
         assert "could not be read to check where it sends what is typed" in message
-        assert "was cleared and nothing was submitted" in message
+        assert (
+            "was cleared (the page can put it back) and nothing was submitted"
+            in message
+        )
         assert RIGHT not in message
         assert USER not in message
     audit = json.loads(vault_store.AUDIT_PATH.read_text().splitlines()[-1])

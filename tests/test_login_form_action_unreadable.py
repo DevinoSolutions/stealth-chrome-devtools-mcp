@@ -153,7 +153,7 @@ def _form_says(monkeypatch, answer, *, held=True):
     return seen
 
 
-def _clearing(monkeypatch):
+def _clearing(monkeypatch, confirmed=True):
     """Every password field is cleared through ``clear_passwords`` (the list returned);
     the field typed into is cleared natively, in its own world (``("clear", None)`` in
     the field's events), for a password and a username alike."""
@@ -164,7 +164,7 @@ def _clearing(monkeypatch):
 
     async def clear(field):
         getattr(field, "events", []).append(("clear", None))
-        return True
+        return confirmed
 
     monkeypatch.setattr(login_form, "clear_passwords", clear_passwords)
     monkeypatch.setattr(login_form_action, "clear", clear)
@@ -238,7 +238,10 @@ async def test_before_enter_refuses_and_clears_when_the_form_now_sends_elsewhere
     with pytest.raises(ToolError) as caught:
         await login_frames.before_enter(_Tab(), _gate(), _Field())
     why = str(caught.value)
-    assert "the password was cleared and nothing was submitted" in why
+    assert (
+        "the password was cleared (the page can put it back) and nothing was submitted"
+        in why
+    )
     assert "the form's action is on evil.example" in why
     assert login_cause.of("needs_user", why) == "host_not_allowed"
     assert len(cleared) == 1
@@ -251,7 +254,10 @@ async def test_before_enter_refuses_and_clears_an_action_it_cannot_read(monkeypa
     with pytest.raises(ToolError) as caught:
         await login_frames.before_enter(_Tab(), _gate(), _Field())
     why = str(caught.value)
-    assert "the password was cleared and nothing was submitted" in why
+    assert (
+        "the password was cleared (the page can put it back) and nothing was submitted"
+        in why
+    )
     assert login_cause.of("needs_user", why) == "form_unreadable"
     assert len(cleared) == 1
 
@@ -294,7 +300,10 @@ async def test_a_page_that_took_the_focus_off_the_field_gets_nothing_submitted(
         await login_frames.before_enter(_Tab(), _gate(), _Field(events), *extra)
     why = str(caught.value)
     assert f"the page moved the focus off the {kind} field" in why
-    assert f"the {kind} was cleared and nothing was submitted" in why
+    assert (
+        f"the {kind} was cleared (the page can put it back) and nothing was submitted"
+        in why
+    )
     assert login_cause.of("needs_user", why) == "form_unreadable"
     assert login_cause.fix("form_unreadable", "work") == (
         "`stealthy login try work --watch`"
@@ -343,7 +352,10 @@ async def test_a_field_whose_document_is_gone_is_refused_as_an_unreadable_form(
         await login_frames.before_enter(_Tab(), _gate(), Gone(events), *extra)
     why = str(caught.value)
     assert why.startswith("the sign-in form could not be read to check where")
-    assert f"the {kind} was cleared and nothing was submitted" in why
+    assert (
+        f"the {kind} was cleared (the page can put it back) and nothing was submitted"
+        in why
+    )
     assert login_cause.of("needs_user", why) == "form_unreadable"
     assert form_action_asked == []
     assert len(cleared) == (kind == "password")
@@ -451,7 +463,10 @@ async def test_before_enter_on_the_username_clears_the_username_and_says_so(
     with pytest.raises(ToolError) as caught:
         await login_frames.before_enter(_Tab(), _gate(), _Field(events), "username")
     why = str(caught.value)
-    assert "the username was cleared and nothing was submitted" in why
+    assert (
+        "the username was cleared (the page can put it back) and nothing was submitted"
+        in why
+    )
     assert "the password was cleared" not in why
     assert "the form's action is on evil.example" in why
     assert login_cause.of("needs_user", why) == "host_not_allowed"
@@ -470,7 +485,10 @@ async def test_before_enter_on_the_username_refuses_an_action_it_cannot_read(
     with pytest.raises(ToolError) as caught:
         await login_frames.before_enter(_Tab(), _gate(), _Field(events), "username")
     why = str(caught.value)
-    assert "the username was cleared and nothing was submitted" in why
+    assert (
+        "the username was cleared (the page can put it back) and nothing was submitted"
+        in why
+    )
     assert "where it sends what is typed" in why
     assert "sends the password" not in why
     assert login_cause.of("needs_user", why) == "form_unreadable"
@@ -496,7 +514,7 @@ async def test_a_refusal_at_enter_notes_that_it_was_cleared_not_that_it_was_not_
     with pytest.raises(ToolError):
         await login_frames.before_enter(_Tab(), _gate(), _Field())
     assert [one["gate"] for one in notes] == [
-        "cleared, not submitted: the form's action is on evil.example"
+        "not submitted: the form's action is on evil.example"
     ]
 
 
@@ -507,3 +525,50 @@ async def test_a_refusal_before_typing_still_notes_that_nothing_was_typed(monkey
     assert [one["gate"] for one in notes] == [
         "not typed: the form's action is on evil.example"
     ]
+
+
+@pytest.mark.parametrize("kind", ["password", "username"])
+@pytest.mark.parametrize("why_refused", ["origin", "moved", "unreadable"])
+async def test_a_refusal_at_enter_says_cleared_only_when_the_clear_is_confirmed(
+    monkeypatch, kind, why_refused
+):
+    """Every refusal at Enter ignored what the clear returned and said the {kind} was
+    cleared. With an unconfirmed clear it says so, and not that it was cleared; with a
+    confirmed one it says it was cleared at that moment (the page can put it back)."""
+    _focus_world(monkeypatch)
+    extra = () if kind == "password" else (kind,)
+    for confirmed, said in (
+        (True, f"the {kind} was cleared (the page can put it back) and nothing"),
+        (False, f"the {kind} could not be confirmed cleared, and nothing"),
+    ):
+        answer = (
+            login_form_action.FormActionUnreadableError()
+            if why_refused == "unreadable"
+            else "https://evil.example/collect"
+            if why_refused == "origin"
+            else "https://login.example/go"
+        )
+        _form_says(monkeypatch, answer, held=why_refused != "moved")
+        _clearing(monkeypatch, confirmed)
+        with pytest.raises(ToolError) as caught:
+            await login_frames.before_enter(_Tab(), _gate(), _Field(), *extra)
+        why = str(caught.value)
+        assert said in why
+        assert (" was cleared" in why) == confirmed
+        assert "nothing was submitted" in why
+
+
+async def test_the_native_clear_is_true_only_for_a_field_that_is_still_in_its_page(
+    monkeypatch,
+):
+    """``clear`` passes on the page's own answer: ``true`` for a connected field that
+    reads empty, ``false`` for a detached one (whatever the script did to it); an
+    answer that is not a boolean is an unreadable field."""
+    _page_answers(monkeypatch, True)
+    assert await login_form_action.clear(_Field()) is True
+    _page_answers(monkeypatch, False)
+    assert await login_form_action.clear(_Field()) is False
+    _page_answers(monkeypatch, None)
+    with pytest.raises(login_form_action.FormActionUnreadableError):
+        await login_form_action.clear(_Field())
+    assert "isConnected" in login_form_action._CLEAR_JS

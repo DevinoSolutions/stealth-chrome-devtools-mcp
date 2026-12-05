@@ -241,14 +241,11 @@ async def framed_elsewhere(
 ORIGIN_REFUSAL = (
     "the page is not on a host this login may be used on; nothing was typed"
 )
-#: The same before Enter, when the {kind} (username or password) is already typed: it
-#: is cleared, not sent.
-_ORIGIN_REFUSAL_AT_ENTER = (
-    "the page is not on a host this login may be used on; the {kind} was cleared "
-    "and nothing was submitted"
-)
+#: The same before Enter, when the {kind} (username or password) is already typed
+#: (``{did}``: what was done about it, :func:`_did`).
+_ORIGIN_REFUSAL_AT_ENTER = "the page is not on a host this login may be used on; {did}"
 #: What the trace says of a refusal at Enter (before typing it says "not typed").
-_NOTE_AT_ENTER = "cleared, not submitted"
+_NOTE_AT_ENTER = "not submitted"
 _UNREADABLE = (
     "the sign-in form could not be read to check where it sends what is typed, so {did}"
     "; try again, or watch it"
@@ -328,9 +325,9 @@ async def before_enter(
     timer that fired by then) is caught here.
 
     Returns when the form still sends to a login host and the field holds the focus.
-    Otherwise the typed text is cleared (every password field,
-    :func:`login_form.clear_passwords`, or the username field) and the refusal raised,
-    so nothing is submitted. A field that is gone (the page navigated), a read that
+    Otherwise the typed text is cleared (:func:`_clear`) and the refusal raised, so
+    nothing is submitted; it says "cleared" only when that is known (:func:`_did`). A
+    field that is gone (the page navigated), a read that
     fails and a page that took the focus away are refused as an unreadable form (cause
     ``form_unreadable``: where Enter would send it could not be checked).
 
@@ -338,21 +335,18 @@ async def before_enter(
     button on the first ``input``). It does not stop a page that changes the form or
     the focus in the instant between this check and the key, or a script of an allowed
     host, which can read the field anyway."""
-    did = f"the {kind} was cleared and nothing was submitted"
+    reason, clause = "", ""
     try:
         await login_form_action.focus(field)
         action, focused = await login_form_action.read_form(field)
     except login_form_action.FormActionUnreadableError:
-        why = _unreadable(did)
+        reason = "unreadable"
     else:
-        head = _ORIGIN_REFUSAL_AT_ENTER.format(kind=kind)
-        why = _verdict(gate, action, head, _NOTE_AT_ENTER)
-        if not why and not focused:
-            login_trace.note(gate=f"{did}: the page moved the focus off the field")
-            why = _FOCUS_MOVED.format(kind=kind, did=did)
-    if why:
-        await _clear(tab, field, kind)
-        raise ToolError(why)
+        clause = _verdict(gate, action, "", _NOTE_AT_ENTER)
+        reason = "origin" if clause else ("" if focused else "moved")
+    if reason:
+        did = _did(kind, await _clear(tab, field, kind), typed=False)
+        _refuse(kind, reason, did, clause)
 
 
 async def _clear(tab: Tab, field: Field, kind: str) -> bool:
@@ -360,9 +354,11 @@ async def _clear(tab: Tab, field: Field, kind: str) -> bool:
     into is emptied natively in its own world (:func:`login_form_action.clear`: the
     page cannot change what that does, whatever it did to the field's ``type`` or
     ``value``), then, for a password, every password field of every frame
-    (:func:`login_form.clear_passwords`). ``True`` when the field read back empty, or
-    when the page that held it is gone (what was typed went with it); ``False`` when
-    that could not be confirmed."""
+    (:func:`login_form.clear_passwords`). ``True`` when the field is still in its page
+    and read back empty, or when the page that held it is gone (what was typed went
+    with it); ``False`` when that could not be confirmed (a field the page replaced:
+    its replacement is not known to be empty). True is the moment of the clear only: a
+    page can put the text back."""
     try:
         gone = await login_form_action.clear(field)
     except login_form_action.FormActionUnreadableError as error:
@@ -376,16 +372,19 @@ class _FocusMovedError(Exception):
     """The page took the focus off the field that is being typed into."""
 
 
-#: What a refusal while typing says was done (``{kind}``: ``username`` or ``password``),
-#: when the clear is confirmed and when it is not.
-_DID_CLEARED = (
-    "what had been typed of the {kind} was cleared where the page still held it, and "
-    "nothing was submitted"
-)
-_DID_UNCONFIRMED = (
-    "what had been typed of the {kind} could not be confirmed cleared, and nothing was "
-    "submitted"
-)
+def _did(kind: str, cleared: bool, typed: bool = True) -> str:
+    """THE sentence for what a refusal did about what was typed (``kind``: ``username``
+    or ``password``; ``typed``: while typing, so only part of it was typed), never
+    saying more than is known: cleared (as of the clear: the page can put it back) or
+    not confirmed cleared. Nothing was submitted either way."""
+    what = f"what had been typed of the {kind}" if typed else f"the {kind}"
+    if cleared:
+        return (
+            f"{what} was cleared (the page can put it back) and nothing was submitted"
+        )
+    return f"{what} could not be confirmed cleared, and nothing was submitted"
+
+
 #: The field was replaced or removed by the page (not a focus the page took).
 _FIELD_GONE = (
     "the sign-in form could not be read to check where it sends what is typed: the "
@@ -393,22 +392,28 @@ _FIELD_GONE = (
 )
 
 
-async def _stop(
-    tab: Tab, field: Field, kind: str, reason: str, what: str = ""
-) -> NoReturn:
-    """End a typing that was stopped: clear (:func:`_clear`) and raise the refusal for
-    ``reason`` (``moved``, ``gone`` or ``unreadable``, ``what`` saying what could not
-    be read for the trace), never saying more was cleared than is known."""
-    did = (_DID_CLEARED if await _clear(tab, field, kind) else _DID_UNCONFIRMED).format(
-        kind=kind
-    )
+def _refuse(kind: str, reason: str, did: str, detail: str = "") -> NoReturn:
+    """Raise the refusal for ``reason``: ``origin`` (``detail`` is the clause naming the
+    host), ``moved`` (the page took the focus), ``gone`` (the page replaced or removed
+    the field) or ``unreadable`` (``detail`` says what could not be read, for the
+    trace). ``did`` is :func:`_did`, what was done about what was typed."""
+    if reason == "origin":
+        raise ToolError(_ORIGIN_REFUSAL_AT_ENTER.format(did=did) + detail)
     if reason == "moved":
         login_trace.note(gate=f"{did}: the page moved the focus off the field")
         raise ToolError(_FOCUS_MOVED.format(kind=kind, did=did))
     if reason == "gone":
         login_trace.note(gate=f"{did}: the page replaced or removed the field")
         raise ToolError(_FIELD_GONE.format(kind=kind, did=did))
-    raise ToolError(_unreadable(did, what))
+    raise ToolError(_unreadable(did, detail or "the form's action could not be read"))
+
+
+async def _stop(
+    tab: Tab, field: Field, kind: str, reason: str, detail: str = ""
+) -> NoReturn:
+    """End a typing that was stopped: clear (:func:`_clear`) and raise the refusal
+    (:func:`_refuse`), saying with :func:`_did` only what is known."""
+    _refuse(kind, reason, _did(kind, await _clear(tab, field, kind)), detail)
 
 
 async def type_checked(
@@ -423,7 +428,7 @@ async def type_checked(
     replaced or removed (its own sentence), a field whose document is gone (the page, or
     its frame, navigated: the read of the held node fails), a read that fails and a page
     that took the focus away. What was typed is cleared (:func:`_clear`) and the refusal
-    says so only when that is confirmed.
+    says so only when that is confirmed (:func:`_did`).
 
     **What this does not stop** (each is open and named):
 
