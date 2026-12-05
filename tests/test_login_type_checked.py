@@ -219,11 +219,11 @@ def _gone_with(message):
 @pytest.mark.parametrize(
     ("confirmed", "said"),
     [
-        (True, "was cleared where the page still held it"),
+        (True, "was cleared (the page can put it back)"),
         (False, "could not be confirmed cleared"),
         (
             _gone_with("No node with given id found"),
-            "was cleared where the page still held it",
+            "was cleared (the page can put it back)",
         ),
         (
             login_form_action.FormActionUnreadableError(),
@@ -276,3 +276,27 @@ async def test_a_read_back_that_answers_is_passed_on(monkeypatch):
     monkeypatch.setattr(login_form, "holds", answers)
     assert await login_frames.holds(FakeTab(), FakeField(), 5) is True
     assert await login_frames.holds(FakeTab(), FakeField(), 6) is False
+
+
+async def test_a_replaced_field_whose_clear_is_not_confirmed_is_not_called_cleared(
+    monkeypatch, cleared
+):
+    """The native clear answers ``False`` for a field that is no longer in its page (its
+    replacement is not the node that was emptied): whatever the order of the failure,
+    the sentence is the unconfirmed one."""
+    cleared.confirmed = False
+    tab, field = FakeTab(), FakeField()
+
+    async def held(_field):
+        raise login_form_action.FieldGoneError
+
+    _script(monkeypatch, held=held)
+    with pytest.raises(ToolError) as caught:
+        await login_frames.type_checked(tab, field, SECRET, 0)
+    why = str(caught.value)
+    assert (
+        "what had been typed of the password could not be confirmed cleared, and "
+        in why
+    )
+    assert "was cleared" not in why
+    assert "the page replaced or removed the password field" in why

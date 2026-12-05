@@ -39,10 +39,11 @@ CAUSES: dict[str, str] = {
     "sign-in form, so nothing was typed",
     "host_not_allowed": "the form, or where it sends what is typed, is on a host this "
     "login does not allow, so nothing was submitted (nothing was typed, or what was "
-    "typed was cleared)",
+    "typed was cleared, or could not be confirmed cleared)",
     "form_unreadable": "the sign-in form could not be read to check where it sends "
     "what is typed (or the page moved the focus off the field), so nothing was "
-    "submitted (nothing was typed, or what was typed was cleared)",
+    "submitted (nothing was typed, or what was typed was cleared, or could not be "
+    "confirmed cleared)",
     "typing_failed": "a field did not take the typed text, so nothing was submitted",
     "no_password_step": "the page did not ask for a password after the username",
     "code_needed": "the site asked for a one-time code",

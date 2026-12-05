@@ -139,7 +139,7 @@ PAGES = {
     "/plain": _login(),
     # the field's own focus method is replaced after the third character
     "/replaced-focus-frame": _login(
-        "pw.focus = intoFrame;", frame=_FRAME.replace("__P__", "other-frame")
+        "pw.focus = intoFrame;", frame=_FRAME.replace("__P__", "frame-of-__LABEL__")
     ),
     "/replaced-focus-decoy": _login("makeDecoy(); pw.focus = () => decoy.focus();"),
     # the field is blurred after each character and, when focused again, the page
@@ -168,6 +168,29 @@ PAGES = {
     ),
     # a framework's re-render: the field is replaced by a clone
     "/replaces-field": _login("pw.replaceWith(pw.cloneNode());"),
+    # the re-render's replacement is a TEXT field (so no password sweep reaches it)
+    "/replaced-as-text": _login(
+        "const c = pw.cloneNode(); c.type = 'text'; c.id = 'pw2'; pw.replaceWith(c);"
+    ),
+    "/replaced-username": """<html><body><form id=f method=post action="/allowed">
+<input id=u name=username type=text autocomplete=username></form>
+@@REPORT@@
+<script>
+let n = 0;
+const u = document.getElementById('u');
+u.addEventListener('input', () => { if (++n === __TRIGGER__) u.replaceWith(u.cloneNode()); });
+</script></body></html>""",
+    # the form sends to ANOTHER host, and the page puts the text back every millisecond
+    "/refills": """<html><body><form id=f method=post action="@@OTHER@@/collect">
+<input id=pw name=password type=password autocomplete=current-password>
+<button>go</button></form>
+@@REPORT@@
+<script>
+let armed = false;
+const pw = document.getElementById('pw');
+pw.addEventListener('input', () => { armed = true; });
+setInterval(() => { if (armed) pw.value = 'x'.repeat(18); }, 1);
+</script></body></html>""",
     # a username field whose page defines a ``value`` of its own (which ignores a set)
     # and takes the focus when it is given back
     "/own-value": """<html><body><form id=f method=post action="/allowed">
@@ -280,6 +303,7 @@ def site():
                 "__PAGE__", json.dumps(page)
             )
             body = body.replace("@@OTHER@@", f"http://localhost:{site.port}")
+            body = body.replace("__LABEL__", page)
             self._send(200, body.replace("__TRIGGER__", str(TRIGGER)))
 
         def log_message(self, *args):
@@ -399,15 +423,22 @@ async def test_a_page_that_replaces_focus_does_not_take_the_rest_of_the_secret(
         stolen = await _field_value_length(tab)
         assert stolen == TRIGGER, "the control page no longer steals the characters"
 
-        site.beacons.clear()
-        await tab.evaluate("location.reload()")
-        await _loaded(site, path[1:])
+        # a second load under another label: whatever the control run's page and
+        # frame still send (the beacons arrive after the typing returns) carries the
+        # control's labels, so nothing of it can be read as this phase's
+        await tab.get(site.url(path, "typed"))
+        await _loaded(site, "typed")
         field, _frame = await login_form.find_field(tab, "password")
         await login_frames.type_checked(tab, field, SECRET, 0)
         await _settled(site)
         assert await _field_value_length(tab) == len(SECRET)
-        assert site.reached("localhost") == []
-        assert [one for one in site.beacons if one[4] == "decoy"] == []
+        mine = [
+            one
+            for one in site.beacons
+            if one[1] in ("typed", "frame-of-typed") and one[2] in ("keydown", "input")
+        ]
+        assert [one for one in mine if one[0] == "localhost"] == []
+        assert [one for one in mine if one[4] == "decoy"] == []
 
 
 @pytest.mark.parametrize("path", ["/takes-focus-frame", "/takes-focus-decoy"])
@@ -500,6 +531,69 @@ async def test_a_username_is_cleared_natively_when_the_page_has_a_value_of_its_o
             ".get.call(document.getElementById('u')).length"
         )
         assert held == 0
+
+
+@pytest.mark.parametrize(
+    ("path", "kind", "live"),
+    [
+        ("/replaced-as-text", "password", "#pw2"),
+        ("/replaced-username", "username", "#u"),
+    ],
+)
+async def test_a_replaced_field_is_not_called_cleared_while_its_replacement_holds_it(
+    site, tmp_path, path, kind, live
+):
+    """The re-render swaps the field for a clone that was given the typed characters
+    (a clone copies the value; here a TEXT field, which no password sweep reaches). The
+    native clear emptied the DETACHED original and read it back empty, so the refusal
+    said the text was cleared while ``live`` still held it: it now says it could not
+    be confirmed. The replacement's characters are the fact the sentence must not
+    contradict."""
+    async with _tab_on(site, path, tmp_path) as tab:
+        field, _frame = await login_form.find_field(tab, kind)
+        with pytest.raises(ToolError) as caught:
+            await login_frames.type_checked(tab, field, SECRET, 0, kind)
+        why = str(caught.value)
+        assert (
+            f"what had been typed of the {kind} could not be confirmed cleared" in why
+        )
+        assert "was cleared" not in why
+        assert "the page replaced or removed the" in why
+        assert SECRET not in why
+        assert login_cause.of("refused", why) == "form_unreadable"
+        assert await _field_value_length(tab, live) == TRIGGER
+
+
+async def test_a_refusal_at_enter_does_not_promise_a_clear_the_page_can_undo(
+    site, tmp_path
+):
+    """The form sends to another host and the page puts the text back every
+    millisecond. The refusal at Enter always said the password was cleared; the clear
+    is true only at its own moment, and the field held every character again right
+    after it. The sentence says what it is: cleared, and the page can put it back."""
+    async with _tab_on(site, "/refills", tmp_path) as tab:
+        field, _frame = await login_form.find_field(tab, "password")
+        await login_frames.type_checked(tab, field, SECRET, 0)
+
+        async def url_in(_tab, _tree, _frame_id):
+            return site.url("/refills")
+
+        gate = login_frames.Gate(
+            HOSTS, "work", url_in, login_frames.origin_allowed, lambda _h, _u: None
+        )
+        with pytest.raises(ToolError) as caught:
+            await login_frames.before_enter(tab, gate, field)
+        why = str(caught.value)
+        assert (
+            "the password was cleared (the page can put it back) and nothing was "
+            "submitted" in why
+        )
+        assert login_cause.of("needs_user", why) == "host_not_allowed"
+        for _ in range(100):
+            if await _field_value_length(tab) == len(SECRET):
+                break
+            await asyncio.sleep(0.05)
+        assert await _field_value_length(tab) == len(SECRET)
 
 
 async def test_a_field_the_page_replaced_is_not_reported_as_a_lost_focus(
