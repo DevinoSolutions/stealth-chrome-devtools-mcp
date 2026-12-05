@@ -14,6 +14,10 @@ from struct import error as struct_error
 from urllib.parse import urlparse
 
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
+from stealth_chrome_devtools_mcp.embedded.proxy_utils import (
+    check_credentials_fit,
+    decode_userinfo,
+)
 
 #: How long `close` waits for the listener's connections to end.
 CLOSE_BUDGET_SECONDS = 2.0
@@ -113,7 +117,10 @@ class AuthenticatedProxyForwarder:
         Initialize an authenticated proxy forwarder.
 
         Args:
-            proxy_server (str): Upstream proxy URL with credentials.
+            proxy_server (str): Upstream proxy URL with credentials. The username
+                and password are percent-encoded as a URL carries them and are
+                decoded once here (``proxy_utils.decode_userinfo``); a pair the
+                scheme cannot carry is refused (``check_credentials_fit``).
             ssl_context (Optional[SSLContext]): SSL context for HTTPS upstream proxies.
         """
         raw_value = proxy_server.strip()
@@ -129,12 +136,16 @@ class AuthenticatedProxyForwarder:
         if parsed.username is None or parsed.password is None:
             raise ValueError("Proxy URL must include both username and password")
 
+        username = decode_userinfo(parsed.username)
+        password = decode_userinfo(parsed.password)
+        check_credentials_fit(parsed.scheme, username, password)
+
         self.server: asyncio.AbstractServer | None = None
         self.ssl_context = ssl_context
         self.scheme = parsed.scheme
         self.use_ssl = parsed.scheme == "https"
-        self.username = parsed.username
-        self.password = parsed.password
+        self.username = username
+        self.password = password
         self.fw_host = parsed.hostname
         self.fw_port = parsed.port
         self.host = "127.0.0.1"
@@ -437,13 +448,15 @@ class AuthenticatedProxyForwarder:
             _, auth_method = await read_struct(remote_reader, "!BB")
 
             if auth_method == _SOCKS5_AUTH_USERNAME_PASSWORD:
-                auth_ticket = pack(
-                    f"!BB{len(self.username)}sB{len(self.password)}s",
-                    1,
-                    len(self.username),
-                    self.username.encode(),
-                    len(self.password),
-                    self.password.encode(),
+                # RFC 1929: version, then each length (in BYTES, 1-255: the
+                # constructor refused anything else) in front of its field.
+                username = self.username.encode()
+                password = self.password.encode()
+                auth_ticket = (
+                    bytes([1, len(username)])
+                    + username
+                    + bytes([len(password)])
+                    + password
                 )
                 remote_writer.write(auth_ticket)
                 await remote_writer.drain()

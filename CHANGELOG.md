@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### A proxy's username and password are percent-decoded once, then sent (T-24630)
+
+A proxy URL carries its username and password percent-encoded, and a value with `@`, `:`, `/` or `%` in it can only be written that way. The forwarder that signs in to the upstream proxy sent the text as written, so `us%40er` reached the proxy as `us%40er` and the sign-in failed with a string nobody typed. Found by reading the code; measured now against loopback stand-in proxies built from sockets (what each received is what the tests assert). No real proxy was used.
+
+- **Both paths decode.** The HTTP Basic header and the SOCKS5 username/password message (RFC 1929) carry the decoded text: `us%40er` goes upstream as `us@er` and `p%3Aa%2Fss%25` as `p:a/ss%`. The decode is `urllib.parse.unquote`, once, in `proxy_utils.decode_userinfo`: a `+` stays a `+`, `%2540` becomes `%40` (never `@`), a `%` that starts no escape (`100%zz`) stays as written, and credentials with no escapes are sent unchanged. **A literal `%` followed by two hex digits must now be written `%25`**: a password written as `ab%41` used to be sent as `ab%41` and is now sent as `abA`.
+- **Lengths count bytes.** Credentials go upstream UTF-8 encoded, as Basic always did. The SOCKS5 message wrote the number of characters, not bytes, in front of each field, so a credential with a non-ASCII character reached the proxy truncated with a wrong length byte; it now counts bytes.
+- **Refused, naming the rule and never the value** (at spawn as a caller error, before any profile exists, and by the forwarder if built directly): a decoded value that is not UTF-8 (`%ff`; it is not replaced with U+FFFD); a SOCKS5 username or password that is not 1 to 255 bytes once decoded (before, a longer one failed with `'B' format requires 0 <= number <= 255` in the backend log when the first connection was made, after the browser had started); an HTTP username that contains `:` once decoded (Basic joins the two with a colon and a proxy splits at the first, so it would sign in as another name).
+- **Parsed config.** `ProxyConfig.username` and `.password` are the decoded values too. Nothing sends them: the forwarder parses the URL itself, and the launch path reads only whether they are set.
+- **No log line carries a credential.** A run through both forwarders, including an upstream that refuses the login, was captured at DEBUG: neither the encoded nor the decoded value appears in any record or in the debug logger's memory.
+- **Not done:** `spawn_browser`'s `proxy` documentation does not yet say credentials are written percent-encoded.
+- **Pinned** in `tests/test_proxy_forwarder_credentials.py` against `FakeHttpProxyUpstream` and `FakeSocks5Upstream` (`tests/fakes_proxy.py`): 32 cases, 25 of them failing on the previous code.
+
 ### A program on the backend's port is named, and the proxy moves to a new port (T-24097)
 
 Since 2.1.72 a client sends the bearer token only to a listener that has proved itself, but the readiness probe and the heartbeat ignored a refused proof and asked the listener, without the token, whether it was ready. A program on the recorded port that answered 200 to everything was therefore reported alive: the proxy settled into refusing it and backing off on that port, for ever, instead of starting a backend elsewhere. One that spoke garbage or reset the connection made the start wait run its whole deadline and end with a bare "did not become ready". No token went to any of them.

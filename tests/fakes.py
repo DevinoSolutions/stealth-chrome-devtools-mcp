@@ -103,6 +103,7 @@ from fakes_process import (
     psutil_process_iter,
     write_singleton,
 )
+from fakes_proxy import FakeHttpProxyUpstream, FakeSocks5Upstream
 from fakes_tab import (
     FakeTab,
     ScrollingTab,
@@ -129,7 +130,9 @@ __all__ = [
     "FakeClickTarget",
     "FakeDiscoveredTarget",
     "FakeFileInput",
+    "FakeHttpProxyUpstream",
     "FakeSelect",
+    "FakeSocks5Upstream",
     "FakeStorage",
     "FakeTab",
     "FakeTextField",
