@@ -25,16 +25,19 @@ checked, natively, to be the focused element of its tree before EACH character: 
 that replaces the field's own ``focus`` method, or takes the focus when it is given
 back, would otherwise get the rest of the secret (measured: 15 of 18 characters reached
 a field of another host's frame, or of the page itself). A field the page left (the
-page, or its frame, navigated: the held node is gone) is the same refusal, so a raw
-protocol error never ends a login as ``error``. Nothing here re-reads the form's action
-per character: the node is the one the gate judged, in the document it was found in.
+page, or its frame, navigated, or it replaced the field) is the same refusal, so a raw
+protocol error never ends a login as ``error``. Two paths stay open and are named at
+:func:`type_checked`: a timer in the instant between the check and the key (T-24787)
+and a ``keydown`` handler that moves the focus within the page (T-24804). Nothing here
+re-reads the form's action per character; the check right before Enter reads it from the
+field's current document.
 """
 
 from __future__ import annotations
 
 import re
 import urllib.parse
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, NoReturn
 
 from nodriver import cdp
 from nodriver.core.connection import ProtocolException
@@ -352,23 +355,60 @@ async def before_enter(
         raise ToolError(why)
 
 
-async def _clear(tab: Tab, field: Field, kind: str) -> None:
-    """Clear what was typed: every password field (:func:`login_form.clear_passwords`)
-    or the username field."""
-    await (
-        login_form.clear_passwords(tab) if kind == "password" else _clear_field(field)
-    )
+async def _clear(tab: Tab, field: Field, kind: str) -> bool:
+    """Clear what was typed, and say whether it is known to be gone. The field typed
+    into is emptied natively in its own world (:func:`login_form_action.clear`: the
+    page cannot change what that does, whatever it did to the field's ``type`` or
+    ``value``), then, for a password, every password field of every frame
+    (:func:`login_form.clear_passwords`). ``True`` when the field read back empty, or
+    when the page that held it is gone (what was typed went with it); ``False`` when
+    that could not be confirmed."""
+    try:
+        gone = await login_form_action.clear(field)
+    except login_form_action.FormActionUnreadableError as error:
+        gone = page_natives.departed(error.__cause__)
+    if kind == "password":
+        await login_form.clear_passwords(tab)
+    return gone
 
 
 class _FocusMovedError(Exception):
     """The page took the focus off the field that is being typed into."""
 
 
-#: What a refusal while typing says was done (``{kind}``: ``username`` or ``password``).
-_DID_TYPING = (
+#: What a refusal while typing says was done (``{kind}``: ``username`` or ``password``),
+#: when the clear is confirmed and when it is not.
+_DID_CLEARED = (
     "what had been typed of the {kind} was cleared where the page still held it, and "
     "nothing was submitted"
 )
+_DID_UNCONFIRMED = (
+    "what had been typed of the {kind} could not be confirmed cleared, and nothing was "
+    "submitted"
+)
+#: The field was replaced or removed by the page (not a focus the page took).
+_FIELD_GONE = (
+    "the sign-in form could not be read to check where it sends what is typed: the "
+    "page replaced or removed the {kind} field, so {did}; try again, or watch it"
+)
+
+
+async def _stop(
+    tab: Tab, field: Field, kind: str, reason: str, what: str = ""
+) -> NoReturn:
+    """End a typing that was stopped: clear (:func:`_clear`) and raise the refusal for
+    ``reason`` (``moved``, ``gone`` or ``unreadable``, ``what`` saying what could not
+    be read for the trace), never saying more was cleared than is known."""
+    did = (_DID_CLEARED if await _clear(tab, field, kind) else _DID_UNCONFIRMED).format(
+        kind=kind
+    )
+    if reason == "moved":
+        login_trace.note(gate=f"{did}: the page moved the focus off the field")
+        raise ToolError(_FOCUS_MOVED.format(kind=kind, did=did))
+    if reason == "gone":
+        login_trace.note(gate=f"{did}: the page replaced or removed the field")
+        raise ToolError(_FIELD_GONE.format(kind=kind, did=did))
+    raise ToolError(_unreadable(did, what))
 
 
 async def type_checked(
@@ -379,36 +419,54 @@ async def type_checked(
     script of the page can replace, where ``Element.focus`` of nodriver runs in the
     page's world) and ask, natively, whether it is still connected and the focused
     element of its tree (:func:`login_form_action.holds_focus`). Any doubt stops the
-    typing before the next key: a field that is gone (the page, or the frame the field
-    is in, moved to another document, on any host: the node belongs to the document it
-    was found in, so a read of it fails), a read that fails and a page that took the
-    focus away are refused as an unreadable form (cause ``form_unreadable``), what was
-    typed is cleared where the page still holds it, and nothing more is sent.
+    typing before the next key, with the cause ``form_unreadable``: a field the page
+    replaced or removed (its own sentence), a field whose document is gone (the page, or
+    its frame, navigated: the read of the held node fails), a read that fails and a page
+    that took the focus away. What was typed is cleared (:func:`_clear`) and the refusal
+    says so only when that is confirmed.
 
-    The check is :func:`type_gate`'s, held for the whole typing: the host was judged
-    once, and a field that is the same node in the same document cannot have changed
-    its origin. It does not stop a page that moves the focus in the instant between
-    the check and the key (two messages to the browser; T-24787, the same limit as
-    :func:`before_enter`'s), or a script of an allowed host, which can read the field
-    anyway."""
-    did = _DID_TYPING.format(kind=kind)
+    **What this does not stop** (each is open and named):
+
+    * a page that moves the focus in the instant between the check and the key (two
+      messages to the browser; T-24787, the same limit as :func:`before_enter`'s);
+    * a ``keydown`` handler on the field that moves the focus to another field of the
+      SAME page (T-24804): Chrome delivers the key's text to whatever holds the focus
+      after ``keydown``, and the next ``DOM.focus`` gives it back, so every check
+      passes. Measured, headless Chrome on Windows, 3 of 3 runs: 15 of 18 characters
+      landed in the page's own other field and the login ended ``needs_user`` /
+      ``typing_failed``. Those characters stay in the allowed page's own document; a
+      handler that moved the focus into an iframe of another host got none (3 of 3
+      runs);
+    * a script of an allowed host, which can read the field anyway.
+
+    The host is judged once, by :func:`type_gate`; typing does not read it again. The
+    check right before Enter (:func:`before_enter`) reads the form from the field's
+    current document."""
 
     async def before_key(_field: object) -> None:
-        await login_form_action.focus(field)
+        try:
+            await login_form_action.focus(field)
+        except login_form_action.FormActionUnreadableError:
+            # a node that left the page cannot be focused: say which of the two it is
+            await login_form_action.holds_focus(field)
+            raise
         if not await login_form_action.holds_focus(field):
             raise _FocusMovedError
 
     try:
         await text_entry.type_characters(tab, field, text, delay, before_key=before_key)
+    except login_form_action.FieldGoneError:
+        reason, what = "gone", ""
     except login_form_action.FormActionUnreadableError:
-        why = _unreadable(did, "the field could not be read while it was typed into")
+        reason, what = (
+            "unreadable",
+            "the field could not be read while it was typed into",
+        )
     except _FocusMovedError:
-        login_trace.note(gate=f"{did}: the page moved the focus off the field")
-        why = _FOCUS_MOVED.format(kind=kind, did=did)
+        reason, what = "moved", ""
     else:
         return
-    await _clear(tab, field, kind)
-    raise ToolError(why)
+    await _stop(tab, field, kind, reason, what)
 
 
 async def holds(tab: Tab, field: Field, length: int, kind: str = "password") -> bool:
@@ -418,24 +476,12 @@ async def holds(tab: Tab, field: Field, length: int, kind: str = "password") -> 
     try:
         return await login_form.holds(field, length)
     except (ProtocolException, page_natives.ReadError):
-        why = _unreadable(
-            _DID_TYPING.format(kind=kind),
+        await _stop(
+            tab,
+            field,
+            kind,
+            "unreadable",
             "the field could not be read after it was typed",
-        )
-    await _clear(tab, field, kind)
-    raise ToolError(why)
-
-
-async def _clear_field(field: Field) -> None:
-    """Set ``field`` to ``""``. Best effort, like :func:`login_form.clear_passwords`: a
-    field that has gone has nothing left to clear, and the tab is closed next."""
-    try:
-        await field.apply(text_entry.CLEAR_JS)
-    except Exception as error:  # noqa: BLE001  PERMANENT(clearing is best effort; the tab is closed next)
-        debug_logger.log_debug(
-            "login_frames",
-            "clear_field",
-            f"the field could not be cleared: {type(error).__name__}",
         )
 
 

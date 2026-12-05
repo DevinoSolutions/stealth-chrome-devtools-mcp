@@ -154,12 +154,20 @@ def _form_says(monkeypatch, answer, *, held=True):
 
 
 def _clearing(monkeypatch):
+    """Every password field is cleared through ``clear_passwords`` (the list returned);
+    the field typed into is cleared natively, in its own world (``("clear", None)`` in
+    the field's events), for a password and a username alike."""
     cleared = []
 
     async def clear_passwords(tab):
         cleared.append(tab)
 
+    async def clear(field):
+        getattr(field, "events", []).append(("clear", None))
+        return True
+
     monkeypatch.setattr(login_form, "clear_passwords", clear_passwords)
+    monkeypatch.setattr(login_form_action, "clear", clear)
     return cleared
 
 
@@ -292,7 +300,8 @@ async def test_a_page_that_took_the_focus_off_the_field_gets_nothing_submitted(
         "`stealthy login try work --watch`"
     )
     assert len(cleared) == (kind == "password")
-    assert (("apply", text_entry.CLEAR_JS) in events) == (kind == "username")
+    assert ("clear", None) in events
+    assert ("apply", text_entry.CLEAR_JS) not in events
 
 
 @pytest.mark.parametrize("kind", ["password", "username"])
@@ -338,7 +347,8 @@ async def test_a_field_whose_document_is_gone_is_refused_as_an_unreadable_form(
     assert login_cause.of("needs_user", why) == "form_unreadable"
     assert form_action_asked == []
     assert len(cleared) == (kind == "password")
-    assert (("apply", text_entry.CLEAR_JS) in events) == (kind == "username")
+    assert ("clear", None) in events
+    assert ("apply", text_entry.CLEAR_JS) not in events
 
 
 async def test_focus_is_the_browsers_own_command_for_a_field_of_this_process(
@@ -445,7 +455,8 @@ async def test_before_enter_on_the_username_clears_the_username_and_says_so(
     assert "the password was cleared" not in why
     assert "the form's action is on evil.example" in why
     assert login_cause.of("needs_user", why) == "host_not_allowed"
-    assert ("apply", text_entry.CLEAR_JS) in events
+    assert ("clear", None) in events
+    assert ("apply", text_entry.CLEAR_JS) not in events
     assert cleared == []
 
 
@@ -463,7 +474,8 @@ async def test_before_enter_on_the_username_refuses_an_action_it_cannot_read(
     assert "where it sends what is typed" in why
     assert "sends the password" not in why
     assert login_cause.of("needs_user", why) == "form_unreadable"
-    assert ("apply", text_entry.CLEAR_JS) in events
+    assert ("clear", None) in events
+    assert ("apply", text_entry.CLEAR_JS) not in events
 
 
 def _notes(monkeypatch):

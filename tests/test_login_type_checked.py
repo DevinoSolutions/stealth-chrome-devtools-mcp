@@ -82,20 +82,32 @@ async def test_what_before_key_raises_stops_the_typing_before_the_next_key():
     assert tab.pressed() == 2
 
 
+class Cleared:
+    """What a refusal cleared, in order: ``("field", field)`` (the field typed into,
+    natively) and ``("passwords",)``. ``confirmed`` is what the native clear answers:
+    a bool, or an exception it raises."""
+
+    def __init__(self):
+        self.done = []
+        self.confirmed = True
+
+
 @pytest.fixture
 def cleared(monkeypatch):
-    """What the refusal cleared: ``("passwords",)`` or ``("field", field)``."""
-    done = []
+    state = Cleared()
 
     async def clear_passwords(tab):
-        done.append(("passwords",))
+        state.done.append(("passwords",))
 
-    async def clear_field(field):
-        done.append(("field", field))
+    async def clear(field):
+        state.done.append(("field", field))
+        if isinstance(state.confirmed, Exception):
+            raise state.confirmed
+        return state.confirmed
 
     monkeypatch.setattr(login_form, "clear_passwords", clear_passwords)
-    monkeypatch.setattr(login_frames, "_clear_field", clear_field)
-    return done
+    monkeypatch.setattr(login_form_action, "clear", clear)
+    return state
 
 
 def _script(monkeypatch, *, focus=None, held=None):
@@ -110,13 +122,18 @@ def _script(monkeypatch, *, focus=None, held=None):
     monkeypatch.setattr(login_form_action, "holds_focus", holds_focus)
 
 
+def _both(field, kind):
+    return [("field", field)] + ([("passwords",)] if kind == "password" else [])
+
+
 @pytest.mark.parametrize("kind", ["password", "username"])
 async def test_a_field_that_cannot_be_focused_is_refused_and_cleared(
     monkeypatch, cleared, kind
 ):
     """The page moved on: ``DOM.focus`` of the held node fails. Typing stops after the
-    keys already sent, what was typed is cleared (every password, or the username
-    field), and the refusal is an unreadable form that never carries the text."""
+    keys already sent, what was typed is cleared (the typed field natively, and every
+    password for a password), and the refusal is an unreadable form that never carries
+    the text."""
     tab, field = FakeTab(), FakeField()
 
     async def focus(_field):
@@ -135,7 +152,7 @@ async def test_a_field_that_cannot_be_focused_is_refused_and_cleared(
     assert "nothing was submitted" in why
     assert SECRET not in why
     assert login_cause.of("refused", why) == "form_unreadable"
-    assert cleared == [("passwords",) if kind == "password" else ("field", field)]
+    assert cleared.done == _both(field, kind)
 
 
 async def test_a_field_that_lost_the_focus_stops_the_typing(monkeypatch, cleared):
@@ -152,7 +169,36 @@ async def test_a_field_that_lost_the_focus_stops_the_typing(monkeypatch, cleared
     assert "the page moved the focus off the password field" in why
     assert SECRET not in why
     assert login_cause.of("refused", why) == "form_unreadable"
-    assert cleared == [("passwords",)]
+    assert cleared.done == _both(field, "password")
+
+
+@pytest.mark.parametrize("focus_fails", [True, False])
+async def test_a_field_the_page_replaced_has_its_own_sentence(
+    monkeypatch, cleared, focus_fails
+):
+    """A re-render that swaps the field for a clone: the held node is no longer in the
+    document. That is not a focus the page took (both orders: ``DOM.focus`` of a node
+    that left the page fails, or it is not refused and the read says so)."""
+    tab, field = FakeTab(), FakeField()
+
+    async def focus(_field):
+        if focus_fails and tab.pressed() == 1:
+            raise login_form_action.FormActionUnreadableError
+
+    async def held(_field):
+        if tab.pressed() == 1:
+            raise login_form_action.FieldGoneError
+        return True
+
+    _script(monkeypatch, focus=focus, held=held)
+    with pytest.raises(ToolError) as caught:
+        await login_frames.type_checked(tab, field, SECRET, 0)
+    why = str(caught.value)
+    assert tab.pressed() == 1
+    assert "the page replaced or removed the password field" in why
+    assert "moved the focus" not in why
+    assert SECRET not in why
+    assert login_cause.of("refused", why) == "form_unreadable"
 
 
 async def test_a_field_that_holds_the_focus_is_typed_in_full(monkeypatch, cleared):
@@ -161,7 +207,49 @@ async def test_a_field_that_holds_the_focus_is_typed_in_full(monkeypatch, cleare
     await login_frames.type_checked(tab, field, SECRET, 0)
     assert tab.pressed() == len(SECRET)
     assert field.page_world_focus_calls == 0
-    assert cleared == []
+    assert cleared.done == []
+
+
+def _gone_with(message):
+    error = login_form_action.FormActionUnreadableError()
+    error.__cause__ = ProtocolException({"code": -32000, "message": message})
+    return error
+
+
+@pytest.mark.parametrize(
+    ("confirmed", "said"),
+    [
+        (True, "was cleared where the page still held it"),
+        (False, "could not be confirmed cleared"),
+        (
+            _gone_with("No node with given id found"),
+            "was cleared where the page still held it",
+        ),
+        (
+            login_form_action.FormActionUnreadableError(),
+            "could not be confirmed cleared",
+        ),
+    ],
+)
+async def test_the_refusal_says_cleared_only_when_it_is_known(
+    monkeypatch, cleared, confirmed, said
+):
+    """True when the field read back empty or the page that held it is gone (what was
+    typed went with it); an unreadable field that is not known to be gone, or a read
+    that is not empty, is never called cleared."""
+    cleared.confirmed = confirmed
+    tab, field = FakeTab(), FakeField()
+
+    async def focus(_field):
+        raise login_form_action.FormActionUnreadableError
+
+    _script(monkeypatch, focus=focus)
+    with pytest.raises(ToolError) as caught:
+        await login_frames.type_checked(tab, field, SECRET, 0)
+    why = str(caught.value)
+    assert said in why
+    assert "nothing was submitted" in why
+    assert ("could not be confirmed cleared" in why) != ("was cleared" in why)
 
 
 @pytest.mark.parametrize("kind", ["password", "username"])
@@ -178,7 +266,7 @@ async def test_a_read_back_of_a_field_that_has_gone_is_an_unreadable_form(
     why = str(caught.value)
     assert login_cause.of("refused", why) == "form_unreadable"
     assert "nothing was submitted" in why
-    assert cleared == [("passwords",) if kind == "password" else ("field", field)]
+    assert cleared.done == _both(field, kind)
 
 
 async def test_a_read_back_that_answers_is_passed_on(monkeypatch):
