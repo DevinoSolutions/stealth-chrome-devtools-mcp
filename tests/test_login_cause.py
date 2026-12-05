@@ -177,13 +177,21 @@ def test_a_form_that_could_not_be_read_is_its_own_cause_not_a_wrong_host():
         "the password was cleared and nothing was submitted",
     ):
         sentence = (
-            "the sign-in form could not be read to check where it sends the password, "
+            "the sign-in form could not be read to check where it sends what is typed, "
             f"so {did}; try again, or watch it"
         )
         result = {"outcome": "needs_user", "detail": sentence}
         login_cause.attach(result, "shop")
         assert result["cause"] == "form_unreadable"
         assert result["next"] == "`stealthy login try shop --watch`"
+    moved = (
+        "the sign-in form could not be read to check where it sends what is typed: the "
+        "page moved the focus off the username field, so the username was cleared and "
+        "nothing was submitted; try again, or watch it"
+    )
+    result = {"outcome": "needs_user", "detail": moved}
+    login_cause.attach(result, "shop")
+    assert result["cause"] == "form_unreadable"
     old = "the page is not on a host this login may be used on; nothing was typed"
     assert login_cause.of("needs_user", old) == "host_not_allowed"
 
@@ -364,3 +372,11 @@ def test_the_two_causes_a_refusal_at_enter_can_end_in_do_not_claim_nothing_was_t
         assert "so nothing was typed" not in sentence, cause
         assert "so nothing was submitted" in sentence, cause
         assert "what was typed was cleared" in sentence, cause
+
+
+def test_the_two_causes_do_not_name_the_password_where_the_username_step_can_end_in_them():
+    """T-24770 (recheck of 9fc7ba1c): a refusal at the username step is about the
+    username, so the sentences say "what is typed", not "the password"."""
+    for cause in ("host_not_allowed", "form_unreadable"):
+        assert "the password" not in login_cause.CAUSES[cause], cause
+        assert "what is typed" in login_cause.CAUSES[cause], cause

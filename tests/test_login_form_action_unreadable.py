@@ -11,6 +11,7 @@ page's answer is faked at the one place it enters.
 from __future__ import annotations
 
 import pytest
+from nodriver import cdp
 from nodriver.core.connection import ProtocolException
 
 from stealth_chrome_devtools_mcp.embedded import (
@@ -28,14 +29,11 @@ FRAME = "frame-1"
 
 
 class _Field:
-    """What ``find_field`` hands back for a frame of this process: it can be focused and
-    asked a page-side script, and records both in the order they happened."""
+    """What ``find_field`` hands back for a frame of this process: it can be asked a
+    page-side script, and records it."""
 
     def __init__(self, events=None):
         self.events = [] if events is None else events
-
-    async def focus(self):
-        self.events.append("focus")
 
     async def apply(self, script):
         self.events.append(("apply", script))
@@ -135,7 +133,10 @@ class _Tab:
         return None
 
 
-def _form_says(monkeypatch, answer):
+def _form_says(monkeypatch, answer, *, held=True):
+    """The page's answer, faked at the one place it enters: ``form_action`` (the gate
+    before typing) and ``read_form`` (the check before Enter, which also says whether
+    the field holds the focus)."""
     seen = []
 
     async def form_action(field):
@@ -144,7 +145,11 @@ def _form_says(monkeypatch, answer):
             raise answer
         return answer
 
+    async def read_form(field):
+        return await form_action(field), held
+
     monkeypatch.setattr(login_form_action, "form_action", form_action)
+    monkeypatch.setattr(login_form_action, "read_form", read_form)
     return seen
 
 
@@ -193,11 +198,23 @@ async def test_the_gate_still_refuses_an_action_on_another_host(monkeypatch):
     assert login_cause.of("needs_user", why) == "host_not_allowed"
 
 
+def _focus_world(monkeypatch, *, events=None):
+    """``DOM.focus`` of the field, faked at the one place it enters."""
+    events = [] if events is None else events
+
+    async def focus(field):
+        events.append("focus")
+
+    monkeypatch.setattr(login_form_action, "focus", focus)
+    return events
+
+
 async def test_before_enter_asks_the_same_field_and_leaves_an_allowed_form_alone(
     monkeypatch,
 ):
     seen = _form_says(monkeypatch, "https://login.example/go")
     cleared = _clearing(monkeypatch)
+    _focus_world(monkeypatch)
     field = _Field()
     assert await login_frames.before_enter(_Tab(), _gate(), field) is None
     assert seen == [field]
@@ -209,6 +226,7 @@ async def test_before_enter_refuses_and_clears_when_the_form_now_sends_elsewhere
 ):
     _form_says(monkeypatch, "https://evil.example/collect")
     cleared = _clearing(monkeypatch)
+    _focus_world(monkeypatch)
     with pytest.raises(ToolError) as caught:
         await login_frames.before_enter(_Tab(), _gate(), _Field())
     why = str(caught.value)
@@ -221,6 +239,7 @@ async def test_before_enter_refuses_and_clears_when_the_form_now_sends_elsewhere
 async def test_before_enter_refuses_and_clears_an_action_it_cannot_read(monkeypatch):
     _form_says(monkeypatch, login_form_action.FormActionUnreadableError())
     cleared = _clearing(monkeypatch)
+    _focus_world(monkeypatch)
     with pytest.raises(ToolError) as caught:
         await login_frames.before_enter(_Tab(), _gate(), _Field())
     why = str(caught.value)
@@ -230,43 +249,184 @@ async def test_before_enter_refuses_and_clears_an_action_it_cannot_read(monkeypa
 
 
 @pytest.mark.parametrize("kind", ["password", "username"])
-async def test_before_enter_puts_focus_back_on_the_checked_field_before_it_reads(
+async def test_before_enter_focuses_then_reads_then_asks_who_holds_the_focus(
     monkeypatch, kind
 ):
-    """Enter goes to whatever has focus: a script that moved it after the typing would
-    press a button of another form. The field the gate judges is focused again, then
-    the form is read, so a focus handler that changes the form is read too."""
+    """The field the gate judges is focused again, then ONE native read of that field
+    says where its form sends and, after it, whether it still holds the focus: a focus
+    handler that changes the form is read, and one that moves the focus is caught."""
     events = []
     field = _Field(events)
+    _focus_world(monkeypatch, events=events)
 
-    async def form_action(seen):
+    async def read_form(seen):
         events.append("read" if seen is field else "read another")
-        return "https://login.example/go"
+        return "https://login.example/go", True
 
-    monkeypatch.setattr(login_form_action, "form_action", form_action)
+    monkeypatch.setattr(login_form_action, "read_form", read_form)
     _clearing(monkeypatch)
     extra = () if kind == "password" else (kind,)
     await login_frames.before_enter(_Tab(), _gate(), field, *extra)
     assert events == ["focus", "read"]
 
 
-async def test_before_enter_focuses_a_field_of_another_process_in_its_own_session(
+@pytest.mark.parametrize("kind", ["password", "username"])
+async def test_a_page_that_took_the_focus_off_the_field_gets_nothing_submitted(
+    monkeypatch, kind
+):
+    """T-24770 (recheck of 9fc7ba1c): Enter goes to whatever has focus. The form still
+    reads as allowed, but the field no longer holds the focus: what was typed is cleared
+    and the login refuses, as a form that could not be read (``form_unreadable``)."""
+    _form_says(monkeypatch, "https://login.example/go", held=False)
+    cleared = _clearing(monkeypatch)
+    events = []
+    _focus_world(monkeypatch)
+    extra = () if kind == "password" else (kind,)
+    with pytest.raises(ToolError) as caught:
+        await login_frames.before_enter(_Tab(), _gate(), _Field(events), *extra)
+    why = str(caught.value)
+    assert f"the page moved the focus off the {kind} field" in why
+    assert f"the {kind} was cleared and nothing was submitted" in why
+    assert login_cause.of("needs_user", why) == "form_unreadable"
+    assert login_cause.fix("form_unreadable", "work") == (
+        "`stealthy login try work --watch`"
+    )
+    assert len(cleared) == (kind == "password")
+    assert (("apply", text_entry.CLEAR_JS) in events) == (kind == "username")
+
+
+@pytest.mark.parametrize("kind", ["password", "username"])
+@pytest.mark.parametrize(
+    "gone",
+    [
+        ProtocolException(
+            {
+                "code": -32000,
+                "message": "Node with given id does not belong to the document",
+            }
+        ),
+        ProtocolException({"code": -32000, "message": "No node with given id found"}),
+        page_natives.FrameGone({"code": -32000, "message": "gone"}),
+    ],
+)
+async def test_a_field_whose_document_is_gone_is_refused_as_an_unreadable_form(
+    monkeypatch, kind, gone
+):
+    """T-24770 (recheck of 9fc7ba1c): the page navigated between the typing and the
+    check, so focusing the field raises. It used to leave ``before_enter`` as a raw
+    protocol error (outcome ``error``, no cause); it is an unreadable form, as it was
+    when only the action was read."""
+    form_action_asked = _form_says(monkeypatch, "https://login.example/go")
+    cleared = _clearing(monkeypatch)
+    events = []
+
+    class Tab:
+        @staticmethod
+        async def send(_command):
+            raise gone
+
+    class Gone(_Field):
+        backend_node_id = cdp.dom.BackendNodeId(7)
+        tab = Tab
+
+    extra = () if kind == "password" else (kind,)
+    with pytest.raises(ToolError) as caught:
+        await login_frames.before_enter(_Tab(), _gate(), Gone(events), *extra)
+    why = str(caught.value)
+    assert why.startswith("the sign-in form could not be read to check where")
+    assert f"the {kind} was cleared and nothing was submitted" in why
+    assert login_cause.of("needs_user", why) == "form_unreadable"
+    assert form_action_asked == []
+    assert len(cleared) == (kind == "password")
+    assert (("apply", text_entry.CLEAR_JS) in events) == (kind == "username")
+
+
+async def test_focus_is_the_browsers_own_command_for_a_field_of_this_process(
     monkeypatch,
 ):
-    """The same call for a ``RemoteField``: the one way it is focused is ``DOM.focus``
-    in the frame's own session, which is also how it was typed into."""
+    """``DOM.focus`` by backend node id, not nodriver's ``Element.focus``, which calls
+    the field's own ``focus()`` in the page's world, where a page can replace it."""
+    sent = []
+
+    class Tab:
+        @staticmethod
+        async def send(command):
+            sent.append(command)
+
+    class Node:
+        backend_node_id = cdp.dom.BackendNodeId(7)
+        tab = Tab
+
+        async def focus(self):
+            raise AssertionError("the page's own focus() was called")
+
+    await login_form_action.focus(Node())
+    assert len(sent) == 1
+    assert next(iter(sent[0]))["method"] == "DOM.focus"
+
+
+def _remote(monkeypatch, *, focused):
+    """A ``RemoteField`` whose ``DOM.focus`` is recorded and whose page-side read says
+    its form sends to a login host and that ``focused`` holds."""
     sent = []
 
     async def send(tab, command, session):
         sent.append((tab, session))
-        return None, None
+
+    async def apply(self, script):
+        return {"action": "https://login.example/go", "focused": focused}
 
     monkeypatch.setattr(login_form, "_send", send)
-    _form_says(monkeypatch, "https://login.example/go")
+    monkeypatch.setattr(login_form.RemoteField, "apply", apply)
     tab = _Tab()
-    field = login_form.RemoteField(tab, "frame-session", "object")
+    return tab, login_form.RemoteField(tab, "frame-session", "object"), sent
+
+
+async def test_before_enter_focuses_a_field_of_another_process_in_its_own_session(
+    monkeypatch,
+):
+    """The same call for a ``RemoteField``: ``DOM.focus`` in the frame's own session,
+    which is also how it was typed into, and the read of it is the same one."""
+    tab, field, sent = _remote(monkeypatch, focused=True)
     await login_frames.before_enter(tab, _gate(), field)
     assert sent == [(tab, "frame-session")]
+
+
+async def test_a_remote_field_that_lost_the_focus_is_refused(monkeypatch):
+    tab, field, _sent = _remote(monkeypatch, focused=False)
+    cleared = _clearing(monkeypatch)
+    with pytest.raises(ToolError) as caught:
+        await login_frames.before_enter(tab, _gate(), field)
+    assert "moved the focus off the password field" in str(caught.value)
+    assert len(cleared) == 1
+
+
+@pytest.mark.parametrize("focused", [None, "yes", 1])
+async def test_an_answer_that_does_not_say_whether_the_field_holds_the_focus_is_unreadable(
+    monkeypatch, focused
+):
+    """Never read as "it does": the check before Enter needs a boolean."""
+    _page_answers(
+        monkeypatch, {"action": "https://login.example/go", "focused": focused}
+    )
+    with pytest.raises(login_form_action.FormActionUnreadableError):
+        await login_form_action.read_form(_Field())
+
+
+async def test_read_form_says_where_it_sends_and_whether_the_field_holds_the_focus(
+    monkeypatch,
+):
+    seen = _page_answers(
+        monkeypatch, {"action": "https://login.example/go", "focused": False}
+    )
+    field = _Field()
+    assert await login_form_action.read_form(field) == (
+        "https://login.example/go",
+        False,
+    )
+    assert seen == [field]
+    _page_answers(monkeypatch, {"form": False, "focused": True})
+    assert await login_form_action.read_form(_Field()) == (None, True)
 
 
 async def test_before_enter_on_the_username_clears_the_username_and_says_so(
@@ -276,6 +436,7 @@ async def test_before_enter_on_the_username_clears_the_username_and_says_so(
     (the password fields are not touched), and the message says which."""
     _form_says(monkeypatch, "https://evil.example/collect")
     cleared = _clearing(monkeypatch)
+    _focus_world(monkeypatch)
     events = []
     with pytest.raises(ToolError) as caught:
         await login_frames.before_enter(_Tab(), _gate(), _Field(events), "username")
@@ -293,11 +454,14 @@ async def test_before_enter_on_the_username_refuses_an_action_it_cannot_read(
 ):
     _form_says(monkeypatch, login_form_action.FormActionUnreadableError())
     _clearing(monkeypatch)
+    _focus_world(monkeypatch)
     events = []
     with pytest.raises(ToolError) as caught:
         await login_frames.before_enter(_Tab(), _gate(), _Field(events), "username")
     why = str(caught.value)
     assert "the username was cleared and nothing was submitted" in why
+    assert "where it sends what is typed" in why
+    assert "sends the password" not in why
     assert login_cause.of("needs_user", why) == "form_unreadable"
     assert ("apply", text_entry.CLEAR_JS) in events
 
@@ -315,6 +479,7 @@ async def test_a_refusal_at_enter_notes_that_it_was_cleared_not_that_it_was_not_
     and then cleared must not be recorded as "not typed"."""
     _form_says(monkeypatch, "https://evil.example/collect")
     _clearing(monkeypatch)
+    _focus_world(monkeypatch)
     notes = _notes(monkeypatch)
     with pytest.raises(ToolError):
         await login_frames.before_enter(_Tab(), _gate(), _Field())

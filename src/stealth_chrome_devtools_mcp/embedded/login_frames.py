@@ -235,26 +235,42 @@ _ORIGIN_REFUSAL_AT_ENTER = (
 #: What the trace says of a refusal at Enter (before typing it says "not typed").
 _NOTE_AT_ENTER = "cleared, not submitted"
 _UNREADABLE = (
-    "the sign-in form could not be read to check where it sends the password, so {did}"
+    "the sign-in form could not be read to check where it sends what is typed, so {did}"
     "; try again, or watch it"
+)
+#: The page took the focus off the checked field after it was focused again: Enter
+#: would go somewhere else, which the check cannot read. Cause ``form_unreadable``.
+_FOCUS_MOVED = (
+    "the sign-in form could not be read to check where it sends what is typed: the "
+    "page moved the focus off the {kind} field, so {did}; try again, or watch it"
 )
 
 
-async def _action_refusal(
-    gate: Gate, field: Field, head: str, did: str, noted: str = "not typed"
+def _unreadable(did: str) -> str:
+    """The refusal for an action that cannot be read (never taken for "no form"):
+    a sentence of its own, ``did`` saying what was and was not done."""
+    login_trace.note(gate=f"{did}: the form's action could not be read")
+    return _UNREADABLE.format(did=did)
+
+
+def _verdict(
+    gate: Gate, action: str | None, head: str, noted: str = "not typed"
 ) -> str:
-    """``""`` when the form around ``field`` sends to a login host or to none, else the
-    refusal: ``head`` and the clause for a host that is not one, or, for an action that
-    cannot be read (never taken for "no form"), a sentence of its own (``did`` says
-    what was and was not done, ``noted`` is how the trace opens its note of it)."""
-    try:
-        action = await login_form_action.form_action(field)
-    except login_form_action.FormActionUnreadableError:
-        login_trace.note(gate=f"{did}: the form's action could not be read")
-        return _UNREADABLE.format(did=did)
+    """``""`` when the form sends to a login host or to none, else the refusal: ``head``
+    and the clause for a host that is not one (``noted`` is how the trace opens its note
+    of it)."""
     if action is not None and not gate.allowed(action, gate.hosts):
         return head + _refused(gate, "the form's action", action, noted)
     return ""
+
+
+async def _action_refusal(gate: Gate, field: Field, head: str, did: str) -> str:
+    """:func:`_verdict` of the action ``field``'s form has, or :func:`_unreadable`."""
+    try:
+        action = await login_form_action.form_action(field)
+    except login_form_action.FormActionUnreadableError:
+        return _unreadable(did)
+    return _verdict(gate, action, head)
 
 
 async def type_gate(tab: Tab, gate: Gate, field: Field, frame_id: str | None) -> str:
@@ -288,26 +304,37 @@ async def before_enter(
     tab: Tab, gate: Gate, field: Field, kind: str = "password"
 ) -> None:
     """Right before Enter submits what was typed into ``field`` (``kind``: the
-    ``"username"`` of a first step or the ``"password"``): focus ``field`` again, so
-    Enter goes to the field the gate judged and not to whatever a script focused since
-    (the one way a field is focused, ``field.focus()``, whichever process it is in),
-    then read the form-action check again on that same field.
+    ``"username"`` of a first step or the ``"password"``): focus ``field`` again with
+    ``DOM.focus`` (:func:`login_form_action.focus`, whichever process it is in; a page
+    cannot replace it), then in ONE native read of that same field
+    (:func:`login_form_action.read_form`) check where the form sends and, after it,
+    whether the field still holds the focus. Enter goes to whatever has focus, so a
+    page that moved it to a button of its own (from a focus handler, a microtask or a
+    timer that fired by then) is caught here.
 
-    Returns when the form still sends to a login host. Otherwise the typed text is
-    cleared (every password field, :func:`login_form.clear_passwords`, or the username
-    field) and the refusal raised, so nothing is submitted.
+    Returns when the form still sends to a login host and the field holds the focus.
+    Otherwise the typed text is cleared (every password field,
+    :func:`login_form.clear_passwords`, or the username field) and the refusal raised,
+    so nothing is submitted. A field that is gone (the page navigated), a read that
+    fails and a page that took the focus away are refused as an unreadable form (cause
+    ``form_unreadable``: where Enter would send it could not be checked).
 
     It closes the window between the typing and the key (a script that adds a default
-    button on the first ``input``). It does not stop a page that changes the form after
-    this read, or a script of an allowed host, which can read the field anyway."""
-    await field.focus()
-    why = await _action_refusal(
-        gate,
-        field,
-        _ORIGIN_REFUSAL_AT_ENTER.format(kind=kind),
-        f"the {kind} was cleared and nothing was submitted",
-        _NOTE_AT_ENTER,
-    )
+    button on the first ``input``). It does not stop a page that changes the form or
+    the focus in the instant between this check and the key, or a script of an allowed
+    host, which can read the field anyway."""
+    did = f"the {kind} was cleared and nothing was submitted"
+    try:
+        await login_form_action.focus(field)
+        action, focused = await login_form_action.read_form(field)
+    except login_form_action.FormActionUnreadableError:
+        why = _unreadable(did)
+    else:
+        head = _ORIGIN_REFUSAL_AT_ENTER.format(kind=kind)
+        why = _verdict(gate, action, head, _NOTE_AT_ENTER)
+        if not why and not focused:
+            login_trace.note(gate=f"{did}: the page moved the focus off the field")
+            why = _FOCUS_MOVED.format(kind=kind, did=did)
     if why:
         await (
             login_form.clear_passwords(tab)
