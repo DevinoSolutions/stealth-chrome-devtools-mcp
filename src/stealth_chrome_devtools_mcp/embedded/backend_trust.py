@@ -120,22 +120,37 @@ class Ticket:
     """What :func:`vouch` hands the caller that proved a listener, to build the token
     headers of its own request with (:func:`token_headers`, :meth:`headers`).
 
+    A ticket is for ONE listener, the ``(host, port)`` it was made for, and it says so
+    itself: :meth:`headers` gives the token only to a request for that same listener
+    (T-24164). The hosts are compared as :func:`_origin` writes them: the name lower-
+    cased and the port, with the scheme's default when none is given, and nothing else.
+    ``127.0.0.1``, ``localhost`` and ``[::1]`` are three different listeners to this
+    comparison, because a name can resolve to several addresses and the proof and the
+    process that was named were for the one that was dialled; a request that spells the
+    listener another way proves it again.
+
     For a listener whose process is remembered it is only the way to ask
     :func:`token_headers` (the process is looked at again at each use). For one the OS
-    cannot name it is the proof itself, single-use: the first :meth:`headers` carries
-    the token, every later one is empty, and it is held by nobody but the caller that
-    made the proof, so it cannot outlive that caller or go to another listener."""
+    cannot name it is the proof itself, single-use: the first :meth:`headers` for its
+    listener carries the token, every later one is empty, and it is held by nobody but
+    the caller that made the proof, so it cannot outlive that caller or go to another
+    listener. A request is one use: the next request to the same listener (a probe's
+    cleanup ``DELETE``, say) is proved again."""
 
-    __slots__ = ("_once", "_spent", "_url")
+    __slots__ = ("_once", "_origin", "_spent")
 
     def __init__(self, url: str, *, once: bool) -> None:
-        self._url = url
+        self._origin = _origin(url)
         self._once = once
         self._spent = False
 
-    def headers(self) -> dict[str, str]:
+    def headers(self, url: str) -> dict[str, str]:
+        """The token for a request to ``url``, or nothing: another listener, a URL with
+        no address, a ticket made for none, and a single-use ticket already spent."""
+        if self._origin is None or _origin(url) != self._origin:
+            return {}
         if not self._once:
-            return token_headers(self._url)
+            return token_headers(url)
         with _lock:
             spent, self._spent = self._spent, True
         return {} if spent else backend_token.auth_headers()
@@ -278,9 +293,10 @@ def token_headers(url: str, proved: Ticket | str | None = None) -> dict[str, str
     listener that is not :func:`vouched` and has no :class:`Ticket` of its own: the one
     place a first-party client takes the token from for a recorded port, so a stranger
     there gets none. ``proved`` is what :func:`vouch` returned to this caller (a
-    sentence, or nothing, is no ticket)."""
+    sentence, or nothing, is no ticket); a ticket made for another listener than
+    ``url`` is none either (T-24164: that no caller passes one is not the guarantee)."""
     if isinstance(proved, Ticket):
-        return proved.headers()
+        return proved.headers(url)
     return backend_token.auth_headers() if vouched(url) else {}
 
 
