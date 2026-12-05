@@ -147,7 +147,13 @@ WAIT_SECONDS = 30.0
 #: Turnstile 103-313 ms, reCAPTCHA 389-465 ms and hCaptcha 142-359 ms (their
 #: first clicks wait for a 0.3 s / 0.15 s-old frame), each on its first
 #: click; 2.1.60's 2 s interval alone could add up to 2 s. The margin is for a loaded CI
-#: runner, not for a slower monitor.
+#: runner, not for a slower monitor. By design the worst case is one interval
+#: (the widget appears just after a sweep's scan, 0.25 s) + the first-click age
+#: (0.3 s reCAPTCHA, 0.15 s hCaptcha) + the press (~0.08 s) + the reads (~0.03 s):
+#: 0.66 s reCAPTCHA, 0.51 s hCaptcha, 0.36 s Turnstile. A tab whose scan never
+#: answers must not add to that: until T-24024 it did, by ``SWEEP_WAIT`` (1 s), and
+#: the Linux job's hCaptcha click came 1083 and 1032 ms after ready (0 ms of page
+#: hold: ``tests/test_captcha_clicker.py`` pins the sweep).
 CLICK_BUDGET_S = 1.0
 
 
