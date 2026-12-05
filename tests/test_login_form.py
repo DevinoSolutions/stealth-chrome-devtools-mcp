@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import http.server
 import json
@@ -19,6 +20,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_discover,
     login_flow,
     login_form,
+    login_form_action,
     login_pin,
     vault_site,
 )
@@ -198,6 +200,17 @@ PAGES = {
       <form><input id=real_user type=email autocomplete=username>
       <input id=real_pw type=password autocomplete=current-password>
       <button type=submit>SIGN IN</button></form>""",
+    # a field named like the members of its form that the search for a usable input
+    # reads off every ancestor: ``form.parentElement`` was that field, and the walk up
+    # from a field of the form never reached the top (T-24770)
+    "/form-parent-element-shadowed": """<form><input name=parentElement>
+      <input id=u type=email autocomplete=username>
+      <input id=pw type=password autocomplete=current-password></form>""",
+    "/form-members-shadowed": """<form>
+      <input name=parentElement><input name=getAttribute><input name=inert>
+      <input name=getBoundingClientRect>
+      <input id=u type=email autocomplete=username>
+      <input id=pw type=password autocomplete=current-password></form>""",
     "/opacity-link": """<a id=ghost href="/signin" style="opacity:0">Sign in</a>
       <a id=seen href="/other">Cart</a>""",
     "/hostile": """<script>
@@ -373,7 +386,7 @@ async def test_form_action_is_where_the_form_submits_resolved(
         for kind in ("username", "password"):
             found = await login_form.find_field(tab, kind)
             assert found is not None
-            action = await login_form.form_action(tab, kind, found[1])
+            action = await login_form_action.form_action(tab, kind, found[1])
             assert action == (None if expected is None else _resolve(site, expected))
 
 
@@ -652,6 +665,25 @@ async def test_a_decoy_far_right_under_a_clipping_root_is_not_the_password(
     async with _tab_on(site, "/trap-far-right-before-real-password", tmp_path) as tab:
         password, _ = await login_form.find_field(tab, "password")
         assert await _read(password, "(e) => e.id") == "real_pw"
+
+
+@pytest.mark.parametrize(
+    "path", ["/form-parent-element-shadowed", "/form-members-shadowed"]
+)
+async def test_a_form_whose_members_a_field_shadows_is_still_read_and_never_hangs(
+    site, tmp_path, path
+):
+    """T-24770: ``<input name=parentElement>`` makes ``form.parentElement`` that field,
+    so the climb from an input to the top of the page (the check that it is not
+    hidden by an ancestor) went field, form, field, form and never ended: the page's
+    script froze. ``getAttribute`` and the others made the whole script throw, so the
+    form read as absent. A form's members are asked of the interface."""
+    async with _tab_on(site, path, tmp_path) as tab:
+        async with asyncio.timeout(30):
+            password, _ = await login_form.find_field(tab, "password")
+            user, _ = await login_form.find_field(tab, "username")
+        assert await _read(password, "(e) => e.id") == "pw"
+        assert await _read(user, "(e) => e.id") == "u"
 
 
 async def test_a_link_the_page_hides_is_not_one_to_follow(site, tmp_path):

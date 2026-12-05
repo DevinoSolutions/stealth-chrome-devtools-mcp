@@ -26,7 +26,11 @@ from e2e_helpers import (
     sandbox_kwargs,
     warmup_once,
 )
-from stealth_chrome_devtools_mcp.embedded import login_form, text_entry
+from stealth_chrome_devtools_mcp.embedded import (
+    login_form,
+    login_form_action,
+    text_entry,
+)
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as runtime
 
 pytestmark = [integration_pytestmark(), pytest.mark.timeout(300)]
@@ -39,11 +43,20 @@ FIELDS = (
 )
 
 
-def _page(inside="", before="", after="", fields=FIELDS, form="id=f"):
-    return (
-        f'{before}<form {form} action="/plain" method=post>{fields}{inside}</form>'
-        f"{after}"
-    )
+#: Members of a form that a field of that name shadows, and that the search for the
+#: field, the gate and the walk read off a form or an element that may be one
+#: (``parentElement`` hangs the old script, so a bounded test of its own has it).
+SHADOWS = [
+    "action", "method", "target", "elements", "length", "id", "name", "submit",
+    "requestSubmit", "getAttribute", "hasAttribute", "querySelectorAll",
+    "getBoundingClientRect", "inert",
+]  # fmt: skip
+
+
+def _page(
+    inside="", before="", after="", fields=FIELDS, form="id=f", action='action="/plain"'
+):
+    return f"{before}<form {form} {action} method=post>{fields}{inside}</form>{after}"
 
 
 #: name -> (page, the path Chrome's Enter posts to, or ``None`` when it posts nothing).
@@ -195,6 +208,65 @@ CASES = {
         ),
         "/right",
     ),
+    # a field named like a member of the form shadows it, in every world: the action
+    # is read through the interface (T-24770)
+    "clobber-name-action": (
+        _page(
+            "<input name=action value=x><button>go</button>",
+            action='action="/evil-dest"',
+        ),
+        "/evil-dest",
+    ),
+    "clobber-id-action": (
+        _page("<input id=action><button>go</button>", action='action="/evil-dest"'),
+        "/evil-dest",
+    ),
+    "clobber-tied-from-outside": (
+        _page(
+            "<button>go</button>",
+            after="<input name=action form=f>",
+            action='action="/evil-dest"',
+        ),
+        "/evil-dest",
+    ),
+    "clobber-every-member": (
+        _page(
+            "".join(f"<input name={name}>" for name in SHADOWS) + "<button>go</button>",
+            action='action="/evil-dest"',
+        ),
+        "/evil-dest",
+    ),
+    # where the browser sends when the action is absent, empty or relative
+    "no-action-attribute": (
+        _page("<button>go</button>", action=""),
+        "/no-action-attribute",
+    ),
+    "empty-action-attribute": (
+        _page("<button>go</button>", action='action=""'),
+        "/empty-action-attribute",
+    ),
+    "clobbered-absent-action": (
+        _page("<input name=action><button>go</button>", action=""),
+        "/clobbered-absent-action",
+    ),
+    "base-href-relative-action": (
+        _page(
+            "<button>go</button>", before='<base href="/base/">', action='action="rel"'
+        ),
+        "/base/rel",
+    ),
+    "base-href-relative-formaction": (
+        _page('<button formaction="btn">go</button>', before='<base href="/base/">'),
+        "/base/btn",
+    ),
+    "base-href-clobbered-action": (
+        _page(
+            "<input name=action><button>go</button>",
+            before='<base href="/base/">',
+            action='action="rel"',
+        ),
+        "/base/rel",
+    ),
 }
 #: Where Chrome sends nothing the check names the DEFAULT button's destination anyway:
 #: a page that enables it later sends there, and no later button is the default.
@@ -290,8 +362,12 @@ async def _enter(site, iid, path):
     tab = await runtime.browser_manager.get_tab(iid)
     assert tab is not None
     found = await login_form.find_field(tab, "password")
-    assert found is not None, f"{path}: no password field"
-    said = await login_form.form_action(tab, "password", found[1])
+    said = "(no password field found)"
+    if found is not None:
+        try:
+            said = await login_form_action.form_action(tab, "password", found[1])
+        except login_form_action.FormActionUnreadableError:
+            said = "(unreadable)"
     site.requests.clear()
     await tab.evaluate(
         "(() => { const p = document.getElementById('pw'); p.value = 'fake-pw'; "
