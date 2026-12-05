@@ -2,15 +2,6 @@
 
 ## Unreleased
 
-### The stdio proxy exits quietly when its client has gone (T-23933)
-
-When Claude Code (or any client) exited, the proxy's last write to it failed with `BrokenPipeError: [Errno 32] Broken pipe`, and the failure left the proxy as an `ExceptionGroup` that nothing caught. A person who ran the proxy in a terminal saw a traceback and exit code 1; the proxy also reported it to Sentry as an error (626 events on 2.1.68, STEALTH-CHROME-DEVTOOLS-MCP-FA).
-
-- **The client leaving is now a normal end.** The proxy ends with exit code 0, no traceback and nothing on stderr, and reports nothing.
-- **Only that one event is quiet.** The test is the error AND where it came from: a `BrokenPipeError` out of the proxy's own stdout writer. A broken pipe from anywhere else, a `ConnectionResetError`, and a group that holds the broken pipe together with any other failure still surface as before.
-- **On Windows** the same event is a bare `OSError` with `EINVAL` (measured on a real closed pipe), and is handled the same way there only.
-- **Internal.** `embedded/reader_gone.py` is now the one definition of "the reader of stdout left" and of pointing stdout at the null device afterwards; `stealthy`'s exit 141 path uses it too, so the CLI and the proxy cannot disagree.
-
 ### A client leaving no longer reports "Error in standalone SSE writer" to Sentry (T-23931)
 
 When a client's session ended (a client's DELETE such as the stdio proxy exiting, or the backend shutting down), the MCP SDK logged `Error in standalone SSE writer` at ERROR with an `anyio.ClosedResourceError` because the stream it was writing had just been closed. Nothing had failed, but each one became a Sentry event (about 1,650 on 2.1.68 to 2.1.70). That one record, matched by logger, message and exception type, is no longer sent; the SDK still writes it to the backend's stderr as before, and every other error from the same logger still is.
@@ -21,6 +12,15 @@ The health loop probes every disposable clone. A clone whose DevTools port refus
 
 - **A disposable clone is now closed** (the same way the `close_instance` tool closes it, which also removes its clone directory) in either of two cases, each over probes that ALL had their connection refused: at least 3 probed rounds, once its recorded pid is no longer running or is no longer the process that was started; or at least 3 probed rounds whose first and latest are 20 minutes or more apart, whatever its recorded pid says, but only if the backend's own connection to that browser also fails (a browser it can still talk to stays open). Time in which no probe ran counts toward the 20 minutes. It is then not probed or reported again. A pass, or any failure that is not that exact refusal (a connect timeout, another connect error), restarts the count.
 - **Unchanged:** a clone that times out (frozen, port open) keeps the capture and the repeating `still unresponsive` line; a pid that cannot be asked about is not treated as gone. A named session, `default`, `fleet`, a clone with a legacy pid record and one with no record are never closed by this.
+
+### The stdio proxy exits quietly when its client has gone (T-23933)
+
+When Claude Code (or any client) exited, the proxy's last write to it failed with `BrokenPipeError: [Errno 32] Broken pipe`, and the failure left the proxy as an `ExceptionGroup` that nothing caught. A person who ran the proxy in a terminal saw a traceback and exit code 1; the proxy also reported it to Sentry as an error (626 events on 2.1.68, STEALTH-CHROME-DEVTOOLS-MCP-FA).
+
+- **The client leaving is now a normal end.** The proxy ends with exit code 0, no traceback and nothing on stderr, and reports nothing.
+- **Only that one event is quiet.** The test is the error AND where it came from: a `BrokenPipeError` out of the proxy's own stdout writer. A broken pipe from anywhere else, a `ConnectionResetError`, and a group that holds the broken pipe together with any other failure still surface as before.
+- **On Windows** the same event is a bare `OSError` with `EINVAL` (measured on a real closed pipe), and is handled the same way there only.
+- **Internal.** `embedded/reader_gone.py` is now the one definition of "the reader of stdout left" and of pointing stdout at the null device afterwards; `stealthy`'s exit 141 path uses it too, so the CLI and the proxy cannot disagree.
 
 ## 2.1.73
 
