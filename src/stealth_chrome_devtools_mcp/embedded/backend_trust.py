@@ -27,12 +27,12 @@ one named process listening on the dialled address, before and after the proof.
 **Where the OS cannot answer: prove again, every use, send nothing otherwise.** A proof
 from an old backend on a machine whose table cannot be read (macOS), or a process the
 OS will not describe, leaves nothing to remember. :func:`vouch` then hands the caller
-that made the proof a :class:`Ticket`, good for ONE request, and nothing is stored
-anywhere: a ticket that is dropped (a cancellation, a failure before the request) takes
-its grant with it, and it cannot be spent by another caller or on another listener. That
-is a loopback round trip per request instead of a look at one process. The token is
-never sent on the strength of an earlier proof, and a listener that cannot prove itself
-is never refused for the OS's silence.
+that made the proof a :class:`Ticket`, good for ONE request (and a same-origin redirect
+of it), and nothing is stored anywhere: a ticket that is dropped (a cancellation, a
+failure before the request) takes its grant with it, and it cannot be spent by another
+caller or on another listener. That is a loopback round trip per request instead of a
+look at one process. The token is never sent on the strength of an earlier proof, and a
+listener that cannot prove itself is never refused for the OS's silence.
 
 **What counts as a listener.** Only a socket that can receive a connection to the
 dialled address: the same IP, or the wildcard (``0.0.0.0``, ``::``). Something bound
@@ -81,11 +81,11 @@ token was not sent; whether the listener is ANOTHER PROGRAM is a narrower questi
 :func:`is_stranger` answers it: only when the listener ANSWERED the proof with something
 that is not this user's proof (``backend_token.Unproven.answered``: a body that is not
 the proof, an encoded or oversized one, bytes that are not HTTP). A proof that times
-out, a connection that is refused, reset or closed (all raised, and the last two
-leave their sentence in :func:`refusal_for`), a listener with no proof route (a
-backend from before it, or another program), and a listener that did prove itself but
-whose process the OS could not show are NOT evidence, and a slow backend of ours is
-never read as a stranger.
+out, a connection that is refused, reset or closed (all raised; a reset or a close
+leaves its sentence in :func:`seen_for`, and :func:`refusal_for` stays as it was), a
+listener with no proof route (a backend from before it, or another program), and a
+listener that did prove itself but whose process the OS could not show are NOT
+evidence, and a slow backend of ours is never read as a stranger.
 ``backend_probe`` turns the evidence into the ``stranger`` verdict, and nothing here or
 there ever terminates anything.
 
@@ -147,8 +147,11 @@ class Ticket:
     cannot name it is the proof itself, single-use: the first :meth:`headers` for its
     listener carries the token, every later one is empty, and it is held by nobody but
     the caller that made the proof, so it cannot outlive that caller or go to another
-    listener. A request is one use: the next request to the same listener (a probe's
-    cleanup ``DELETE``, say) is proved again."""
+    listener. A proof covers one request and any same-origin redirect of it (an
+    ``httpx`` client with ``follow_redirects`` re-sends the header it was given to the
+    same host and port without asking again, and never to another origin); the next
+    request of its own to the same listener (a probe's cleanup ``DELETE``, say) is
+    proved again."""
 
     __slots__ = ("_once", "_origin", "_spent")
 
@@ -173,6 +176,11 @@ class Ticket:
 _vouched: dict[tuple[str, int], _Pin] = {}
 #: ``(host, port)`` -> the sentence its last check ended on, while it keeps failing.
 _refused: dict[tuple[str, int], str] = {}
+#: ``(host, port)`` -> the sentence for a connection the listener took and dropped
+#: without answering, while that is the last thing seen there. NOT a refusal: it is no
+#: evidence about whose listener it is (our own backend, dying or restarting, ends the
+#: proof the same way), so :func:`refusal_for` never gives it; :func:`seen_for` does.
+_dropped: dict[tuple[str, int], str] = {}
 _lock = threading.Lock()
 
 
@@ -296,9 +304,21 @@ def forget(url: str) -> None:
 
 
 def refusal_for(url: str) -> str | None:
-    """The sentence the last :func:`vouch` of ``url`` was refused with, or ``None``."""
+    """The sentence the last :func:`vouch` of ``url`` was refused with, or ``None``. A
+    connection the listener dropped without answering is not a refusal and is not here
+    (:func:`seen_for`): the stdio proxy answers queued calls with this sentence, and a
+    backend of ours that is dying or restarting ends the proof that way too."""
     key = _origin(url)
     return _refused.get(key) if key is not None else None
+
+
+def seen_for(url: str) -> str | None:
+    """What the last :func:`vouch` of ``url`` saw, for a wait that is ending and names
+    it: the dropped connection if that is the latest, else :func:`refusal_for`'s."""
+    key = _origin(url)
+    if key is None:
+        return None
+    return _dropped.get(key) or _refused.get(key)
 
 
 def is_stranger(proved: Ticket | str | None) -> bool:
@@ -330,9 +350,20 @@ def _refuse(key: tuple[str, int], sentence: str) -> str:
     with _lock:
         said = _refused.get(key) == sentence
         _refused[key] = sentence
+        _dropped.pop(key, None)  # what is seen now is this, not an older drop
     if not said:
         _logger.warning("%s", sentence)
     return sentence
+
+
+def _drop(key: tuple[str, int], sentence: str) -> None:
+    """Remember a connection dropped without an answer for :func:`seen_for` only; a
+    refusal an earlier check left stays exactly as it was (:func:`refusal_for`)."""
+    with _lock:
+        said = _dropped.get(key) == sentence
+        _dropped[key] = sentence
+    if not said:
+        _logger.warning("%s", sentence)
 
 
 def _identify(
@@ -408,12 +439,14 @@ def vouch(
     ``base_url``, else the sentence saying why not (and that nothing was sent). The
     proof is ``backend_token.prove``'s, bounded to ``seconds`` in all; what is added
     here is the process the answer is kept for (:func:`vouched`), or, where the OS
-    cannot name one, a ticket that is the proof, good for one request.
+    cannot name one, a ticket that is the proof, good for one request and its
+    same-origin redirects.
 
     ``httpx.HTTPError`` from a connection that cannot be made (nobody is listening
     there either), a proof that does not finish in time or a connection dropped without
-    an answer is the caller's: a dead, stalled or dying listener is not a stranger (the
-    last two leave a sentence for :func:`refusal_for`, which says what was seen)."""
+    an answer is the caller's: a dead, stalled or dying listener is not a stranger (a
+    stalled one leaves a sentence for :func:`refusal_for`, a dropped one for
+    :func:`seen_for`, which say what was seen)."""
     if vouched(base_url):
         return Ticket(base_url, once=False)
     key = _origin(base_url)
@@ -440,7 +473,7 @@ def vouch(
         elif isinstance(
             exc, (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError)
         ):
-            _refuse(
+            _drop(
                 key,
                 _not_shown(
                     who,
@@ -459,6 +492,7 @@ def vouch(
         if pin is not None:
             _vouched[key] = pin
         _refused.pop(key, None)
+        _dropped.pop(key, None)
     return Ticket(base_url, once=pin is None)
 
 
@@ -483,7 +517,9 @@ def _require_a_listener(
         import httpx
 
         with _lock:
-            _refused.pop(key, None)  # whatever refused before is not what is there now
+            # whatever refused or dropped before is not what is there now
+            _refused.pop(key, None)
+            _dropped.pop(key, None)
         raise httpx.ConnectError(f"nothing is listening on port {port}")
     return table
 

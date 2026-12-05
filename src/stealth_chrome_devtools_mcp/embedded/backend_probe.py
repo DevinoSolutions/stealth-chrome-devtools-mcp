@@ -70,7 +70,10 @@ answer the anonymous request with OUR 401 is :data:`VERDICT_STRANGER`: not alive
 reusable, and not a reason to wait (``refusal`` is ``False`` for it). Our own 401 still
 wins (a backend whose secret this shell does not hold is alive and refusing us), and
 only an ANSWER counts: a timeout, a reset or a dropped connection is
-:data:`VERDICT_DEAD` as before and condemns nothing new. Nothing is terminated for any
+:data:`VERDICT_DEAD` as before and condemns nothing new. Bytes that are not HTTP are an
+answer to the proof, but the request after it raises before :func:`_judged` runs, so
+:func:`probe` and :class:`Heartbeat` still say :data:`VERDICT_DEAD` for them and only
+:func:`await_ready` names them, after its grace. Nothing is terminated for any
 verdict here; the one kill site acts only on a process it identifies as one of our
 backends.
 
@@ -284,8 +287,10 @@ def _verdict_of(resp: httpx.Response) -> str:
 def probe(url: str, timeout: float, *, client_name: str = LIVENESS_CLIENT) -> str:
     """One synchronous attempt: :data:`VERDICT_ALIVE` iff ``url`` answers an
     ``initialize`` 200, :data:`VERDICT_UNAUTHORIZED` iff it answers with OUR
-    backend's own 401 (alive, and refusing only us), else :data:`VERDICT_DEAD` -
-    a 401 in anyone else's words is a stranger on the port. Never raises."""
+    backend's own 401 (alive, and refusing only us), :data:`VERDICT_STRANGER` iff it
+    answered the proof with something that is not this user's proof and is not our 401
+    (:func:`_judged`), else :data:`VERDICT_DEAD`, which includes a 401 in anyone else's
+    words and a listener that sent bytes that are not HTTP. Never raises."""
     import httpx
 
     verdict = VERDICT_DEAD
@@ -369,8 +374,8 @@ def cure_for(url: str) -> str | None:
 def refusal(url: str, *, ours: Callable[[], bool]) -> bool | None:
     """What the reuse gate does with the answer THIS thread's last :func:`probe`
     of ``url`` got, consuming it: ``None`` when it was no 401 of ours or ``ours()``
-    cannot vouch that the process answering is our own backend (a stranger on the
-    port is a stranger, and gets no more trust for answering 401); ``True`` to
+    cannot vouch that the process answering is our own backend (another program on the
+    port gets no more trust for answering 401); ``True`` to
     reuse a backend that is merely refusing us; ``False`` once that has gone on
     past :data:`PERSISTENT_UNAUTHORIZED_SECONDS`, so only a restart cures it, and at
     once for :data:`VERDICT_STRANGER` (T-24097): a listener that answered the proof
@@ -576,9 +581,10 @@ async def await_ready(
                 return False
             await anyio.sleep(interval)
             interval = min(interval * 1.5, _POLL_MAX_SECONDS)
-    if sentence := backend_trust.refusal_for(url):
+    if sentence := backend_trust.seen_for(url):
         # The wait ended on a listener that never proved itself (a refusal inside the
-        # grace, or one too slow to prove): say that, not only that time ran out.
+        # grace, one too slow to prove, or one that kept dropping us): say that, not
+        # only that time ran out. Only this ending names a drop (it is no refusal).
         _logger.error("%s", sentence)
     return False
 

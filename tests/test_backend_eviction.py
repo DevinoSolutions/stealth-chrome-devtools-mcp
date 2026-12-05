@@ -653,8 +653,13 @@ class TestTheReportNamesTheDecisionTaken:
         ]
         # The vocabulary the lifecycle E2E greps for must not appear either:
         # a durable log line saying "evicting" about a backend that was spared
-        # is the same lie in the other stream.
-        assert not any("evicting" in r.getMessage() for r in caplog.records)
+        # is the same lie in the other stream, and so is one saying it was evicted or
+        # asked to stop ("refusing to evict" is the spared path's own, true, line).
+        said = [r.getMessage() for r in caplog.records]
+        assert any("refusing to evict" in m for m in said)  # the line did get logged
+        assert not any(
+            word in m for m in said for word in ("evicting", "evicted", "asked the")
+        )
 
     def test_a_real_eviction_still_reports_exactly_what_it_always_did(
         self, isolated_state, monkeypatch, caplog
@@ -940,6 +945,32 @@ class TestTheKillNamesItself:
                 protecting=list,
                 terminate_backend=lambda: True,  # a backend of ours was terminated
             )
-        [rec] = [r for r in caplog.records if "evicted" in r.getMessage()]
+        [rec] = [r for r in caplog.records if "asked the backend" in r.getMessage()]
         assert f"port {PORT}" in rec.getMessage()
         assert "no live browser" in rec.getMessage()
+        assert "evicted" not in rec.getMessage()  # it says what was done, not the end
+
+    def test_a_stop_the_os_refuses_is_logged_and_the_answer_is_unchanged(
+        self, monkeypatch, caplog
+    ):
+        """``terminate`` answers "one of ours was found" and its callers read it so;
+        a ``psutil`` refusal used to vanish, so the line that followed could not be
+        told from a stop that worked. It is now a WARNING of its own."""
+        from unittest.mock import MagicMock
+
+        refused = MagicMock()
+        refused.terminate.side_effect = backend_eviction.psutil.AccessDenied(pid=777)
+        monkeypatch.setattr(
+            backend_eviction.psutil, "Process", MagicMock(return_value=refused)
+        )
+        with caplog.at_level(logging.WARNING, logger="stealth.proxy"):
+            found = backend_eviction.terminate(
+                PORT,
+                pid_on_port=lambda port: 777,
+                recorded_pid=None,
+                is_ours=lambda pid: False,
+                is_healthy=lambda port: False,
+            )
+        assert found is True  # the contract the restart verb and clear_stale read
+        [rec] = [r for r in caplog.records if "could not stop" in r.getMessage()]
+        assert "777" in rec.getMessage() and str(PORT) in rec.getMessage()

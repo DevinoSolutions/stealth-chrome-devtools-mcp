@@ -488,14 +488,15 @@ machine, or another OS user: anything that could reach the port could `initializ
   (the proxy then settled into refuse-and-back-off on it for ever) and one that spoke garbage made the readiness wait run to its
   deadline. The proof now says what the listener did (`backend_token.Unproven.answered`, read by `backend_trust.is_stranger`):
   ANSWERED with something that is not this user's proof (a body that is not the proof, an encoded or oversized one, bytes that are
-  not HTTP) is evidence that it is not our backend; everything else is not. The verdicts, for a probe and a heartbeat:
+  not HTTP) is evidence that it is not our backend; everything else is not. Bytes that are not HTTP are evidence to the proof but not to a probe or a heartbeat, whose next request then fails before a verdict is judged, so those two say `dead` for them and only the readiness wait names them (below). The verdicts, for a probe and a heartbeat:
 
   | the listener | verdict | what follows |
   |---|---|---|
   | answered the proof with something else, and answers an anonymous request anything but OUR 401 (200 included) | `stranger` | not reusable, not alive; the reuse gate stops waiting for it (`refusal` is `False`); `_select_backend_port` sees a foreign occupant and binds elsewhere |
   | answered the proof wrongly but answers an anonymous request with OUR 401 (a token or secret rotated under a backend) | `unauthorized` | as before (T-6550): alive, refusing only us, never replaced for that |
   | no proof route (404, or the 401 of 2.1.40 to 2.1.70), or this shell has no secret | as before | a backend from before the proof is judged by the request alone; a program that mimics one is not told apart |
-  | too slow to prove itself, never answers, resets or closes the connection | `dead`, as before | NO verdict about whose it is: the proof raises, the sentence is kept for `refusal_for` ("answered too slowly", "dropped the connection"), nothing is condemned for it |
+  | bytes that are not HTTP | `dead` | the request after the proof raises before the verdict is judged; only `await_ready` names it, after its grace |
+  | too slow to prove itself, never answers, resets or closes the connection | `dead`, as before | NO verdict about whose it is: the proof raises; "answered too slowly" is kept for `refusal_for`, "dropped the connection" only for `backend_trust.seen_for` (a reset is no refusal, so the proxy's queued calls keep waiting through it), nothing is condemned for it |
   | proves itself | `alive` | the token goes |
 
   A slow answer is never a stranger: a proof that does not finish in its budget is a timeout, and timeouts are what a backend at
@@ -504,15 +505,15 @@ machine, or another OS user: anything that could reach the port could `initializ
   this**: the only kill site (`backend_eviction.terminate`) acts on a pid it positively identifies as one of OUR backends
   (`_is_our_backend`, by command line), so a stranger is never a candidate; the registry entry of a port a stranger holds is
   handled as a dead backend's is (superseded by the backend started elsewhere), unless `backend_eviction.protected` says its
-  recorded backend still owns live browsers. `clear_stale` logs what it did: "evicted" (WARNING) only when a backend of ours was
-  terminated, else "nothing to evict" (INFO), which a first cold start in an empty state directory now says truthfully.
+  recorded backend still owns live browsers. `clear_stale` logs what it did: "asked the backend on port N to stop" (WARNING) only when a backend of ours was
+  found and sent the stop (`terminate` logs "could not stop our backend" if the OS refused), else "nothing to evict" (INFO), which a first cold start in an empty state directory now says truthfully.
 * **What a 401 does.** The middleware runs after FastMCP's guard, so a foreign Host is still `421` and a foreign Origin `403` before the
   token is looked at. A missing token, another scheme and a wrong value are the same 401 (constant-time compare, no hint, one throttled
   WARNING). The health route is behind it too. `backend_probe.ready` reads a 401 as "not ready", but the reuse gate and the heartbeat read OUR backend's own 401 (its body and `www-authenticate`) as alive and refusing only this client
   (T-6550): never a strike, never answered DEAD. The heartbeat checks only those two words, since it is a liveness beat on a connection it already trusts. The gate
   additionally requires that the process listening on the port be the recorded pid (an int; a record without one vouches for nothing), and stops vouching
   once the run of 401s passes `PERSISTENT_UNAUTHORIZED_SECONDS`, when an idle backend is restarted (F-886 spares one with browsers, and the proxy's
-  "unreachable" report then names `stealthy restart`); a 401 in any other words is a stranger. The CLI turns it into `backend_token.UNAUTHORIZED` and `EXIT_NO_BACKEND`. A token file deleted under a RUNNING backend locks its clients out (they find no file and send no
+  "unreachable" report then names `stealthy restart`); a 401 in any other words is `dead` (the verdict `stranger` is only for a listener that answered the proof wrongly, above). The CLI turns it into `backend_token.UNAUTHORIZED` and `EXIT_NO_BACKEND`. A token file deleted under a RUNNING backend locks its clients out (they find no file and send no
   header) until that backend is restarted (`stealthy restart`), which writes a new one: the backend's own loop is still alive, so the
   watchdog's second witness (F-889, `backend_liveness.self_report`) does not condemn it.
 * **Upgrade path.** *New client, old backend:* an old backend ignores the extra header, so a new `stealthy` or proxy talks to one it
