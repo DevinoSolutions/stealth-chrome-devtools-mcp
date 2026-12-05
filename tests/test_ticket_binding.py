@@ -41,9 +41,11 @@ def _world(monkeypatch):
     monkeypatch.setattr(bt, "read_proof", lambda path=None: SECRET)
     backend_trust._vouched.clear()
     backend_trust._refused.clear()
+    backend_trust._dropped.clear()
     yield
     backend_trust._vouched.clear()
     backend_trust._refused.clear()
+    backend_trust._dropped.clear()
 
 
 @pytest.fixture

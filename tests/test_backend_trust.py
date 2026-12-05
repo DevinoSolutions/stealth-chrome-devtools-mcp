@@ -126,6 +126,7 @@ def _forget_every_listener() -> None:
         return
     backend_trust._vouched.clear()
     backend_trust._refused.clear()
+    backend_trust._dropped.clear()
 
 
 # --------------------------------------------------------------------------- listeners

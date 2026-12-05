@@ -61,12 +61,17 @@ TOKEN, SECRET = "t" * 43, "s" * 43
 def _world(monkeypatch):
     monkeypatch.setattr(bt, "read", lambda path=None: TOKEN)
     monkeypatch.setattr(bt, "read_proof", lambda path=None: SECRET)
-    for module_state in (backend_trust._vouched, backend_trust._refused):
+    for module_state in (
+        backend_trust._vouched,
+        backend_trust._refused,
+        backend_trust._dropped,
+    ):
         module_state.clear()
     backend_probe._unauthorized_since.clear()
     yield
     backend_trust._vouched.clear()
     backend_trust._refused.clear()
+    backend_trust._dropped.clear()
     backend_probe._unauthorized_since.clear()
 
 
@@ -242,7 +247,7 @@ def test_the_readiness_wait_names_a_listener_that_never_answers(listen, caplog):
 
 
 def test_a_listener_that_dropped_us_and_then_proves_itself_is_not_refused(listen):
-    """What a dropped connection leaves is the sentence ``refusal_for`` gives, not a
+    """What a dropped connection leaves is the sentence ``seen_for`` gives, not a
     standing refusal: the same port, once it holds a backend that proves itself, clears
     it (a backend that was dying, or one that has just been replaced)."""
     ours = backend_like(SECRET, TOKEN)
@@ -253,10 +258,40 @@ def test_a_listener_that_dropped_us_and_then_proves_itself_is_not_refused(listen
 
     seat = listen(behave)
     assert backend_probe.probe(seat.url, 1.5) == "dead"
-    assert "dropped the connection" in (backend_trust.refusal_for(seat.url) or "")
+    assert "dropped the connection" in (backend_trust.seen_for(seat.url) or "")
     state["ours"] = True
     assert backend_probe.probe(seat.url, 1.5) == "alive"
+    assert backend_trust.seen_for(seat.url) is None
     assert backend_trust.refusal_for(seat.url) is None
+
+
+def test_a_dropped_connection_is_no_refusal_and_leaves_an_older_one_as_it_was(listen):
+    """A dying or restarting backend of ours resets the proof too, so a reset is no
+    evidence and ``refusal_for``, which the stdio proxy answers queued calls with, does
+    not give its sentence (T-24097 review: it did, for a whole retry delay). What an
+    earlier check refused with is left alone, and a later refusal replaces the drop."""
+    seat = listen(resets_the_connection)
+    assert backend_probe.probe(seat.url, 1.5) == "dead"
+    assert backend_trust.refusal_for(seat.url) is None
+    assert "dropped the connection" in (backend_trust.seen_for(seat.url) or "")
+
+    slow = backend_like(SECRET, TOKEN, proof_delay=1.2)
+    state = {"behave": slow}
+
+    def behave(conn, request, listener):
+        state["behave"](conn, request, listener)
+
+    other = listen(behave)
+    assert backend_probe.probe(other.url, 0.4) == "dead"  # too slow to prove itself
+    too_slow = backend_trust.refusal_for(other.url)
+    assert too_slow and "too slowly" in too_slow
+    state["behave"] = resets_the_connection
+    assert backend_probe.probe(other.url, 1.5) == "dead"  # and now a reset
+    assert backend_trust.refusal_for(other.url) == too_slow  # left exactly as it was
+    assert "dropped the connection" in (backend_trust.seen_for(other.url) or "")
+    state["behave"] = slow
+    assert backend_probe.probe(other.url, 0.4) == "dead"  # a refusal replaces the drop
+    assert backend_trust.seen_for(other.url) == backend_trust.refusal_for(other.url)
 
 
 # ------------------------------------------------ the proxy moves off the port
@@ -340,7 +375,7 @@ def test_eviction_says_nothing_was_evicted_when_nothing_of_ours_was_there(caplog
     assert "nothing was terminated" in said
 
 
-def test_eviction_says_a_backend_was_evicted_when_one_was(caplog):
+def test_eviction_says_a_backend_was_asked_to_stop_when_one_was_found(caplog):
     caplog.set_level(logging.INFO, logger="stealth.proxy")
     backend_eviction.clear_stale(
         19322,
@@ -353,4 +388,88 @@ def test_eviction_says_a_backend_was_evicted_when_one_was(caplog):
         for r in caplog.records
         if r.name == "stealth.proxy" and r.levelno == logging.WARNING
     ]
-    assert any("evicted the backend on port 19322" in m for m in warned)
+    assert any("asked the backend on port 19322 to stop" in m for m in warned)
+    assert not any("evicted" in m for m in warned)  # what it did, not how it ended
+
+
+# ------------------------------------------------ queued calls wait through a reset
+
+
+def _request_message(request_id: int, method: str, params: dict | None = None):
+    from mcp.shared.message import SessionMessage
+    from mcp.types import JSONRPCMessage, JSONRPCRequest
+
+    return SessionMessage(
+        message=JSONRPCMessage(
+            JSONRPCRequest(
+                jsonrpc="2.0", id=request_id, method=method, params=params or {}
+            )
+        )
+    )
+
+
+def test_the_proxy_keeps_a_queued_call_waiting_when_the_listener_resets(
+    listen, isolated_state, monkeypatch
+):
+    """Our own backend, dying or restarting, resets the proof connection too, and a
+    reset is no evidence of anything, so the heal that fails on it does not answer the
+    client's queued call with a refusal ("could not be shown to be this user's
+    backend"): the call waits for the next heal, as it did before T-24097 (whose
+    review found the sentence going out for the whole retry delay). Only the readiness
+    wait's own ending names the drop."""
+    import anyio
+
+    from stealth_chrome_devtools_mcp import observability
+    from stealth_chrome_devtools_mcp.embedded import proxy_selfheal
+
+    seat = listen(resets_the_connection)
+
+    async def never_returns(_port, **_kw):
+        await anyio.sleep_forever()
+
+    async def short_wait(url, deadline_seconds=1.5):
+        return await backend_probe.await_ready(url, 1.5)
+
+    monkeypatch.setattr(observability, "capture_lifecycle", lambda *a, **k: True)
+    monkeypatch.setattr(singleton, "ensure_server_running", lambda *a, **k: seat.port)
+    monkeypatch.setattr(singleton, "_same_identity_backend_ready", lambda _p: False)
+    monkeypatch.setattr(singleton, "_watch_backend_liveness", never_returns)
+    monkeypatch.setattr(singleton, "_await_backend_http", short_wait)
+    monkeypatch.setattr(proxy_selfheal, "HEAL_BACKOFF_SECONDS", 0.01)
+    monkeypatch.setattr(proxy_selfheal, "RETRY_BASE_SECONDS", 0.5)
+    monkeypatch.setattr(proxy_selfheal, "RETRY_MAX_SECONDS", 0.5)
+
+    async def run() -> list[str]:
+        """Every error the client is sent in the window, as text."""
+        c2p_tx, c2p_rx = anyio.create_memory_object_stream(50)
+        p2c_tx, p2c_rx = anyio.create_memory_object_stream(50)
+        errors: list[str] = []
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(singleton._proxy_streams, c2p_rx, p2c_tx, seat.port)
+            await c2p_tx.send(
+                _request_message(
+                    1,
+                    "initialize",
+                    {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "t", "version": "1"},
+                    },
+                )
+            )
+            await c2p_tx.send(
+                _request_message(2, "tools/call", {"name": "list_instances"})
+            )
+            with anyio.move_on_after(9):  # several heals' worth, bounded
+                while True:
+                    inner = (await p2c_rx.receive()).message.root
+                    error = getattr(inner, "error", None)
+                    if error is not None:
+                        errors.append(error.message)
+            tg.cancel_scope.cancel()
+        return errors
+
+    errors = asyncio.run(run())
+    assert not [e for e in errors if "could not be shown" in e], errors
+    assert seat.tokens == []
+    assert "dropped the connection" in (backend_trust.seen_for(seat.url) or "")

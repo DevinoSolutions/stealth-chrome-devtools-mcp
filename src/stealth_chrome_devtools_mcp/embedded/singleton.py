@@ -204,7 +204,7 @@ def _identity_matches(entry: backend_registry.BackendEntry | None) -> bool:
 
     It answers "is this entry MINE", and deliberately not "would I adopt it".
     F-889's first pass widened it to cover forward adoption and thereby inverted
-    F-886 for the exact population (d) exists to protect: a NEWER stranger's
+    F-886 for the exact population (d) exists to protect: a NEWER foreign
     backend read as ours, so `backend_eviction.protected`'s condition 2 returned
     no browsers and the kill site terminated a sibling still holding its user's
     logged-in Chrome (measured, F-889 review H1). Adoption is
@@ -553,7 +553,7 @@ def _start_backend_holding_lock(port: int) -> None:
             # A stale/legacy backend (different or unknown version) may still hold
             # the port; evict it under the lock so our fresh, correctly versioned
             # backend can bind — else the upgrade would silently not take effect.
-            # F-886: unless it is a stranger's backend still serving live
+            # F-886: unless it is a foreign backend still serving live
             # browsers, never evicted: if the record changed under us since
             # selection, spawn nothing rather than kill it; the next start re-selects.
             spared = _clear_stale_backend(port)
@@ -688,7 +688,7 @@ def _select_backend_port(preferred: int = DEFAULT_PORT) -> int:
     (F-509's field residual) — each forces an OS-assigned fallback via the one
     picker, ``proxy_forwarder.bindable_port``: recoverable, not a 120s outage.
 
-    F-886 adds one more such target: a port held by a STRANGER's backend that
+    F-886 adds one more such target: a port held by a FOREIGN backend that
     still owns live browsers, which may never be evicted. The clause is
     identity-gated by construction, because ``_protecting_browsers`` is — a
     backend of our OWN identity is never protected.

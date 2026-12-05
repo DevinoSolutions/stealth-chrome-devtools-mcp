@@ -178,7 +178,9 @@ def terminate(
     that owns the record path) — guarded by ``is_ours`` either way, so a pid
     that is not positively identified as our backend (e.g. a recycled pid now
     running an unrelated process) is never touched. Best-effort and bounded,
-    never raises. Returns whether a backend of ours was found and terminated.
+    never raises. Returns whether a backend of ours was found and asked to stop (not
+    that it stopped: a refusal of the OS is logged here, and the port is then waited on
+    all the same).
     """
     pid = pid_on_port(port)
     if pid is None and is_ours(recorded_pid):
@@ -197,8 +199,12 @@ def terminate(
             proc.wait(timeout=TERMINATE_GRACE_SECONDS)
         except psutil.TimeoutExpired:
             proc.kill()
-    except (psutil.Error, OSError):
-        pass
+    except (psutil.Error, OSError) as exc:
+        # The answer stays "one of ours was found" (every caller reads it so), so the
+        # failure is said here: ``clear_stale`` says only that the backend was asked.
+        _logger.warning(
+            "could not stop our backend pid %d on port %d: %s", pid, port, exc
+        )
 
     # Give the OS a moment to release the port so a fresh backend can bind.
     deadline = time.monotonic() + PORT_RELEASE_SECONDS
@@ -284,7 +290,7 @@ def protected(  # noqa: PLR0913  PERMANENT(function interface)
        would turn a wedge into a permanent one. **Unless ``silence`` is given
        (F-967, the KILL site only) and says it has been unusable by its own
        account for no more than** :data:`STARVED_CEILING_SECONDS`: slow, not
-       wedged, so it falls through to conditions 3 and 4 like a stranger.
+       wedged, so it falls through to conditions 3 and 4 like a foreign one.
        ``singleton`` binds it to ``backend_liveness.unusable_for`` (T-15386):
        silence, or a self-reported loop lag, whichever has lasted longer.
        ``None`` from it is no evidence;
@@ -324,7 +330,7 @@ def stepping_aside(port: int, spared: list[int]) -> bool:
     ``singleton._select_backend_port`` folds this into the ``force_new`` it
     hands the port picker, beside the foreign-occupant and sibling-context
     clauses that already live there. Logged at INFO and not WARNING: nothing
-    went wrong — a stranger's backend is serving its session, and ours is about
+    went wrong — a foreign backend is serving its session, and ours is about
     to serve ours on another port. Without this line the only evidence of why
     two backends exist would be two entries in ``server.json``.
     """
@@ -355,7 +361,7 @@ def clear_stale(
     * a reusable same-identity backend is already there (``reusable``) — there
       is nothing to clear, and the caller's own earlier reuse check is what
       decides whether to spawn (unchanged from before F-886);
-    * the occupant is a stranger's backend still owning live browsers
+    * the occupant is a foreign backend still owning live browsers
       (``protecting``) — F-886's refusal, logged with the count it spared, and
       the one answer that tells the caller to spawn NOTHING. This is the KILL
       SITE, so the guard belongs here as well as at the bind site
@@ -367,11 +373,11 @@ def clear_stale(
       backend can bind — without which the proxy would fall back to the old
       backend and the upgrade would silently not take effect (issue #14). The
       line says what HAPPENED, from ``terminate_backend``'s answer (T-24097): a
-      backend of ours was terminated (WARNING; ``terminate`` names its pid too), or
-      none was found (INFO) — a first cold start in an empty state directory, a
-      record whose backend is gone, a program that is not ours on the port, none of
-      which is ever terminated (``terminate`` acts only on a process it positively
-      identifies as one of our backends).
+      backend of ours was found and asked to stop (WARNING; ``terminate`` names its
+      pid and says if the OS refused), or none was found (INFO) — a first cold start
+      in an empty state directory, a record whose backend is gone, a program that is
+      not ours on the port, none of which is ever terminated (``terminate`` acts only
+      on a process it positively identifies as one of our backends).
 
     The shape — a list, empty meaning "proceed" — is chosen so that a stub of
     the caller's binding that returns ``None`` (every existing test double of
@@ -391,7 +397,7 @@ def clear_stale(
         return spared
     if terminate_backend():
         _logger.warning(
-            "evicted the backend on port %d: it was not reusable and no live "
+            "asked the backend on port %d to stop: it was not reusable and no live "
             "browser kept it (F-967)",
             port,
         )
