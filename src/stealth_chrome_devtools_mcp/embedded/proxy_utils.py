@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.embedded.tool_errors import CallerError
@@ -15,6 +15,9 @@ from stealth_chrome_devtools_mcp.embedded.tool_errors import CallerError
 # HTTP(S) CONNECT and SOCKS5 only.
 PROXY_SCHEMES = ("http", "https", "socks4", "socks5", "socks", "socks5h")
 CHROME_SCHEME = {"socks": "socks5", "socks5h": "socks5"}
+#: RFC 1929 §2: the username and the password of a SOCKS5 login are 1 to 255 octets
+#: each (a one-byte length in front of each).
+SOCKS5_FIELD_MAX_BYTES = 255
 
 
 class ProxyConfigError(ValueError):
@@ -31,9 +34,50 @@ def _without_userinfo(raw: str) -> str:
     return f"{scheme}{sep}{tail}" if sep else tail
 
 
+def decode_userinfo(value: str) -> str:
+    """The username or password of a proxy URL, percent-decoded ONCE (RFC 3986 §3.2.1).
+
+    THE one decode of a proxy URL's credentials: a value with ``@``, ``:``, ``/`` or
+    ``%`` in it can only be written percent-encoded (``us%40er`` is ``us@er``), and
+    every consumer wants the text the proxy knows. ``unquote``, never ``unquote_plus``:
+    a ``+`` in a URL's userinfo is a plus. A ``%`` that starts no escape stays as
+    written (``100%zz``), and a literal ``%`` that IS followed by two hex digits must be
+    written ``%25``. The decoded bytes must be UTF-8 (the encoding every consumer
+    sends them in), or this refuses, by name and without the value, rather than send a
+    replacement character nobody typed."""
+    try:
+        return unquote(value, errors="strict")
+    except UnicodeDecodeError:
+        raise ProxyConfigError(
+            "Invalid proxy URL (a username or password is not UTF-8 once "
+            "percent-decoded)"
+        ) from None
+
+
+def check_credentials_fit(scheme: str, username: str, password: str) -> None:
+    """Refuse a DECODED login its scheme's wire format cannot carry, by name and
+    without the value: sending it would authenticate as something else.
+
+    SOCKS5 (RFC 1929): each of the two is 1 to 255 UTF-8 bytes, counted after
+    decoding. HTTP Basic (RFC 7617 §2): the username has no ``:``, because a proxy
+    splits the pair at the first one."""
+    if scheme.startswith("socks"):
+        for name, value in (("username", username), ("password", password)):
+            if not 1 <= len(value.encode()) <= SOCKS5_FIELD_MAX_BYTES:
+                raise ProxyConfigError(
+                    f"A SOCKS5 {name} must be 1 to {SOCKS5_FIELD_MAX_BYTES} bytes "
+                    "once percent-decoded (RFC 1929)"
+                )
+    elif ":" in username:
+        raise ProxyConfigError(
+            "An HTTP proxy username cannot contain a colon once percent-decoded: "
+            "Basic authentication joins it to the password with one (RFC 7617)"
+        )
+
+
 @dataclass(frozen=True)
 class ProxyConfig:
-    """Parsed proxy configuration."""
+    """Parsed proxy configuration. ``username`` and ``password`` are DECODED."""
 
     server: str
     username: str | None = None
@@ -104,6 +148,10 @@ def parse_proxy_config(proxy_url: str) -> ProxyConfig:
             "socks5:// for an authenticated SOCKS proxy, or socks4:// without "
             "credentials"
         )
+
+    if username is not None and password is not None:
+        username, password = decode_userinfo(username), decode_userinfo(password)
+        check_credentials_fit(scheme, username, password)
 
     scheme = CHROME_SCHEME.get(scheme, scheme)
     server = urlunsplit((scheme, f"{_format_host(hostname)}:{port}", "", "", ""))
