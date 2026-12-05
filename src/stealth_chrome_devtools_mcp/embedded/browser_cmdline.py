@@ -79,10 +79,10 @@ def arguments(pid: int) -> list[str]:
 
 @dataclass
 class _Sweep:
-    """What one sweep remembers between its questions: which pids it has already
-    reported, and whether it has already spent its one pause."""
+    """What one sweep remembers between its questions: which (pid, kept?) verdicts
+    it has already reported, and whether it has already spent its one pause."""
 
-    noted: set[int] = field(default_factory=set)
+    noted: set[tuple[int, bool]] = field(default_factory=set)
     paused: bool = False
 
 
@@ -93,8 +93,9 @@ _SWEEP: contextvars.ContextVar[_Sweep | None] = contextvars.ContextVar(
 
 @contextlib.contextmanager
 def sweep() -> Iterator[None]:
-    """One sweep over many directories (T-24672): inside it a pid is reported ONCE
-    and the re-read pause is paid ONCE, however many directories ask. A sweep
+    """One sweep over many directories (T-24672): inside it a pid is reported once
+    per verdict (at most twice: cleared, and kept) and the re-read pause is paid
+    ONCE, however many directories ask. A sweep
     nested in another is the outer one, so reaper and cap sweep share a scope."""
     if _SWEEP.get() is not None:
         yield
@@ -125,7 +126,7 @@ def unreadable_browsers(
     and one now readable ON *profile* all stay in the answer: nothing is assumed
     safe because it is the same user's, since an elevated or protected process
     of one's own is unreadable for good. Inside :func:`sweep` the pause is paid
-    once and each pid is reported once. Without *profile* the answer is the
+    once and each pid is reported once per verdict. Without *profile* the answer is the
     first read's, unchanged."""
     refused = []
     for process, name in named_processes():
@@ -181,9 +182,9 @@ def _reread(
         if blocks:
             blocking.append((process, name))
         if state is not None:
-            if process.pid in state.noted:
+            if (process.pid, blocks) in state.noted:
                 continue
-            state.noted.add(process.pid)
+            state.noted.add((process.pid, blocks))
         who = f"browser process pid {process.pid} ({name}) {finding}"
         debug_logger.log_info(
             "browser_cmdline",

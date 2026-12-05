@@ -466,39 +466,42 @@ class ProcessCleanup:
             return False
 
         last = self._MAX_CLEANUP_RETRIES - 1
-        for attempt in range(self._MAX_CLEANUP_RETRIES):
-            current_active_profiles = (
-                active_profile_dirs
-                if active_profile_dirs is not None and attempt == 0
-                else self._get_active_browser_profile_dirs()
-            )
-            if normalized_profile_dir in current_active_profiles:
-                if attempt == last:
+        # ONE pause and one line per pid for the whole retry loop (T-24672)
+        with browser_cmdline.sweep():
+            for attempt in range(self._MAX_CLEANUP_RETRIES):
+                current_active_profiles = (
+                    active_profile_dirs
+                    if active_profile_dirs is not None and attempt == 0
+                    else self._get_active_browser_profile_dirs()
+                )
+                if normalized_profile_dir in current_active_profiles:
+                    if attempt == last:
+                        debug_logger.log_info(
+                            "process_cleanup",
+                            "cleanup_profile",
+                            f"Skipping active profile directory for "
+                            f"{instance_id}: {profile_dir}",
+                        )
+                        return False
+                    time.sleep(0.15)
+                    continue
+                if clone_trash.discard(path, held=self._browsers_unreadable):
                     debug_logger.log_info(
                         "process_cleanup",
                         "cleanup_profile",
-                        f"Skipping active profile directory for "
-                        f"{instance_id}: {profile_dir}",
+                        f"Removed temp profile for {instance_id}: {profile_dir}",
+                    )
+                    return True
+                if attempt == last:
+                    debug_logger.log_warning(
+                        "process_cleanup",
+                        "cleanup_profile",
+                        f"Failed to remove temp profile for {instance_id}: "
+                        f"{profile_dir}",
                     )
                     return False
                 time.sleep(0.15)
-                continue
-            if clone_trash.discard(path, held=self._browsers_unreadable):
-                debug_logger.log_info(
-                    "process_cleanup",
-                    "cleanup_profile",
-                    f"Removed temp profile for {instance_id}: {profile_dir}",
-                )
-                return True
-            if attempt == last:
-                debug_logger.log_warning(
-                    "process_cleanup",
-                    "cleanup_profile",
-                    f"Failed to remove temp profile for {instance_id}: {profile_dir}",
-                )
-                return False
-            time.sleep(0.15)
-        return False
+            return False
 
     def _cleanup_profile_for_metadata(
         self,
