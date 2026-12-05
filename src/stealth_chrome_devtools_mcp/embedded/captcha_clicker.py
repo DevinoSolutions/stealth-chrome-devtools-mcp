@@ -70,9 +70,11 @@ off its box's quad against its layout width.
 
 Tabs are scanned concurrently, each in a task of its own, and a sweep waits
 for the scans it started at most ONE INTERVAL (``SWEEP_WAIT`` caps it): a tab
-whose renderer is stuck is not scanned again until its last scan ends, and holds
-up no other tab by more than that. The wait counts as the sweep's sleep, so a
-stuck scan does not stretch the sweep period past the interval either. (Waiting
+whose renderer is stuck is not scanned again until its last scan ends (by the
+first sweep that starts after it has), and holds up no other tab by more than
+that. The wait counts as the sweep's sleep, so ``interval`` is the time from one
+sweep's start to the next (a sweep that waited the whole interval is followed at
+once), and a stuck scan does not stretch the sweep period past it. (Waiting
 ``SWEEP_WAIT`` (1 s) and then sleeping an interval, as 2.1.71 did, put a widget
 that appeared just after such a sweep began 1.25 s from its first sight: the
 Linux CI runner's hCaptcha click came 1032 and 1083 ms after ready, T-24024.)
@@ -121,7 +123,8 @@ SEND_TIMEOUT = 5.0
 
 #: The most one sweep waits for its tabs' scans, whatever the interval (a sweep
 #: waits at most one interval, so this only bites above 1 s); a scan still
-#: running then finishes in the background, and its tab is skipped until it does.
+#: running then finishes in the background, and its tab is scanned again by the
+#: first sweep that starts after it has ended.
 SWEEP_WAIT = 1.0
 
 #: How old a widget's frame must be before its FIRST click (module docstring).
@@ -600,6 +603,9 @@ class CaptchaMonitor:
         #: Per instance: the earliest ``due_at`` among widgets the last sweep
         #: left unclicked, so the loop wakes for it instead of a whole interval.
         self._next_due: dict[str, float] = {}
+        #: Per instance: set when a scan that ended after its sweep moved on notes
+        #: an earlier ``due_at``, so the loop's sleep is shortened for it.
+        self._wake: dict[str, asyncio.Event] = {}
         #: Per instance, per tab key: the scan of that tab still running.
         self._scans: dict[str, dict[str, asyncio.Task[set[str] | None]]] = {}
 
@@ -641,6 +647,7 @@ class CaptchaMonitor:
         self.stop(instance_id)
         self._widgets.pop(instance_id, None)
         self._next_due.pop(instance_id, None)
+        self._wake.pop(instance_id, None)
         self._click_log.pop(instance_id, None)
 
     @staticmethod
@@ -688,9 +695,7 @@ class CaptchaMonitor:
                 if due is None:
                     continue
                 if due > time.monotonic():
-                    self._next_due[instance_id] = min(
-                        due, self._next_due.get(instance_id, due)
-                    )
+                    self._note_due(instance_id, due)
                     continue
                 point = await aim(tab, hit)
                 if point is None:
@@ -703,9 +708,7 @@ class CaptchaMonitor:
                 if widget.readable and hit.type in CHECKBOX_SELECTORS:
                     # Wake for the dropped-click check whatever the interval.
                     check = widget.last_click + DROPPED_AFTER
-                    self._next_due[instance_id] = min(
-                        check, self._next_due.get(instance_id, check)
-                    )
+                    self._note_due(instance_id, check)
                 entry = _entry(hit, *point)
                 entry["attempt"] = widget.clicks
                 entry["timestamp"] = datetime.now(UTC).isoformat()
@@ -743,6 +746,10 @@ class CaptchaMonitor:
         }
         for gone in set(running) - set(tabs):
             running.pop(gone).cancel()
+        answered: dict[str, set[str]] = {}
+        # Scans that ended since the last sweep come off the books BEFORE new ones
+        # start, or their tabs would be skipped for one more sweep.
+        self._harvest(running, answered)
         started = []
         for key, tab in tabs.items():
             if key in running:
@@ -754,12 +761,7 @@ class CaptchaMonitor:
             # must not hold the sweep, and so every healthy tab, any longer.
             wait = min(SWEEP_WAIT, self._intervals.get(instance_id, MIN_INTERVAL))
             await asyncio.wait(started, timeout=wait)
-        answered: dict[str, set[str]] = {}
-        for key, task in list(running.items()):
-            if task.done():
-                del running[key]
-                if not task.cancelled() and (seen := task.result()) is not None:
-                    answered[key] = seen
+        self._harvest(running, answered)
         # A widget that is gone may come back (a reset re-renders it in a NEW
         # frame, so it is a new key anyway). Forget it once its tab answered
         # without it, or its tab is gone; a tab that failed forgets nothing.
@@ -769,6 +771,22 @@ class CaptchaMonitor:
                 tab_key in answered and frame_id not in answered[tab_key]
             ):
                 del widgets[(tab_key, frame_id)]
+
+    @staticmethod
+    def _harvest(
+        running: dict[str, asyncio.Task[set[str] | None]],
+        answered: dict[str, set[str]],
+    ) -> None:
+        """Take the scans that have ended off *running* into *answered* (a tab
+        whose scan failed or was cancelled has no answer: its older one goes)."""
+        for key, task in list(running.items()):
+            if task.done():
+                del running[key]
+                seen = None if task.cancelled() else task.result()
+                if seen is None:
+                    answered.pop(key, None)
+                else:
+                    answered[key] = seen
 
     async def _loop(self, instance_id: str, browser_manager: BrowserManager) -> None:
         while True:
@@ -788,7 +806,26 @@ class CaptchaMonitor:
                 debug_logger.log_debug(
                     "captcha_clicker", "loop", f"scan failed: {type(err).__name__}"
                 )
-            await asyncio.sleep(self._pause(instance_id, began))
+            await self._sleep(instance_id, began)
+
+    def _note_due(self, instance_id: str, due: float) -> None:
+        """Remember that a widget is due at *due* (``time.monotonic()``) and wake
+        the loop to take it into account: this runs in a scan that may have ended
+        after its sweep, when the loop has already chosen how long to sleep."""
+        self._next_due[instance_id] = min(due, self._next_due.get(instance_id, due))
+        if (wake := self._wake.get(instance_id)) is not None:
+            wake.set()
+
+    async def _sleep(self, instance_id: str, began: float) -> None:
+        wake = self._wake.setdefault(instance_id, asyncio.Event())
+        while (pause := self._pause(instance_id, began)) > 0:
+            wake.clear()
+            try:
+                async with asyncio.timeout(pause):
+                    await wake.wait()
+            except TimeoutError:
+                return
+        await asyncio.sleep(0)
 
     def _pause(self, instance_id: str, began: float) -> float:
         """Until the next sweep, which began at *began* (``time.monotonic()``): what
