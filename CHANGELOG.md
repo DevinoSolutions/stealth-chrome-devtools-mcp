@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Finding a sign-in form no longer presses a form's "Sign in" submit button (T-24029)
+
+Looking for a sign-in form from a site's home page follows the likeliest "sign in" link or button. A page that showed a form of required fields with a "Sign in" submit button, and no recognised sign-in form, had that submit button pressed as if it were a menu button: the page then showed Chrome's "Please fill out this field" bubble on its empty field and could not be walked on. Measured on a local page in a real Chrome (an `invalid` event on the empty required field).
+
+- **A control that submits a form is never pressed.** That is a `<button>` of type submit or with no type, and an `<input type=submit>` or `type=image`, either inside a form or tied to one with `form=`. A button of type `button`, a menu button outside any form, and every link keep working as before. Looking for the form types nothing, presses no Enter and submits nothing.
+- **A page that offers "Sign in" only through such a button still counts as offering to sign in** when the walk asks whether a sign-in worked, so it is not mistaken for a signed-in page.
+- **This does not explain github.com.** There, discovery follows one link (a navigation) to `/login` and presses nothing. The page's own script already checks the validity of its autofocused, empty username field as it loads (an `invalid` event with no click, key or submit, seen with a plain navigation and no discovery at all), so what showed the bubble on `https://github.com/login` is not established.
+
 ### A client leaving no longer reports "Error in standalone SSE writer" to Sentry (T-23931)
 
 When a client's session ended (a client's DELETE such as the stdio proxy exiting, or the backend shutting down), the MCP SDK logged `Error in standalone SSE writer` at ERROR with an `anyio.ClosedResourceError` because the stream it was writing had just been closed. Nothing had failed, but each one became a Sentry event (about 1,650 on 2.1.68 to 2.1.70). That one record, matched by logger, message and exception type, is no longer sent; the SDK still writes it to the backend's stderr as before, and every other error from the same logger still is.

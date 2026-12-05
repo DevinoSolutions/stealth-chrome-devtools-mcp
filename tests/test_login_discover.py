@@ -23,6 +23,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_form,
     login_launch,
     login_pin,
+    login_signout,
     login_trace,
     vault_site,
 )
@@ -131,6 +132,16 @@ def test_an_anchor_whose_target_fails_the_gate_is_dropped_but_a_button_is_kept()
         [off, button, script, on], lambda h: login_flow.origin_allowed(h, hosts)
     )
     assert [r["index"] for r in got] == [3, 1, 2]  # the better target first
+
+
+def test_a_control_that_submits_a_form_is_never_a_candidate_but_still_an_offer():
+    """T-24029: a "Sign in" submit button sends the fields of its form, empty ones
+    included. Not ranked, so never pressed; the page still offers to sign in."""
+    submit = link("Sign in", None, 0, submits=True)
+    menu = link("Log in", None, 1, submits=False)
+    assert login_form.rank_links([submit, menu], _everything) == [menu]
+    assert login_form.rank_links([submit], _everything) == []
+    assert login_form.offers_sign_in([submit]) is True
 
 
 def test_an_anchor_whose_target_could_not_be_resolved_is_dropped_not_pressed():
@@ -1227,33 +1238,33 @@ def test_words_in_a_comment_about_logging_out_do_not_make_a_signed_in_page():
     comment_row = link("I could not log out of my account on my phone, help")
     icon_only = link("", "https://example.com/login")
     page = [comment_link, comment_row, icon_only]
-    assert login_form.has_sign_out(page, _on_the_site) is False
+    assert login_signout.has_sign_out(page, _on_the_site) is False
     assert login_form.offers_sign_in(page, _on_the_site) is True
 
 
 def test_a_sign_out_control_is_a_short_label_or_a_logout_path_on_the_sites_hosts():
-    assert login_form.has_sign_out([link("Log out")], _on_the_site) is True
-    assert login_form.has_sign_out([link("", None, label="Sign out")], _on_the_site)
-    assert login_form.has_sign_out(
+    assert login_signout.has_sign_out([link("Log out")], _on_the_site) is True
+    assert login_signout.has_sign_out([link("", None, label="Sign out")], _on_the_site)
+    assert login_signout.has_sign_out(
         [link("", "https://example.com/account/logout")], _on_the_site
     )
-    assert login_form.has_sign_out(
+    assert login_signout.has_sign_out(
         [link("", "https://example.com/gp/sign-out.html")], _on_the_site
     )
     elsewhere = link("Log out", "https://forum.example.org/members")
-    assert login_form.has_sign_out([elsewhere], _on_the_site) is False
-    assert login_form.has_sign_out([elsewhere]) is True  # no gate given: not asked
+    assert login_signout.has_sign_out([elsewhere], _on_the_site) is False
+    assert login_signout.has_sign_out([elsewhere]) is True  # no gate given: not asked
     query_only = link("", "https://example.com/home?next=/logout")
-    assert login_form.has_sign_out([query_only], _on_the_site) is False
+    assert login_signout.has_sign_out([query_only], _on_the_site) is False
 
 
 def test_a_sign_out_that_runs_a_script_or_goes_nowhere_is_judged_by_its_words():
     """2.5: ``javascript:void(0)`` failed the host gate before its words were read, so
     an amazon-style page whose "Sign out" is such a link was never signed in."""
     for href in ("javascript:void(0)", "https://example.com/account#", ""):
-        assert login_form.has_sign_out([link("Sign out", href)], _on_the_site), href
-    assert not login_form.has_sign_out([link("Account", "javascript:void(0)")])
-    assert not login_form.has_sign_out(
+        assert login_signout.has_sign_out([link("Sign out", href)], _on_the_site), href
+    assert not login_signout.has_sign_out([link("Account", "javascript:void(0)")])
+    assert not login_signout.has_sign_out(
         [link("Sign out", "mailto:help@example.com")], _on_the_site
     )
 
@@ -1263,12 +1274,12 @@ def test_a_logout_path_on_another_host_counts_with_the_words_but_neither_alone_d
     at its logout path, and the control says so; an off-site link that only SAYS "Sign
     out", or only has the path, is somebody else's."""
     sso = link("Sign out", "https://sso.example.net/oauth2/logout")
-    assert login_form.has_sign_out([sso], _on_the_site) is True
-    assert login_form.has_sign_out(
+    assert login_signout.has_sign_out([sso], _on_the_site) is True
+    assert login_signout.has_sign_out(
         [link("Sign out", "https://sso.example.net/signout")], _on_the_site
     )
     words_only = link("Sign out", "https://sso.example.net/members")
-    assert login_form.has_sign_out([words_only], _on_the_site) is False
+    assert login_signout.has_sign_out([words_only], _on_the_site) is False
     page = [words_only, link("", SIGN_IN_ON_SITE)]
     assert login_form.offers_sign_in(page, _on_the_site) is True
     signed_in = [sso, link("Switch Accounts", SIGN_IN_ON_SITE)]
@@ -1289,8 +1300,8 @@ def test_an_off_site_logout_path_without_the_words_is_not_a_sign_out(words):
     sign-in link is still an offer and the page is not "logged in"."""
     evil = link(words, "https://evil.example/logout")
     page = [evil, link("", SIGN_IN_ON_SITE)]
-    assert login_form.has_sign_out([evil], _on_the_site) is False
-    assert login_form.has_sign_out(page, _on_the_site) is False
+    assert login_signout.has_sign_out([evil], _on_the_site) is False
+    assert login_signout.has_sign_out(page, _on_the_site) is False
     assert login_form.offers_sign_in(page, _on_the_site) is True
 
 
@@ -1300,7 +1311,7 @@ def test_a_word_that_merely_holds_sign_out_is_no_sign_out_control(words):
     a signed-OUT page with an outlet link and an icon-only /ap/signin link read as
     signed in, and the link that is its only way in was not an offer."""
     page = [link(words, "https://example.com/outlet"), link("", SIGN_IN_ON_SITE)]
-    assert login_form.has_sign_out(page, _on_the_site) is False
+    assert login_signout.has_sign_out(page, _on_the_site) is False
     assert login_form.offers_sign_in(page, _on_the_site) is True
     assert login_form.rank_links([link(words, None)], _everything) == []
 
@@ -1310,8 +1321,8 @@ def test_a_word_that_merely_holds_sign_out_is_no_sign_out_control(words):
     ["Sign out", "SIGN-OUT", "Log out", "Logout", "Déconnexion", "Cerrar sesión"],
 )
 def test_the_sign_out_words_in_every_language_still_count_as_whole_words(words):
-    assert login_form.has_sign_out([link(words)], _on_the_site) is True
-    assert login_form.has_sign_out([link(f"{words}!")], _on_the_site) is True
+    assert login_signout.has_sign_out([link(words)], _on_the_site) is True
+    assert login_signout.has_sign_out([link(f"{words}!")], _on_the_site) is True
 
 
 SIGN_IN_ON_SITE = "https://example.com/ap/signin"
