@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.74
 
 ### A program on the backend's port is named, and the proxy moves to a new port (T-24097)
 
