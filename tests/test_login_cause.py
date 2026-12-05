@@ -168,6 +168,26 @@ def test_a_form_covered_by_a_dialog_is_its_own_cause_with_the_watch_command():
     assert result["next"] == "`stealthy login try shop --watch`"
 
 
+def test_a_form_that_could_not_be_read_is_its_own_cause_not_a_wrong_host():
+    """T-24770: an unreadable form action was filed under ``host_not_allowed`` because
+    the refusal began with the sentence about hosts. It has its own cause and the
+    watch command, whether it happened before typing or before Enter."""
+    for did in (
+        "nothing was typed",
+        "the password was cleared and nothing was submitted",
+    ):
+        sentence = (
+            "the sign-in form could not be read to check where it sends the password, "
+            f"so {did}; try again, or watch it"
+        )
+        result = {"outcome": "needs_user", "detail": sentence}
+        login_cause.attach(result, "shop")
+        assert result["cause"] == "form_unreadable"
+        assert result["next"] == "`stealthy login try shop --watch`"
+    old = "the page is not on a host this login may be used on; nothing was typed"
+    assert login_cause.of("needs_user", old) == "host_not_allowed"
+
+
 def test_a_sentence_no_rule_matches_is_other_and_still_names_a_command():
     result = {"outcome": "needs_user", "detail": "something new happened"}
     login_cause.attach(result, "shop")

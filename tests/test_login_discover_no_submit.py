@@ -311,7 +311,7 @@ async def test_the_form_action_counts_a_button_of_unknown_type_as_the_submit_but
     async with _tab_on(f"{base}/bogus-action", tmp_path) as tab:
         found = await login_form.find_field(tab, "password")
         assert found is not None
-        action = await login_form_action.form_action(tab, "password", found[1])
+        action = await login_form_action.form_action(found[0])
     assert action == f"{base}/bogus"
 
 

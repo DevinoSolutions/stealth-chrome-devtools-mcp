@@ -73,7 +73,7 @@ async def _form_hosts(
         return login_flow.origin_allowed(url, hosts)
 
     gate = login_frames.Gate(scope, "", login_flow.url_in, allowed, login_flow.land)
-    await login_frames.type_gate(tab, gate, kind, found[1])
+    await login_frames.type_gate(tab, gate, found[0], found[1])
     notes: list[str] = []
     for url in dict.fromkeys(asked):
         scope.land(url)

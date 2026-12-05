@@ -39,6 +39,8 @@ CAUSES: dict[str, str] = {
     "sign-in form, so nothing was typed",
     "host_not_allowed": "the form, or where it sends the password, is on a host this "
     "login does not allow, so nothing was typed",
+    "form_unreadable": "the sign-in form could not be read to check where it sends "
+    "the password, so nothing was typed or submitted",
     "typing_failed": "a field did not take the typed text, so nothing was submitted",
     "no_password_step": "the page did not ask for a password after the username",
     "code_needed": "the site asked for a one-time code",
@@ -62,6 +64,7 @@ _FIX: dict[str, str] = {
     "page_unreachable": "`stealthy login edit {label} --login-url https://...`",
     "no_form": "`stealthy login edit {label} --login-url https://...`",
     "covered_by_dialog": _WATCH,
+    "form_unreadable": _WATCH,
     "typing_failed": _WATCH,
     "no_password_step": _WATCH,
     "code_needed": _WATCH,
@@ -84,6 +87,7 @@ _RULES: tuple[tuple[str, str | None, str | None], ...] = (
     ("unknown_login", None, "no stored login named"),
     ("frozen", None, "is frozen so it is not retried"),
     ("covered_by_dialog", None, "a dialog is open over the page"),
+    ("form_unreadable", None, "could not be read to check where it sends"),
     ("host_not_allowed", None, "does not allow"),
     ("host_not_allowed", None, "not on a host this login may be used on"),
     ("page_unreachable", None, "could not be loaded"),

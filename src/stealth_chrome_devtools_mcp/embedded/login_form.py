@@ -91,7 +91,7 @@ MIN_BOX_PX = 8
 #: The shared helpers every script below starts with. Everything is read through
 #: the isolated world's own prototypes, and nothing leaves the page except booleans
 #: and (for :func:`find_field`) one node reference.
-_LIB_JS = (
+LIB_JS = (
     page_natives.NATIVE_JS
     + "const MIN_BOX = "
     + str(MIN_BOX_PX)
@@ -101,18 +101,25 @@ _LIB_JS = (
 // which then answers for it, in every world (measured: the document is not shadowed
 // in this one). What a FORM, or an element that may be one, is asked is asked of the
 // interface.
-const [attrOf, parentOf, boxOf] = [
+const [attrOf, parentOf, boxOf, rectsOf, containsOf] = [
     native(Element, 'getAttribute'), native(Node, 'parentElement'),
-    native(Element, 'getBoundingClientRect'),
+    native(Element, 'getBoundingClientRect'), native(Element, 'getClientRects'),
+    native(Node, 'contains'),
 ];
+// An element's text: ``innerText`` is an HTML element's (an SVG one has none).
+const textIn = (el) => {
+    try {
+        return native(HTMLElement, 'innerText').call(el) || '';
+    } catch (e) { return ''; }
+};
 // ``inert`` is an HTML element's: the getter throws for an SVG one, which has none.
 const inertOf = (el) => {
     try { return native(HTMLElement, 'inert').call(el); } catch (e) { return false; }
 };
 const visible = (el) => {
     if (el.disabled) return false;
-    if (el.getClientRects().length === 0) return false;
-    const box = el.getBoundingClientRect();
+    if (rectsOf.call(el).length === 0) return false;
+    const box = boxOf.call(el);
     if (box.width <= 0 || box.height <= 0) return false;
     const style = getComputedStyle(el);
     return style.display !== 'none' && style.visibility !== 'hidden';
@@ -126,14 +133,14 @@ const visible = (el) => {
 // it or its label).
 const why = (el) => {
     if (el.disabled) return 'disabled';
-    if (el.getClientRects().length === 0) return 'no-box';
-    const box = el.getBoundingClientRect();
+    if (rectsOf.call(el).length === 0) return 'no-box';
+    const box = boxOf.call(el);
     if (box.width <= 0 || box.height <= 0) return 'no-box';
     const own = getComputedStyle(el);
     if (own.display === 'none') return 'display';
     if (own.visibility !== 'visible') return 'visibility';
     if (box.width < MIN_BOX || box.height < MIN_BOX) return 'tiny';
-    if (el.getAttribute('tabindex') === '-1') return 'tabindex';
+    if (attrOf.call(el, 'tabindex') === '-1') return 'tabindex';
     let [left, top, right, bottom] = [box.left, box.top, box.right, box.bottom];
     let fixed = false;
     for (let up = el; up; up = parentOf.call(up)) {
@@ -190,7 +197,7 @@ const why = (el) => {
     const [x, y] = [(left + right) / 2, (top + bottom) / 2];
     if (x >= 0 && y >= 0 && x < innerWidth && y < innerHeight) {
         const hit = document.elementFromPoint(x, y);
-        if (hit && hit !== el && !el.contains(hit)
+        if (hit && hit !== el && !containsOf.call(el, hit)
             && !Array.from(el.labels || []).some((label) => label.contains(hit))) {
             return 'covered';
         }
@@ -234,7 +241,7 @@ const named = (el) => /(^|\\s)(username|email)(\\s|$)/.test(autocomplete(el))
 const errors = () => Array.from(document.querySelectorAll(
     '[role=alert], [aria-live=assertive], [aria-invalid=true]'
 )).filter((el) => visible(el) && (
-    el.getAttribute('aria-invalid') === 'true' || (el.innerText || '').trim() !== ''
+    attrOf.call(el, 'aria-invalid') === 'true' || textIn(el).trim() !== ''
 ));
 const usernames = () => {
     const direct = inputs.filter((el) => !isOtp(el) && textual(el) && named(el));
@@ -259,7 +266,7 @@ const usernames = () => {
 #: and a field that says ``autocomplete=username``.
 PROBE_JS = (
     "(() => {"
-    + _LIB_JS
+    + LIB_JS
     + """
     return {
         username: usernames().length > 0,
@@ -285,7 +292,7 @@ PROBE_JS = (
 #: Only the REPORT changes: such an input is still never typed into (``why``).
 _SURVEY_JS = (
     "(() => { try {"
-    + _LIB_JS
+    + LIB_JS
     + """
     const out = {total: 0, title: String(document.title || ''), usable: {}, hidden: {}};
     const dialogs = Array.from(document.querySelectorAll(
@@ -314,10 +321,10 @@ _SURVEY_JS = (
 #: the page's own words, which the caller scrubs and cuts.
 _ERROR_TEXT_JS = (
     "(() => {"
-    + _LIB_JS
+    + LIB_JS
     + """
     return errors().slice(0, 3)
-        .map((el) => (el.innerText || '').trim()).filter(Boolean).join(' | ');
+        .map((el) => textIn(el).trim()).filter(Boolean).join(' | ');
 })()"""
 )
 
@@ -337,7 +344,7 @@ const reach = Array.from(document.querySelectorAll(
     + 'input[type=submit], input[type=button]'
 )).filter((el) => why(el) === '').slice(0, 200);
 const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
-const textOf = (el) => clean(el.innerText || el.value);
+const textOf = (el) => clean(textIn(el) || el.value);
 // The control a press of ``el`` activates: ``el`` itself when it is a form control,
 // else the nearest enclosing button, else the control a label points at, else ``el``
 // (the browser does the same: a submit input inside a label is its own control).
@@ -375,7 +382,7 @@ const submitsForm = (el) => {
 #: followed.
 LINKS_JS = (
     "(() => {"
-    + _LIB_JS
+    + LIB_JS
     + _REACH_JS
     + """
     const target = (el) => {
@@ -390,8 +397,8 @@ LINKS_JS = (
     return reach.map((el, index) => ({
         index,
         text: textOf(el),
-        label: clean(el.getAttribute('aria-label')),
-        title: clean(el.getAttribute('title')),
+        label: clean(attrOf.call(el, 'aria-label')),
+        title: clean(attrOf.call(el, 'title')),
         href: target(el),
         submits: submitsForm(el),
     }));
@@ -405,7 +412,7 @@ def _find_link_js(record: dict[str, object]) -> str:
     index, text = int(str(record["index"])), json.dumps(str(record["text"]))
     return (
         "(() => {"
-        + _LIB_JS
+        + LIB_JS
         + _REACH_JS
         + f"const el = reach[{index}]; "
         + f"return el && !submitsForm(el) && textOf(el) === {text} ? el : null;"
@@ -417,7 +424,7 @@ def _find_js(kind: str) -> str:
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {KINDS}")
     picked = "usernames()[0]" if kind == "username" else "passwords[0]"
-    return "(() => {" + _LIB_JS + f"return {picked} || null; }})()"
+    return "(() => {" + LIB_JS + f"return {picked} || null; }})()"
 
 
 def _frames(tree: cdp.page.FrameTree, *, everything: bool) -> list[cdp.page.FrameId]:

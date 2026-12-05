@@ -115,9 +115,6 @@ _STABLE_POLLS = 2
 _REJECT_POLLS = 3
 _REJECT_SETTLE_S = 2.0
 
-_GENERIC_ORIGIN_REFUSAL = (
-    "the page is not on a host this login may be used on; nothing was typed"
-)
 FROZEN_REFUSAL = (
     "this login was rejected earlier and is frozen so it is not retried into an "
     "account lockout; a person must run {command}"
@@ -714,7 +711,7 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
     if refusal := await _framed_elsewhere(tab, hosts, state):
         return refusal
     if state["username"]:
-        if not await _type_into(tab, "username", entry["username"], hosts):
+        if await _type_into(tab, "username", entry["username"], hosts) is None:
             return "needs_user", "the username field did not take all of the typed text"
         if not state["password"]:
             stopped = await _after_username(tab, hosts)
@@ -793,15 +790,18 @@ async def _password_step(
     form_url: str,
     home: str | None = None,
 ) -> tuple[str, str]:
-    took = await _type_into(tab, "password", entry["password"], hosts)
+    field = await _type_into(tab, "password", entry["password"], hosts)
     _at("reading the form after the password was typed")
     typed = await login_form.probe(tab)
-    if not (took and typed["password_has_value"]):
+    if field is None or not typed["password_has_value"]:
         return "needs_user", "the password field did not take the typed text"
     url, before = await _main(tab)
     urls = login_evidence.urls_for(hosts, url)
     marks = await login_evidence.session_marks(tab, urls)
     baseline = _Baseline(urls, marks, form_url, bool(typed.get("error")), home)
+    _at("checking where the form sends the password, again")
+    if why := await login_frames.before_enter(tab, _gate(hosts), field):
+        raise ToolError(why)
     _at("pressing Enter after the password")
     await text_entry.press_enter(tab)
     _at("waiting for the page's answer")
@@ -845,24 +845,26 @@ def _moved_on(url: str, hosts: list[str], login_url: str) -> bool:
     ) != (there.hostname, there.path.rstrip("/"))
 
 
-async def _type_into(tab: Tab, kind: str, text: object, hosts: list[str]) -> bool:
+async def _type_into(
+    tab: Tab, kind: str, text: object, hosts: list[str]
+) -> login_frames.Field | None:
     """Type ``text`` into the visible ``kind`` field, after three checks, each read
     from the browser (never from page script): the field's own frame is on a login
     host, the TOP frame is too (a login host's page framed inside another site is
     not typed into), and the form around the field submits to a login host.
 
-    ``True`` when the field then holds as many characters as were typed. A dropped
-    key would otherwise submit a WRONG username or password, which the site rejects
-    and the vault then FREEZES a good entry for; ``False`` ends the login as
-    ``needs_user`` with nothing submitted."""
+    The field (the very element the gate judged and the keys went to) when it then
+    holds as many characters as were typed. A dropped key would otherwise submit a
+    WRONG username or password, which the site rejects and the vault then FREEZES a
+    good entry for; ``None`` ends the login as ``needs_user`` with nothing submitted."""
     _at(f"looking for the {kind} field")
     await debug_port_guard.verify_clean(tab.browser)
     found = await login_form.find_field(tab, kind)
     if found is None:
         raise ToolError(f"the {kind} field went away before it could be typed into")
     element, frame_id = found
-    if why := await login_frames.type_gate(tab, _gate(hosts), kind, frame_id):
-        raise ToolError(_GENERIC_ORIGIN_REFUSAL + why)
+    if why := await login_frames.type_gate(tab, _gate(hosts), element, frame_id):
+        raise ToolError(why)
     value = text.reveal() if isinstance(text, secret_registry.Secret) else str(text)
     _at(f"waiting for the {kind} field's frame")
     await login_form.wait_for_frame(tab, frame_id)
@@ -871,7 +873,7 @@ async def _type_into(tab: Tab, kind: str, text: object, hosts: list[str]) -> boo
         login_trace.typed_username(value)
     await text_entry.type_characters(tab, element, value, KEY_DELAY_S)
     _at(f"reading back the {kind}")
-    return await login_form.holds(element, len(value))
+    return element if await login_form.holds(element, len(value)) else None
 
 
 async def _snapshot(
