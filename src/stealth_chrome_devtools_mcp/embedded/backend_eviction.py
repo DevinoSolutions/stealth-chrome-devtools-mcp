@@ -365,7 +365,13 @@ def clear_stale(
     * otherwise a stale, legacy or wedged backend may be squatting the port and
       is evicted under the caller's lock, so our fresh, correctly-versioned
       backend can bind — without which the proxy would fall back to the old
-      backend and the upgrade would silently not take effect (issue #14).
+      backend and the upgrade would silently not take effect (issue #14). The
+      line says what HAPPENED, from ``terminate_backend``'s answer (T-24097): a
+      backend of ours was terminated (WARNING; ``terminate`` names its pid too), or
+      none was found (INFO) — a first cold start in an empty state directory, a
+      record whose backend is gone, a program that is not ours on the port, none of
+      which is ever terminated (``terminate`` acts only on a process it positively
+      identifies as one of our backends).
 
     The shape — a list, empty meaning "proceed" — is chosen so that a stub of
     the caller's binding that returns ``None`` (every existing test double of
@@ -383,10 +389,19 @@ def clear_stale(
             len(spared),
         )
         return spared
-    _logger.warning(
-        "evicting the backend on port %d: it is not reusable and no live "
-        "browser keeps it (F-967)",
-        port,
-    )
-    terminate_backend()
+    if terminate_backend():
+        _logger.warning(
+            "evicted the backend on port %d: it was not reusable and no live "
+            "browser kept it (F-967)",
+            port,
+        )
+    else:
+        # A first cold start in an empty state directory, a record whose backend is
+        # gone, a listener that is not ours: no backend of ours was found, so none
+        # was terminated, and the line must not say one was.
+        _logger.info(
+            "nothing to evict on port %d: no backend of ours is running there "
+            "(F-967); nothing was terminated",
+            port,
+        )
     return []

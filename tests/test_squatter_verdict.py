@@ -1,0 +1,356 @@
+"""T-24097 - a program that is not this user's backend, on a backend's port, is named.
+
+Since T-23694 a client sends the bearer token only to a listener that has proved itself,
+but the probes IGNORED a refusal of that proof and went on asking the listener, without
+the token, whether it was ready. So a program on the recorded port that answered 200 to
+everything was reported ALIVE (the proxy then settled into refuse-and-back-off on that
+port instead of moving to a new one), and one that spoke garbage or reset the connection
+made the readiness wait run its whole deadline and end with the generic "did not become
+ready", which says nothing of who was there.
+
+What is pinned, each against a REAL loopback listener from ``fakes_listeners``:
+
+* the verdict a probe and a heartbeat reach for each kind of listener (the table):
+  a listener that ANSWERED the proof with something that is not this user's proof and is
+  not our backend refusing us is a ``stranger``; a listener that is slow, silent, drops
+  the connection, or is a backend from before the proof route, keeps the verdict it had;
+* a slow backend of ours is never called a stranger, however short the budget, and a
+  backend that holds another secret than this shell's (a token rotated under it) is the
+  alive-and-refusing-us it was (T-6550);
+* the readiness wait names a listener that is not a backend of ours, and ends on one
+  that spoke garbage after its grace instead of at its deadline;
+* the reuse gate and the port picker move the proxy off that port, and nothing is ever
+  terminated for it (a stranger keeps serving);
+* eviction says what it did.
+
+No token is sent to any of them, in any test.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+
+import psutil
+import pytest
+
+from fakes import (
+    RawListener,
+    answers_200_to_everything,
+    backend_like,
+    never_answers,
+    older_backend,
+    resets_the_connection,
+    speaks_garbage,
+)
+from stealth_chrome_devtools_mcp.embedded import (
+    backend_eviction,
+    backend_probe,
+    backend_trust,
+    singleton,
+)
+from stealth_chrome_devtools_mcp.embedded import backend_token as bt
+
+TOKEN, SECRET = "t" * 43, "s" * 43
+
+
+@pytest.fixture(autouse=True)
+def _world(monkeypatch):
+    monkeypatch.setattr(bt, "read", lambda path=None: TOKEN)
+    monkeypatch.setattr(bt, "read_proof", lambda path=None: SECRET)
+    for module_state in (backend_trust._vouched, backend_trust._refused):
+        module_state.clear()
+    backend_probe._unauthorized_since.clear()
+    yield
+    backend_trust._vouched.clear()
+    backend_trust._refused.clear()
+    backend_probe._unauthorized_since.clear()
+
+
+@pytest.fixture
+def listen():
+    made: list[RawListener] = []
+
+    def make(behave) -> RawListener:
+        made.append(RawListener(behave))
+        return made[-1]
+
+    yield make
+    for one in made:
+        one.close()
+
+
+# kind -> (how it answers, the verdict a probe reaches, the verdict a heartbeat reaches)
+KINDS = {
+    "a stranger that answers 200 to everything": (
+        answers_200_to_everything,
+        "stranger",
+        "stranger",
+    ),
+    "a listener that speaks garbage": (speaks_garbage, "dead", "dead"),
+    "a listener that resets the connection": (resets_the_connection, "dead", "dead"),
+    "a listener that accepts and never answers": (never_answers, "dead", "dead"),
+    "a backend of this release": (backend_like(SECRET, TOKEN), "alive", "alive"),
+    "a backend holding another secret than this shell's": (
+        backend_like("x" * 43, TOKEN),
+        "unauthorized",
+        "unauthorized",
+    ),
+    "a backend from before the token (2.1.39)": (
+        older_backend(enforces_token=False),
+        "alive",
+        "alive",
+    ),
+    "a backend from before the proof (2.1.40 to 2.1.70)": (
+        older_backend(enforces_token=True, token=TOKEN),
+        "unauthorized",
+        "unauthorized",
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_verdict_a_probe_reaches_for_each_kind_of_listener(listen, kind):
+    behave, verdict, _ = KINDS[kind]
+    seat = listen(behave)
+    started = time.monotonic()
+    assert backend_probe.probe(seat.url, 1.5) == verdict
+    assert time.monotonic() - started < 6.0  # every wait is bounded
+    if "backend of this release" not in kind:
+        assert seat.tokens == []  # no listener but one that proved itself is sent it
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_the_verdict_a_heartbeat_reaches_for_each_kind_of_listener(listen, kind):
+    behave, _, verdict = KINDS[kind]
+    seat = listen(behave)
+    beat = backend_probe.Heartbeat(seat.url)
+    try:
+        assert beat.verdict(1.5) == verdict
+        assert beat.alive(1.5) == (verdict in ("alive", "unauthorized"))
+    finally:
+        beat.close()
+    if "backend of this release" not in kind:
+        assert seat.tokens == []
+
+
+def test_a_stranger_is_not_ready_whatever_it_answers_the_initialize(listen):
+    seat = listen(answers_200_to_everything)
+    assert backend_probe.ready(seat.url, 1.5) is False
+    assert backend_probe.refused(seat.url, 1.5) is False
+    assert seat.tokens == []
+
+
+def test_the_reuse_gate_is_told_a_stranger_will_not_become_a_backend(listen):
+    """``refusal`` is what the gate does with the answer its probe just got: for a
+    stranger, stop waiting for it (``False``) at once; for our backend refusing us, as
+    before, reuse it."""
+    stranger = listen(answers_200_to_everything)
+    assert backend_probe.probe(stranger.url, 1.5) == "stranger"
+    assert backend_probe.refusal(stranger.url, ours=lambda: True) is False
+    refusing = listen(backend_like("x" * 43, TOKEN))
+    assert backend_probe.probe(refusing.url, 1.5) == "unauthorized"
+    assert backend_probe.refusal(refusing.url, ours=lambda: True) is True
+
+
+# ------------------------------------------------ a slow backend of ours is never a stranger
+
+
+def test_a_backend_that_is_only_slow_to_prove_itself_is_never_a_stranger(listen):
+    """The hard case (a healthy backend at 100% CPU answers slowly, and was once
+    condemned for it): a proof that does not finish in the budget is a timeout, not an
+    answer, so it is no verdict about whose listener this is. With a budget that
+    allows the answer it is alive."""
+    seat = listen(backend_like(SECRET, TOKEN, proof_delay=1.2))
+    assert backend_probe.probe(seat.url, 0.4) == "dead"  # the budget ran out
+    sentence = backend_trust.refusal_for(seat.url)
+    assert sentence and "too slowly" in sentence
+    assert not backend_trust.is_stranger(sentence)
+    beat = backend_probe.Heartbeat(seat.url)
+    try:
+        assert beat.verdict(0.4) == "dead"
+        assert beat.verdict(5.0) == "alive"
+    finally:
+        beat.close()
+    assert backend_probe.probe(seat.url, 5.0) == "alive"
+    assert backend_trust.refusal_for(seat.url) is None  # it proved itself in the end
+    # and the token went only after a proof each time
+    first_token = next(i for i, r in enumerate(seat.seen) if r.authorization)
+    assert any(r.path.startswith(bt.PROOF_PATH) for r in seat.seen[:first_token])
+
+
+def test_the_readiness_wait_keeps_waiting_for_a_slow_backend_of_ours(listen, caplog):
+    caplog.set_level(logging.INFO)
+    seat = listen(backend_like(SECRET, TOKEN, proof_delay=1.0))
+    assert asyncio.run(backend_probe.await_ready(seat.url, 20.0)) is True
+    assert [r for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+# ------------------------------------------------ the readiness wait names who answered
+
+
+def _errors(caplog) -> str:
+    return "\n".join(r.getMessage() for r in caplog.records if r.levelno >= 40)
+
+
+def test_the_readiness_wait_names_a_stranger_that_answers_200(listen, caplog):
+    seat = listen(answers_200_to_everything)
+    started = time.monotonic()
+    assert asyncio.run(backend_probe.await_ready(seat.url, 30.0)) is False
+    assert time.monotonic() - started < 12.0  # after its grace, not at its deadline
+    said = _errors(caplog)
+    assert f"port {seat.port}" in said and "not this user's" in said
+    assert "`stealthy restart`" in said
+    assert seat.tokens == []
+
+
+def test_the_readiness_wait_names_a_listener_that_speaks_garbage_and_stops(
+    listen, caplog
+):
+    seat = listen(speaks_garbage)
+    started = time.monotonic()
+    assert asyncio.run(backend_probe.await_ready(seat.url, 40.0)) is False
+    assert time.monotonic() - started < 15.0  # its grace, not the 40 s deadline
+    said = _errors(caplog)
+    assert f"port {seat.port}" in said and "not HTTP" in said
+    assert "`stealthy restart`" in said
+
+
+def test_the_readiness_wait_names_a_listener_that_resets_the_connection(listen, caplog):
+    """A reset may be a backend dying, so it is no verdict and the wait runs its
+    deadline; but it ends by saying what was seen and not with a bare timeout."""
+    seat = listen(resets_the_connection)
+    started = time.monotonic()
+    assert asyncio.run(backend_probe.await_ready(seat.url, 3.0)) is False
+    assert 2.5 < time.monotonic() - started < 8.0
+    said = _errors(caplog)
+    assert f"port {seat.port}" in said
+    assert "dropped the connection" in said and "`stealthy restart`" in said
+    assert seat.tokens == []
+
+
+def test_the_readiness_wait_names_a_listener_that_never_answers(listen, caplog):
+    seat = listen(never_answers)
+    started = time.monotonic()
+    assert asyncio.run(backend_probe.await_ready(seat.url, 3.0)) is False
+    assert time.monotonic() - started < 8.0
+    said = _errors(caplog)
+    assert f"port {seat.port}" in said and "too slowly" in said
+
+
+def test_a_listener_that_dropped_us_and_then_proves_itself_is_not_refused(listen):
+    """What a dropped connection leaves is the sentence ``refusal_for`` gives, not a
+    standing refusal: the same port, once it holds a backend that proves itself, clears
+    it (a backend that was dying, or one that has just been replaced)."""
+    ours = backend_like(SECRET, TOKEN)
+    state = {"ours": False}
+
+    def behave(conn, request, listener):
+        (ours if state["ours"] else resets_the_connection)(conn, request, listener)
+
+    seat = listen(behave)
+    assert backend_probe.probe(seat.url, 1.5) == "dead"
+    assert "dropped the connection" in (backend_trust.refusal_for(seat.url) or "")
+    state["ours"] = True
+    assert backend_probe.probe(seat.url, 1.5) == "alive"
+    assert backend_trust.refusal_for(seat.url) is None
+
+
+# ------------------------------------------------ the proxy moves off the port
+
+
+@pytest.fixture
+def isolated_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(singleton, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(singleton, "PORT_FILE", tmp_path / "server.port")
+    monkeypatch.setattr(singleton, "SERVER_STATE_FILE", tmp_path / "server.json")
+    monkeypatch.setattr(singleton, "_server_version", lambda: "1.2.1")
+    monkeypatch.setattr(singleton, "_source_fingerprint", lambda: "fp-match")
+    return tmp_path
+
+
+def _record(state, port: int) -> None:
+    (state / "server.json").write_text(
+        json.dumps(
+            {
+                "port": port,
+                "version": "1.2.1",
+                "pid": os.getpid(),  # a process that is not one of our backends
+                "source_fingerprint": "fp-match",
+            }
+        )
+    )
+
+
+def test_a_recorded_port_held_by_a_stranger_is_not_reused_and_the_proxy_moves(
+    listen, isolated_state, monkeypatch
+):
+    """The registry names a backend of our identity on a port that a program that
+    answers 200 to everything now holds. It used to be reused (and refused when the
+    client came to prove it, for ever); now the gate says no, the picker chooses
+    another port, and nothing is terminated: the stranger is left serving."""
+    stranger = listen(answers_200_to_everything)
+    _record(isolated_state, stranger.port)
+    assert singleton._same_identity_backend_ready(stranger.port, patience=0.0) is False
+    assert singleton._find_running_server() is None
+    assert singleton._select_backend_port(stranger.port) != stranger.port
+    # nothing is terminated, even by the kill site itself: no process is signalled
+    signalled: list[object] = []
+    for name in ("terminate", "kill"):
+        monkeypatch.setattr(
+            psutil.Process, name, lambda self, _n=name: signalled.append((_n, self.pid))
+        )
+    assert singleton._clear_stale_backend(stranger.port) == []
+    assert singleton._terminate_backend(stranger.port) is False
+    assert signalled == []
+    assert backend_probe.probe(stranger.url, 1.5) == "stranger"  # it still serves
+    assert stranger.tokens == []
+
+
+def test_a_recorded_port_held_by_a_backend_of_ours_that_is_slow_is_kept(
+    listen, isolated_state
+):
+    seat = listen(backend_like(SECRET, TOKEN, proof_delay=3.0))
+    _record(isolated_state, seat.port)
+    assert singleton._same_identity_backend_ready(seat.port, patience=0.0) is False
+    assert backend_trust.is_stranger(backend_trust.refusal_for(seat.url)) is False
+    # given the patience the gate has, the same backend is reused
+    assert singleton._same_identity_backend_ready(seat.port, patience=15.0) is True
+
+
+# ------------------------------------------------ eviction says what happened
+
+
+def test_eviction_says_nothing_was_evicted_when_nothing_of_ours_was_there(caplog):
+    caplog.set_level(logging.INFO, logger="stealth.proxy")
+    spared = backend_eviction.clear_stale(
+        19321,
+        reusable=lambda: False,
+        protecting=list,
+        terminate_backend=lambda: False,
+    )
+    assert spared == []
+    lines = [r for r in caplog.records if r.name == "stealth.proxy"]
+    assert not any("evict" in r.getMessage() and r.levelno >= 30 for r in lines)
+    said = " ".join(r.getMessage() for r in lines)
+    assert "nothing to evict on port 19321" in said
+    assert "nothing was terminated" in said
+
+
+def test_eviction_says_a_backend_was_evicted_when_one_was(caplog):
+    caplog.set_level(logging.INFO, logger="stealth.proxy")
+    backend_eviction.clear_stale(
+        19322,
+        reusable=lambda: False,
+        protecting=list,
+        terminate_backend=lambda: True,
+    )
+    warned = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "stealth.proxy" and r.levelno == logging.WARNING
+    ]
+    assert any("evicted the backend on port 19322" in m for m in warned)

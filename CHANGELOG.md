@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### A program on the backend's port is named, and the proxy moves to a new port (T-24097)
+
+Since 2.1.72 a client sends the bearer token only to a listener that has proved itself, but the readiness probe and the heartbeat ignored a refused proof and asked the listener, without the token, whether it was ready. A program on the recorded port that answered 200 to everything was therefore reported alive: the proxy settled into refusing it and backing off on that port, for ever, instead of starting a backend elsewhere. One that spoke garbage or reset the connection made the start wait run its whole deadline and end with a bare "did not become ready". No token went to any of them.
+
+- **A listener that answered the proof with something that is not this user's proof is a stranger.** That means a body that is not the proof, an encoded or oversized one, or bytes that are not HTTP, from a listener that is not our backend refusing us either. A probe or heartbeat now reports it as `stranger` (not alive, not reusable) and the reuse gate stops waiting for it, so the proxy picks a new port and starts a backend there. Our backend's own 401 still means alive and refusing us (a token rotated under it), a backend from before the proof route is judged as before, and a program that mimics one is not told apart (it is never sent the token).
+- **A slow answer is never a stranger.** A proof that does not finish, a listener that never answers, resets, or closes the connection is no verdict about whose it is (a backend at full CPU and a dying one look like these): nothing is condemned or evicted for it. The wait now ends naming what it saw: "answered too slowly", "dropped the connection without answering", or "answered with bytes that are not HTTP" (that one ends after the 5 s grace, not at the deadline), each with the port and `stealthy restart`, which starts a backend on a free port.
+- **Nothing is terminated for it.** The only kill acts on a process identified as one of our backends, so a stranger is left serving; the registry entry for its port is replaced like a dead backend's, unless that backend still owns live browsers.
+- **Eviction says what it did.** `evicting the backend on port N: it is not reusable...` was logged even when nothing listened there (a first start in an empty state directory) and nothing was terminated. It is now `evicted the backend on port N` (warning) only when a backend of ours was terminated, else `nothing to evict on port N` (info).
+- **Not done:** `stealthy status` still shows such a port as "wedged" (no new status word; `stealthy doctor` already says "held by a NON-stealth process"), and a program that mimics a backend from before the proof route is still reported alive.
+- **Pinned** in `tests/test_squatter_verdict.py` against real loopback listeners (answers 200 to everything, garbage, reset, silent, a backend that proves itself, a slow one, a rotated one, two older shapes).
+
 ### A proof ticket is good only for the listener it was made for (T-24164)
 
 `backend_trust.vouch` returns a ticket to the caller that proved a listener, and `token_headers(url, ticket)` turns it into the bearer token for that caller's request. The documentation said a ticket cannot go to another listener, but that held only because every client passes the ticket with the URL it proved: a review ran a ticket proved for listener A with a request for listener B and got the token. No client does this, so nothing was sent anywhere it should not have been; the guarantee now lives in the ticket.
