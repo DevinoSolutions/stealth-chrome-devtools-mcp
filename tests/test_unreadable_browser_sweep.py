@@ -413,3 +413,112 @@ class TestTheCleanupSweepsPayOnePauseToo:
         assert world.untouched()
         assert world.pauses == [PAUSE]
         assert len(world.lines_about(PID)) == 1
+
+
+def _holder(holder):
+    """A process refused on every FIRST read and, on every second read, ON
+    *holder*. The script alternates because its last entry repeats."""
+    return _chrome(*([_denied(), [NAME, f"--user-data-dir={holder}"]] * 40))
+
+
+class TestAVerdictBelongsToOneDirectory:
+    """A pid's second read says where that process IS, so it answers for the
+    directory asked about and for no other. A verdict kept for the whole sweep
+    would clear the browser's own profile (or keep every other one)."""
+
+    @pytest.mark.parametrize("holds", ["clone-a", "clone-b"])
+    def test_the_directory_it_holds_is_kept_and_the_other_is_taken(self, world, holds):
+        a, b = world.clone("clone-a"), world.clone("clone-b")
+        os.utime(a, (100, 100))
+        os.utime(b, (200, 200))
+        world.table(_holder(world.root / holds))
+
+        _sweep(world)
+
+        kept, taken = (a, b) if holds == "clone-a" else (b, a)
+        assert kept.is_dir() and not world.trashed(kept.name), (
+            "a clone was taken under the browser that holds it"
+        )
+        assert world.trashed(taken.name)
+        assert world.untouched()
+
+    def test_a_later_keep_by_a_pid_that_cleared_earlier_is_logged_too(self, world):
+        a, b = world.clone("clone-a"), world.clone("clone-b")
+        os.utime(a, (100, 100))
+        os.utime(b, (200, 200))
+        world.table(_holder(b))
+
+        _sweep(world)
+
+        lines = world.lines_about(PID)
+        cleared = [line for line in lines if "no longer holds back" in line]
+        kept = [line for line in lines if line.startswith("kept clone-b")]
+        # Once per (pid, verdict): at most two lines per pid per sweep, however
+        # many directories ask, and the keep names the directory it kept.
+        assert len(cleared) == 1 and len(kept) == 1 and len(lines) == 2
+        assert world.pauses == [PAUSE]
+
+
+class TestTheFlagIsReadTheWayTheHolderScanReadsIt:
+    """``--user-data-dir=D`` and ``--user-data-dir D`` are both Chrome's, and two
+    spellings of one path are one path where the filesystem folds case."""
+
+    @staticmethod
+    def _ask(world, argv):
+        world.table(_chrome(_denied(), argv))
+        return browser_cmdline.unreadable_browsers(
+            ProcessCleanup._is_browser_process_name, world.idle
+        )
+
+    def test_the_two_element_form_still_blocks(self, world):
+        found = self._ask(world, [NAME, "--user-data-dir", str(world.idle)])
+
+        assert found == (PID,)
+
+    @pytest.mark.skipif(os.name != "nt", reason="only Windows folds case in a path")
+    def test_a_case_different_spelling_still_blocks(self, world):
+        found = self._ask(world, [NAME, f"--user-data-dir={str(world.idle).upper()}"])
+
+        assert found == (PID,)
+
+    def test_a_readable_process_with_no_profile_flag_clears(self, world):
+        found = self._ask(world, [NAME, "--no-first-run"])
+
+        assert found == ()
+        assert any("another profile" in line for line in world.lines_about(PID))
+
+
+class TestACloseIsOneSweep:
+    """``_cleanup_profile_dir`` asks once per retry and a close is one decision:
+    one pause and one line, however many attempts it makes."""
+
+    @staticmethod
+    def _cleanup(world, monkeypatch):
+        cleanup = TestTheCleanupSweepsPayOnePauseToo._cleanup()
+        cleanup._save_tracked_pids = lambda: None
+        monkeypatch.setattr("time.sleep", lambda _s: None)  # the retry's own 0.15 s
+        return cleanup
+
+    def test_a_close_with_one_permanently_refused_browser(self, world, monkeypatch):
+        cleanup = self._cleanup(world, monkeypatch)
+        world.table(_chrome(_denied()))
+
+        assert cleanup._cleanup_profile_dir(str(world.idle), "i1") is False
+
+        assert world.idle.is_dir() and world.untouched()
+        assert world.pauses == [PAUSE]
+        assert len(world.lines_about(PID)) == 1
+
+    def test_finalize_pays_the_same_one_pause(self, world, monkeypatch):
+        cleanup = self._cleanup(world, monkeypatch)
+        cleanup.browser_processes["i1"] = {
+            "pid": None,
+            "user_data_dir": str(world.idle),
+        }
+        world.table(_chrome(_denied()))
+
+        assert cleanup.finalize_browser_process("i1") is False
+
+        assert world.idle.is_dir() and world.untouched()
+        assert world.pauses == [PAUSE]
+        assert len(world.lines_about(PID)) == 1
