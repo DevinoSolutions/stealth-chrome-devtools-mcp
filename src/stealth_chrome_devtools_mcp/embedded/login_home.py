@@ -25,7 +25,7 @@ from __future__ import annotations
 import urllib.parse
 from typing import TYPE_CHECKING
 
-from stealth_chrome_devtools_mcp.embedded import login_form
+from stealth_chrome_devtools_mcp.embedded import login_form, login_signout
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.embedded.login_frames import (
     command_address,
@@ -92,7 +92,7 @@ async def seen(tab: Tab, hosts: list[str], url: str) -> str:
         return ""
     return (
         clean(url)
-        if login_form.has_sign_out(records, lambda link: origin_allowed(link, hosts))
+        if login_signout.has_sign_out(records, lambda link: origin_allowed(link, hosts))
         else ""
     )
 

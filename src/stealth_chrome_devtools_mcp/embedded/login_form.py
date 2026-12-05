@@ -50,14 +50,13 @@ import asyncio
 import contextlib
 import json
 import re
-import urllib.parse
 from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 from nodriver import cdp
 from nodriver.core import element as nodriver_element
 from nodriver.core.connection import ProtocolException
 
-from stealth_chrome_devtools_mcp.embedded import page_natives
+from stealth_chrome_devtools_mcp.embedded import login_signout, page_natives
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 
 if TYPE_CHECKING:
@@ -328,9 +327,19 @@ const reach = Array.from(document.querySelectorAll(
 )).filter((el) => why(el) === '').slice(0, 200);
 const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
 const textOf = (el) => clean(el.innerText || el.value);
+// A control that submits the form it belongs to (by nesting or by form=): a button of
+// type submit (the default) or an input of type submit or image. Pressing one is a
+// submit, with whatever the fields hold, never a way to a sign-in form (T-24029).
+const submitsForm = (el) => !!el.form && (
+    (el.localName === 'button' && el.type === 'submit')
+    || (el.localName === 'input' && (el.type === 'submit' || el.type === 'image'))
+);
 """
 
-#: Answers a list of ``{"index", "text", "label", "title", "href"}``; ``href`` is the
+#: Answers a list of ``{"index", "text", "label", "title", "href", "submits"}``;
+#: ``submits`` is true for a control that submits a form (never ranked, never pressed:
+#: :func:`rank_links`, :func:`link_element`; still an offer to sign in for
+#: :func:`offers_sign_in`); ``href`` is the
 #: resolved target of an anchor (an SVG ``<a>``'s too, read from its ``baseVal``; ``''``
 #: when it cannot be resolved), ``null`` for anything else, which is pressed, not
 #: followed.
@@ -354,6 +363,7 @@ LINKS_JS = (
         label: clean(el.getAttribute('aria-label')),
         title: clean(el.getAttribute('title')),
         href: target(el),
+        submits: submitsForm(el),
     }));
 })()"""
 )
@@ -367,7 +377,8 @@ def _find_link_js(record: dict[str, object]) -> str:
         "(() => {"
         + _LIB_JS
         + _REACH_JS
-        + f"const el = reach[{index}]; return el && textOf(el) === {text} ? el : null;"
+        + f"const el = reach[{index}]; "
+        + f"return el && !submitsForm(el) && textOf(el) === {text} ? el : null;"
         + "})()"
     )
 
@@ -737,13 +748,8 @@ _SIGN_IN = re.compile(
 )
 _ACCOUNT = re.compile(r"\b(account|compte|cuenta|konto|conta)\b", re.IGNORECASE)
 #: Never a way in: leaving, or signing in elsewhere (a button for another provider).
-#: Whole words: "Design Outlet" and "Catalog Outlet" hold "sign out" and "log out".
-_SIGN_OUT = (
-    r"\b(?:sign[\s-]?out|log[\s-]?out|d[ée]connexion|cerrar sesi[oó]n|abmelden)\b"
-)
-_SIGNING_OUT = re.compile(_SIGN_OUT, re.IGNORECASE)
 _NOT_A_WAY_IN = re.compile(
-    _SIGN_OUT + r"|(sign|log)[\s-]?in (with|using)|continue (with|using)|"
+    login_signout.SIGN_OUT + r"|(sign|log)[\s-]?in (with|using)|continue (with|using)|"
     r"(avec|con|mit) (google|apple|facebook|microsoft|github)",
     re.IGNORECASE,
 )
@@ -802,12 +808,12 @@ def offers_sign_in(
     page too): here a "sign in" in ANY wording, with any target, is an offer; only
     a sign-out control is not. A control counts by where it leads too, whatever
     its words say ("ログイン" -> /login), unless the page has a sign-out control
-    (:func:`has_sign_out`, given ``allowed``): a signed-in page, whose "Switch
-    Accounts" -> /ap/signin is not a way in."""
+    (``login_signout.has_sign_out``, given ``allowed``): a signed-in page, whose
+    "Switch Accounts" -> /ap/signin is not a way in."""
     rows = _rows(records)
-    signed_in = has_sign_out(records, allowed)
+    signed_in = login_signout.has_sign_out(records, allowed)
     for words, href in rows:
-        if _SIGN_IN.search(words) and not _SIGNING_OUT.search(words):
+        if _SIGN_IN.search(words) and not login_signout.SIGNING_OUT.search(words):
             return True
         if not signed_in and _HREF_SIGN_IN.search(href):
             return True
@@ -824,56 +830,6 @@ def _rows(records: list[dict[str, object]]) -> list[tuple[str, str]]:
     ]
 
 
-#: A sign-out CONTROL names itself in a few words; a sentence that mentions logging out
-#: is content (a comment, an article), whoever made it a link.
-_CONTROL_WORDS = 32
-_LOGOUT_PATH = re.compile(
-    r"/(sign[-_]?out|log[-_]?out|logoff|d[ée]connexion|signoff)(?![a-z0-9])",
-    re.IGNORECASE,
-)
-
-
-def _says_sign_out(record: dict[str, object]) -> bool:
-    """Whether the control's own words are a sign-out in a few of them."""
-    return any(
-        len(words) <= _CONTROL_WORDS and _SIGNING_OUT.search(words)
-        for words in (str(record.get(f) or "") for f in ("text", "label", "title"))
-    )
-
-
-def _signs_out(
-    record: dict[str, object], allowed: Callable[[str], bool] | None
-) -> bool:
-    href = str(record.get("href") or "")
-    parts = urllib.parse.urlsplit(href)
-    scheme = parts.scheme.lower()
-    if scheme in ("http", "https"):
-        on_logout_path = bool(_LOGOUT_PATH.search(parts.path))
-        if allowed is not None and not allowed(href):
-            # Not THIS site's way out by its words alone: its logout PATH ends the
-            # session wherever it is (the single sign-on host the site hands its
-            # sessions to), but anyone can link to /logout on any host, so the
-            # control must also SAY so in a few words.
-            return on_logout_path and _says_sign_out(record)
-        if on_logout_path:
-            return True
-    elif scheme and scheme != "javascript":  # mailto:, tel:, data: ...
-        return False
-    # A button, an empty or "#" or javascript: href, or a page of the site that is not
-    # a logout path: it is what it SAYS, in a few words.
-    return _says_sign_out(record)
-
-
-def has_sign_out(
-    records: list[dict[str, object]], allowed: Callable[[str], bool] | None = None
-) -> bool:
-    """Whether the page has a sign-out control, the mark of a signed-in page: a link or
-    a button that says so in a few words, or an anchor to a logout path. Words in a
-    longer text are content (a comment saying "log out" is not one), and an anchor
-    must lead where ``allowed`` (the login's own hosts) says, when it is given."""
-    return any(_signs_out(record, allowed) for record in records)
-
-
 def rank_links(
     records: list[dict[str, object]], allowed: Callable[[str], bool]
 ) -> list[dict[str, object]]:
@@ -881,9 +837,14 @@ def rank_links(
     document order). An anchor is kept only when its target passes ``allowed`` (the
     caller's host gate), and one whose target could not be resolved is dropped; a
     ``javascript:`` anchor has no target and is kept like a button, whose press is
-    judged by where the tab then is."""
+    judged by where the tab then is. A control that submits a form (``submits``: a
+    ``<button>`` of type submit or no type, an ``<input type=submit|image>``, in a form
+    or owned by one through ``form=``) is never one, whatever it says: pressing it
+    sends the form's fields, empty ones included (T-24029)."""
 
     def reachable(record: dict[str, object]) -> bool:
+        if record.get("submits") is True:  # pressing it submits a form, whoever's words
+            return False
         href = record.get("href")
         if href is None:
             return True

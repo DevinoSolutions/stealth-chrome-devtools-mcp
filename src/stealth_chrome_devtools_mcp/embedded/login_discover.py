@@ -15,7 +15,11 @@ never reached by a login's link, however well its text ranks, unless a person re
 it. A person's walk (``login_pin``) trusts every host of the site instead: it types
 nothing, and the hosts it reaches are the list the person is shown. A
 button is pressed through the click tool's one synthetic click, and where the tab then
-is must pass the gate before anything on that page is read.
+is must pass the gate before anything on that page is read. A control that submits a
+form is never pressed (T-24029: a "Sign in" submit button of a form of required fields
+was, and Chrome showed its "Please fill out this field" bubble): ``login_form`` marks
+it (``submits``) and neither ranks nor hands it out. Discovery never types, presses
+Enter or submits.
 
 **What it accepts as the form** (:func:`_kind`). A password field the page does not
 call ``new-password`` and that is not one of two or more (a confirmation), or a field
