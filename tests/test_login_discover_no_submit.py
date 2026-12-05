@@ -79,6 +79,30 @@ PAGES = {
     "/webforms": '<form action="/signin" method=get>'
     + "<input type=text name=q placeholder=Search>"
     + '<input id=go type=submit value="Sign In"></form>',
+    "/page-wide-newsletter": '<form action="/signin" method=get>'
+    + '<input id=go type=submit value="Sign In">'
+    + "<input type=email name=newsletter></form>",
+    # One page per clause of the rule (see the mutation table in the commit message).
+    "/required-text": '<form action="/submitted" method=post>'
+    + "<input type=text name=name required>"
+    + "<button id=go type=submit>Sign in</button></form>",
+    "/new-password": '<form action="/submitted" method=post>'
+    + "<input type=password name=pw autocomplete=new-password>"
+    + "<button id=go type=submit>Sign in</button></form>",
+    "/submit-in-label": '<form action="/submitted" method=post><label>Email '
+    + "<input id=email type=email name=email required>"
+    + '<input id=go type=submit value="Sign in"></label></form>',
+    "/bogus-type-button": WEAK + "<button id=go type=bogus>Sign in</button></form>",
+    "/anchor-in-button": WEAK
+    + '<button type=submit><a id=a href="/signin">Sign in</a></button></form>',
+    "/anchor-in-label": WEAK
+    + '<label for=s><a id=a href="/signin">Sign in</a></label>'
+    + "<input id=s type=submit value=Go></form>",
+    "/js-anchor-in-button": WEAK
+    + '<button type=submit><a id=a href="javascript:void(0)">Sign in</a></button></form>',
+    "/bogus-action": '<form action="/plain" method=post>'
+    + "<input type=password name=pw><input type=text name=u autocomplete=username>"
+    + '<button type=bogus formaction="/bogus">Sign in</button></form>',
     "/button-of-form": WEAK.replace("<form ", "<form id=f ")
     + "</form><button id=go form=f>Sign in</button>",
     "/button-in-form-with-a-link": WEAK
@@ -208,6 +232,8 @@ async def test_a_page_shaped_like_github_login_is_the_form_and_nothing_is_presse
         "/button-of-form",
         "/child-of-button",
         "/child-of-label",
+        "/submit-in-label",
+        "/bogus-type-button",
     ],
 )
 async def test_a_submit_control_is_never_pressed_to_reach_a_sign_in_form(
@@ -217,12 +243,70 @@ async def test_a_submit_control_is_never_pressed_to_reach_a_sign_in_form(
     form through ``form=``, a child of a submit button and the child of a label whose
     control is a submit input all say "Sign in" and would submit a form of a required
     email box: discovery leaves them alone, whatever their words, and ends on the
-    page it was on (the email box alone, taken only when nothing is left to follow)."""
+    page it was on (the email box alone, taken only when nothing is left to follow). A
+    submit input inside a label that wraps the email box is its own control, not the
+    label's, and an unknown ``type`` is a submit button, as the browser reads it."""
     base, found, events, submitted, pressed = await _discover(site, path, tmp_path)
     _nothing_was_submitted(events, submitted)
     assert pressed == []
     assert isinstance(found, login_discover.Found), found
     assert found.form_url == f"{base}{path}"
+
+
+@pytest.mark.parametrize("path", ["/required-text", "/new-password"])
+async def test_each_clause_of_the_rule_refuses_a_page_the_other_does_not(
+    site, tmp_path, loopback, path
+):
+    """``/required-text``: a required field that is no username and no password, so no
+    page sign-in form; only "an empty required field" refuses the submit.
+    ``/new-password``: an optional ``new-password`` field, read as a sign-up form (never
+    THE form), and no required field; only "a password field" refuses it."""
+    _base, found, events, submitted, pressed = await _discover(site, path, tmp_path)
+    _nothing_was_submitted(events, submitted)
+    assert pressed == []
+    assert isinstance(found, str), found  # nothing was found, and nothing was sent
+
+
+@pytest.mark.parametrize("path", ["/anchor-in-button", "/anchor-in-label"])
+async def test_a_link_inside_a_submit_control_is_followed_not_pressed(
+    site, tmp_path, loopback, path
+):
+    """The browser activates the link itself, not the button or label around it, so it
+    is a way on: navigated to, as any link is."""
+    base, found, events, submitted, pressed = await _discover(site, path, tmp_path)
+    _nothing_was_submitted(events, submitted)
+    assert pressed == []
+    assert isinstance(found, login_discover.Found), found
+    assert found.form_url == f"{base}/signin"
+
+
+async def test_a_page_wide_form_with_an_optional_email_box_is_pressed_as_on_main(
+    site, tmp_path, loopback
+):
+    """T-24029 review: a header "Sign In" submit and a footer newsletter box (email, not
+    required) in one form. The box does not make the form one a person fills (an empty
+    submit shows no bubble), so the submit is a way on, as before: the walk must not give
+    up on it and take the newsletter box for a sign-in form."""
+    base, found, events, _submitted, pressed = await _discover(
+        site, "/page-wide-newsletter", tmp_path
+    )
+    assert isinstance(found, login_discover.Found), found
+    assert found.form_url == f"{base}/signin?newsletter="
+    assert [e for e in events if e.startswith("invalid&")] == []
+    assert pressed == ["click&go"]
+
+
+async def test_the_form_action_counts_a_button_of_unknown_type_as_the_submit_button(
+    site, tmp_path
+):
+    """The one definition of a submit control: ``type=bogus`` is a submit button to the
+    browser, and its ``formaction`` is where Enter in a field sends the form."""
+    base = f"http://127.0.0.1:{site.server_port}"
+    async with _tab_on(f"{base}/bogus-action", tmp_path) as tab:
+        found = await login_form.find_field(tab, "password")
+        assert found is not None
+        action = await login_form.form_action(tab, "password", found[1])
+    assert action == f"{base}/bogus"
 
 
 async def test_the_link_is_followed_when_the_submit_control_is_what_ranks_first(
@@ -290,9 +374,25 @@ async def test_the_records_name_the_controls_that_submit_a_form(site, tmp_path):
         ("/menu-button-in-form", False),
         ("/button-to", False),
         ("/webforms", False),
+        ("/page-wide-newsletter", False),
+        ("/submit-in-label", True),
+        ("/bogus-type-button", True),
     ):
         async with _tab_on(f"{base}{path}", tmp_path) as tab:
             records = await login_form.link_records(tab)
         sign_in = [r for r in records if "sign in" in str(r["text"]).lower()]
         assert sign_in, (path, records)
         assert {r["submits"] for r in sign_in} == {expected}, (path, sign_in)
+
+
+@pytest.mark.parametrize("path", ["/anchor-in-button", "/js-anchor-in-button"])
+async def test_a_link_inside_a_submit_button_is_not_marked_but_the_button_is(
+    site, tmp_path, path
+):
+    """The anchor (an http link, or a ``javascript:`` one) activates itself; the button
+    around it is the submit control."""
+    base = f"http://127.0.0.1:{site.server_port}"
+    async with _tab_on(f"{base}{path}", tmp_path) as tab:
+        records = await login_form.link_records(tab)
+    marks = {r["href"] is None: r["submits"] for r in records}
+    assert marks == {True: True, False: False}, records

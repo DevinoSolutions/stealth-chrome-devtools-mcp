@@ -193,9 +193,14 @@ const isOtp = (el) => {
 };
 // Of several usable password fields the likelier real one first: one the page says
 // is the current password, then one whose form has a submit button a person can see.
-const submits = (el) => !!el.form && Array.from(el.form.querySelectorAll(
-    'button:not([type]), button[type=submit], input[type=submit], input[type=image]'
-)).some(visible);
+// THE one definition of "a control that submits its form" (the browser's own reading:
+// a button whose type is submit, which an absent or unknown type is, or an input of
+// type submit or image); the form's controls below and ``submitsForm`` all use it.
+const isSubmit = (el) => el.localName === 'button' ? el.type === 'submit'
+    : el.localName === 'input' && (el.type === 'submit' || el.type === 'image');
+const submitters = (form) => Array.from(form.querySelectorAll('button, input'))
+    .filter(isSubmit);
+const submits = (el) => !!el.form && submitters(el.form).some(visible);
 const passwords = inputs.filter((el) => el.type === 'password').sort((a, b) =>
     (says(b, 'current-password') - says(a, 'current-password'))
     || (submits(b) - submits(a)));
@@ -310,9 +315,7 @@ _CLEAR_JS = """(() => {
 #: browser. ``null`` for a field in no form (a script submits those).
 _ACTION_JS = """const form = (target) => {
     if (!target || !target.form) return null;
-    const fallback = target.form.querySelector(
-        'button:not([type]), button[type=submit], input[type=submit], input[type=image]'
-    );
+    const fallback = submitters(target.form)[0];
     return fallback && fallback.hasAttribute('formaction')
         ? fallback.formAction : target.form.action;
 };"""
@@ -327,36 +330,31 @@ const reach = Array.from(document.querySelectorAll(
 )).filter((el) => why(el) === '').slice(0, 200);
 const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
 const textOf = (el) => clean(el.innerText || el.value);
-// The control a press of ``el`` activates: the nearest enclosing button, else the
-// control a label points at, else ``el`` itself (the browser does the same).
+// The control a press of ``el`` activates: ``el`` itself when it is a form control,
+// else the nearest enclosing button, else the control a label points at, else ``el``
+// (the browser does the same: a submit input inside a label is its own control).
 const activated = (el) => {
+    if (['button', 'input', 'select', 'textarea'].includes(el.localName)) return el;
     const button = el.closest('button');
     if (button) return button;
     const label = el.closest('label');
     return (label && label.control) || el;
 };
 // A form a person is meant to fill, or that the browser would turn back: it holds a
-// password field or a username/email field (the recognisers above), or an empty
-// required one (the browser's own ``valueMissing``; ``checkValidity`` fires events).
+// password field, or an empty required one (the browser's own ``valueMissing``;
+// ``checkValidity`` fires events). An optional email box alone does not count.
 const wantsFilling = (form) => passwords.some((el) => el.form === form)
-    || usernames().some((el) => el.form === form)
     || Array.from(form.elements).some(
         (el) => el.willValidate && el.validity.valueMissing);
-// Pressing ``el`` would submit such a form (T-24029): the activated control is a button
-// of type submit (the default) or an input of type submit or image, in the form by
-// nesting or by form=. An anchor that is followed, not pressed, never does. A form
-// with nothing to fill (a button used as a link, a page-wide form holding only an
-// optional search box) is a way to the sign-in form like any other control.
+// Pressing ``el`` would submit such a form (T-24029): the activated control submits
+// (``isSubmit``), in the form by nesting or by form=. An anchor with an href activates
+// itself, never the button or label around it. A form with nothing to fill (a button
+// used as a link, a page-wide form with only optional boxes) is a way to the sign-in
+// form like any other control.
 const submitsForm = (el) => {
-    if (el.localName === 'a' && !/^javascript:/i.test(el.getAttribute('href') || '')) {
-        return false;
-    }
+    if (el.localName === 'a' && el.hasAttribute('href')) return false;
     const control = activated(el);
-    return !!control.form && wantsFilling(control.form) && (
-        (control.localName === 'button' && control.type === 'submit')
-        || (control.localName === 'input'
-            && (control.type === 'submit' || control.type === 'image'))
-    );
+    return !!control.form && isSubmit(control) && wantsFilling(control.form);
 };
 """
 
