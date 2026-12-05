@@ -41,6 +41,12 @@ are told apart: ``{"form": false}`` (the field is in no form: a script submits t
   waits for the key itself, nor a script of the allowed host acting as that host: the
   vault only protects a password from being sent to a host it does not allow, not from
   the allowed site's own code.
+* The typing itself is asked the focus half of that question before EVERY character
+  (:func:`holds_focus` after :func:`focus`, T-24632: a page that replaced the field's
+  ``focus`` method, or took the focus when it was given back, sent the characters after
+  the third to a field of another host's frame or of its own page; measured), so the
+  characters follow the field the gate judged or stop. The same instant between the read
+  and the key is open there (T-24787).
 """
 
 from __future__ import annotations
@@ -67,20 +73,30 @@ _ACTION_JS = """const form = (target) => {
 #: ``(field) => answer``, sent to the field's own world: the shared library, then ask.
 _SCRIPT = "(field) => {" + login_form.LIB_JS + _ACTION_JS + "return form(field); }"
 
+#: Whether ``field`` is the focused element of its own tree (its document, or the shadow
+#: root it is in): Enter and every key go to it. Asked of the interface.
+_HELD_JS = """
+const root = native(Node, 'getRootNode').call(field);
+const kind = native(Node, 'nodeType').call(root) === 11 ? ShadowRoot : Document;
+const held = native(Node, 'isConnected').call(field)
+    && native(kind, 'activeElement').call(root) === field;"""
+
 #: The same, and then, in the same script (after the read, so what ran in between
-#: counts), whether ``field`` is the focused element of its own tree (its document, or
-#: the shadow root it is in): Enter goes to it. Asked of the interface.
+#: counts), whether ``field`` holds the focus (:data:`_HELD_JS`).
 _FOCUS_JS = (
     "(field) => {"
     + login_form.LIB_JS
     + _ACTION_JS
     + """
-const answer = form(field);
-const root = native(Node, 'getRootNode').call(field);
-const kind = native(Node, 'nodeType').call(root) === 11 ? ShadowRoot : Document;
-answer.focused = native(kind, 'activeElement').call(root) === field;
+const answer = form(field);"""
+    + _HELD_JS
+    + """
+answer.focused = held;
 return answer; }"""
 )
+
+#: ``(field) => held``, for the question that is asked before every key.
+_ONLY_FOCUS_JS = "(field) => {" + page_natives.NATIVE_JS + _HELD_JS + "return held; }"
 
 
 class FormActionUnreadableError(Exception):
@@ -113,6 +129,19 @@ async def focus(field: Element | login_form.RemoteField) -> None:
             await field.tab.send(cdp.dom.focus(backend_node_id=field.backend_node_id))
     except (page_natives.ReadError, ProtocolException) as error:
         raise FormActionUnreadableError from error
+
+
+async def holds_focus(field: Element | login_form.RemoteField) -> bool:
+    """Whether ``field`` is connected and the focused element of its own tree, read in
+    its isolated world through the interface (:data:`_HELD_JS`): the one question
+    asked before EVERY key the login types (:func:`login_frames.type_checked`), so it
+    reads nothing else (not the form's action). Raises
+    :class:`FormActionUnreadableError` for a field that is gone, a frame with no world
+    and an answer that is not a boolean: never "focused"."""
+    answer = await _ask(field, _ONLY_FOCUS_JS)
+    if not isinstance(answer, bool):
+        raise FormActionUnreadableError
+    return answer
 
 
 def _action_of(value: object) -> str | None:

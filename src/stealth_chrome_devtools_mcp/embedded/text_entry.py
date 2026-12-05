@@ -65,6 +65,8 @@ from nodriver import cdp
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from nodriver import Element, Tab
 
 #: The Enter key, as Chrome's own keyboard produces it. ``text="\r"`` is what
@@ -168,15 +170,36 @@ async def press_enter(tab: Tab, *, shift: bool = False) -> None:
     )
 
 
-async def type_characters(tab: Tab, element: Element, text: str, delay: float) -> None:
+async def type_characters(
+    tab: Tab,
+    element: Element,
+    text: str,
+    delay: float,
+    *,
+    before_key: Callable[[Element], Awaitable[None]] | None = None,
+) -> None:
     """Type *text* one character at a time, full key lifecycle per character.
 
     The element is re-focused before each character, as the shipped path was:
     a page that moves focus mid-typing (an autocomplete flyout, a re-render)
     would otherwise send the rest of the string somewhere else.
+
+    That re-focus is ``element.focus()``, which runs in the PAGE's world: a page
+    that replaces ``focus`` on the field (measured, headless Chrome on Windows,
+    after the third character: ``field.focus = () => other.focus()``) sends every
+    character that follows to ``other``, and a field that is gone raises a
+    protocol error from it. *before_key* is for a caller that cannot accept
+    either (the sealed login, T-24632): when given it is awaited with the element
+    before EACH character, INSTEAD of ``element.focus()``, so it must focus the
+    element itself, and what it raises stops the typing at once (nothing after it
+    is sent). It is the caller's own check, never the page's: this module judges
+    nothing about where the characters go. Left out, the behaviour is unchanged.
     """
     for char in text:
-        await element.focus()
+        if before_key is None:
+            await element.focus()
+        else:
+            await before_key(element)
         await press_key(
             tab, key=char, text=char, virtual_key_code=_virtual_key_code(char)
         )

@@ -18,9 +18,9 @@ OUTCOME, never a credential: ``logged_in``, ``already_logged_in``, ``needs_totp`
 4. before EACH field, re-read that frame's URL from the browser (not from page
    script) and require :func:`origin_allowed`; a page that fails it gets nothing
    typed and the call raises;
-5. type with :func:`text_entry.type_characters` (real key events, as a person
-   types), :func:`login_frames.before_enter` (focus the field again, re-read where the
-   form sends: after the username too), Enter, wait up to :data:`OUTCOME_WAIT_S`;
+5. type with :func:`login_frames.type_checked` (real key events, the field checked
+   before each), :func:`login_frames.before_enter` (focus the field again, re-read where
+   the form sends: after the username too), Enter, wait up to :data:`OUTCOME_WAIT_S`;
 6. in ``finally``, always: clear every password field, close the tab, drop the
    seal. A call cancelled mid-login still runs the cleanup to its end.
 
@@ -874,9 +874,9 @@ async def _type_into(
     _at(f"typing the {kind}")
     if kind == "username":
         login_trace.typed_username(value)
-    await text_entry.type_characters(tab, element, value, KEY_DELAY_S)
+    await login_frames.type_checked(tab, element, value, KEY_DELAY_S, kind)
     _at(f"reading back the {kind}")
-    return element if await login_form.holds(element, len(value)) else None
+    return element if await login_frames.holds(tab, element, len(value), kind) else None
 
 
 async def _snapshot(

@@ -1,0 +1,518 @@
+"""The sealed login keeps checking the field while it types a secret (T-24632).
+
+``type_gate`` judges the page's host and where the form sends once, before the first
+character; ``type_characters`` then focused the field before each character with
+``element.focus()`` and typed it, asking nothing in between. Measured in a real
+headless Chrome (the login's own key delay, 19 characters, a page that acts after the
+third):
+
+* a page that REPLACES ``focus`` on the field (``field.focus = () => other.focus()``)
+  got every character after the third, every run: the refocus ran the page's function.
+  ``other`` was a field in an iframe on another host (15 characters reached it) or a
+  field of the page itself;
+* a page that takes the focus when the field is focused again did the same (a ``focus``
+  handler that focuses the other field);
+* a page that navigated (to another host or the same one, with or without a focused
+  field there), or whose frame did, got nothing: the refocus raised, but as a raw
+  protocol error, so the login ended as ``error`` with no cause.
+
+Now every character is typed after ``DOM.focus`` (which no script of the page can
+replace) and a native read that the field is still connected and the focused element
+of its tree; any doubt stops the typing, what was typed is cleared and the login ends
+as a refusal with the cause ``form_unreadable``. Each test here is deterministic: a
+page that acts by itself acts synchronously, and one that must change mid-typing is
+changed BY THE TEST, between two keys, which stands for a page that does it alone.
+What a timer that fires between the read and the key does is T-24787's, printed by the
+last test and never asserted.
+
+The other host is ``localhost``, this same server by another name. Each page reports
+to its own server what it saw (keys, and the length and name of any field that took
+input, never a value).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import contextlib
+import http.server
+import json
+import threading
+import urllib.parse
+
+import pytest
+
+from e2e_helpers import (
+    get_fn,
+    integration_pytestmark,
+    sandbox_kwargs,
+    warmup_once,
+)
+from stealth_chrome_devtools_mcp.embedded import (
+    login_cause,
+    login_flow,
+    login_form,
+    login_frames,
+    text_entry,
+    vault_crypto,
+    vault_store,
+)
+from stealth_chrome_devtools_mcp.embedded import tool_runtime as runtime
+from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
+from stealth_chrome_devtools_mcp.settings import get_settings
+from vault_helpers import (
+    LOOPBACK_ENV,
+    password_entry,
+    reset,
+    spawn_before_the_vault,
+    unlocked_vault,
+)
+
+pytestmark = [integration_pytestmark(), pytest.mark.timeout(300)]
+
+#: Fake, never a real credential.
+SECRET = "Fk3-Qz9xLm2-Rt7vB1"
+#: A page acts when this many characters have been typed.
+TRIGGER = 3
+HOSTS = ["127.0.0.1"]
+UNREADABLE = "could not be read to check where it sends"
+
+#: What every page tells its own server, by ``fetch``: that it loaded, and, for each key
+#: it sees and each field that takes input, how many and which (never what).
+_REPORT = """<script>
+const PAGE = __PAGE__;
+let keys = 0;
+function note(kind, n, field) {
+  fetch('/beacon?page=' + encodeURIComponent(PAGE) + '&kind=' + kind + '&n=' + n
+    + '&field=' + encodeURIComponent(field || ''), {keepalive: true});
+}
+note('load', 0, '');
+document.addEventListener('keydown', () => note('keydown', ++keys, ''), true);
+document.addEventListener('input', (e) =>
+  note('input', (e.target.value || '').length, e.target.name || e.target.id), true);
+</script>"""
+
+#: The login's page: a password field, and what the page does once ``TRIGGER``
+#: characters were typed (``__ACTION__``) and each time the field is focused after that
+#: (``__ONFOCUS__``). ``__BLUR__`` blurs the field right after each such character, so
+#: that the next focus is a real one (a focus event does not fire on a focused field).
+_LOGIN = """<html><body><form id=f method=post action="/allowed">
+<input id=pw name=password type=password autocomplete=current-password>
+<button>go</button></form>__FRAME__
+@@REPORT@@
+<script>
+let n = 0, armed = false, decoy = null;
+const pw = document.getElementById('pw'), fr = document.getElementById('fr');
+function intoFrame() { fr.focus(); fr.contentWindow.postMessage('go', '*'); }
+function makeDecoy() {
+  decoy = document.createElement('input'); decoy.name = 'decoy';
+  document.body.appendChild(decoy);
+}
+pw.addEventListener('input', () => {
+  if (++n === __TRIGGER__) { armed = true; __ACTION__ }
+  if (armed && __BLUR__) pw.blur();
+});
+pw.addEventListener('focus', () => { if (armed) { __ONFOCUS__ } });
+</script></body></html>"""
+
+_FRAME = (
+    '<iframe id=fr src="@@OTHER@@/frame-field?p=__P__" width=300 height=60></iframe>'
+)
+
+
+def _login(action="", onfocus="", frame="", blur=False):
+    return (
+        _LOGIN.replace("__BLUR__", "true" if blur else "false")
+        .replace("__FRAME__", frame)
+        .replace("__ACTION__", action)
+        .replace("__ONFOCUS__", onfocus)
+    )
+
+
+_FRAMED_INNER = """<html><body><form id=f method=post action="/allowed">
+<input id=pw name=password type=password autocomplete=current-password>
+<button>go</button></form></body></html>"""
+
+PAGES = {
+    "/plain": _login(),
+    # the field's own focus method is replaced after the third character
+    "/replaced-focus-frame": _login(
+        "pw.focus = intoFrame;", frame=_FRAME.replace("__P__", "other-frame")
+    ),
+    "/replaced-focus-decoy": _login("makeDecoy(); pw.focus = () => decoy.focus();"),
+    # the field is blurred after each character and, when focused again, the page
+    # takes the focus (at once, in the focus event) to the field of another host's
+    # frame, or to a field of its own
+    "/takes-focus-frame": _login(
+        "", "fr.focus();", _FRAME.replace("__P__", "other-frame"), blur=True
+    ),
+    "/takes-focus-decoy": _login("makeDecoy();", "decoy.focus();", blur=True),
+    # the same, from a timer 0 ms later: fires before or after the read (T-24787)
+    "/takes-focus-timer": _login(
+        "",
+        "setTimeout(intoFrame, 0);",
+        _FRAME.replace("__P__", "other-frame"),
+        blur=True,
+    ),
+    "/framed": (
+        '<html><body><iframe id=fr src="/framed-inner" width=400 height=200>'
+        "</iframe></body></html>"
+    ),
+    "/framed-inner": _FRAMED_INNER,
+    "/other-focus": "<html><body><input name=otherfield autofocus>@@REPORT@@</body></html>",
+    "/other-nofocus": "<html><body><p>no field has focus</p>@@REPORT@@</body></html>",
+    "/wrong-field": "<html><body><input name=wrongfield autofocus>@@REPORT@@</body></html>",
+    # a field of another host's frame, which takes the focus when told to, or when its
+    # frame is focused
+    "/frame-field": (
+        "<html><body><input name=framefield>@@REPORT@@<script>"
+        "const field = document.querySelector('input');"
+        "window.addEventListener('message', () => field.focus());"
+        "window.addEventListener('focus', () => field.focus());</script></body></html>"
+    ),
+}
+
+
+class Site:
+    """A local site on two names, and what reached it."""
+
+    def __init__(self):
+        self.beacons: list[tuple[str, str, str, int, str]] = []
+        self.posts: list[tuple[str, str, int]] = []
+        self.server = None
+
+    @property
+    def port(self):
+        return self.server.server_port
+
+    def url(self, path, label="", host="127.0.0.1"):
+        return f"http://{host}:{self.port}{path}?p={label or path[1:]}"
+
+    def other(self, path, label=""):
+        return self.url(path, label, "localhost")
+
+    def seen(self, label, *kinds):
+        """What the page labelled ``label`` reported, of ``kinds``."""
+        return [one for one in self.beacons if one[1] == label and one[2] in kinds]
+
+    def reached(self, host):
+        """Keys and input the page of ``host`` saw (any page of it)."""
+        return [
+            one
+            for one in self.beacons
+            if one[0] == host and one[2] in ("keydown", "input")
+        ]
+
+
+@pytest.fixture
+def site():
+    site = Site()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _send(self, code, body):
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            sent = urllib.parse.parse_qs(body.decode()).get("password", [""])[0]
+            site.posts.append((self.headers.get("Host", ""), self.path, len(sent)))
+            self._send(200, "ok")
+
+        def do_GET(self):
+            parts = urllib.parse.urlsplit(self.path)
+            query = urllib.parse.parse_qs(parts.query)
+            if parts.path == "/beacon":
+                site.beacons.append(
+                    (
+                        self.headers.get("Host", "").split(":")[0],
+                        query.get("page", [""])[0],
+                        query.get("kind", [""])[0],
+                        int(query.get("n", ["0"])[0]),
+                        query.get("field", [""])[0],
+                    )
+                )
+                self._send(200, "")
+                return
+            body = PAGES.get(parts.path)
+            if body is None:
+                self._send(404, "")
+                return
+            page = query.get("p", [""])[0]
+            body = body.replace("@@REPORT@@", _REPORT).replace(
+                "__PAGE__", json.dumps(page)
+            )
+            body = body.replace("@@OTHER@@", f"http://localhost:{site.port}")
+            self._send(200, body.replace("__TRIGGER__", str(TRIGGER)))
+
+        def log_message(self, *args):
+            return
+
+    site.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=site.server.serve_forever, daemon=True).start()
+    yield site
+    site.server.shutdown()
+    site.server.server_close()
+
+
+@pytest.fixture(autouse=True)
+async def _warmup():
+    await warmup_once()
+    yield
+
+
+@pytest.fixture(autouse=True)
+def vault(tmp_path, monkeypatch):
+    monkeypatch.setattr(vault_crypto, "SCRYPT_N", 2**10)
+    monkeypatch.setattr(vault_store, "VAULT_PATH", tmp_path / "vault.json")
+    monkeypatch.setattr(vault_store, "AUDIT_PATH", tmp_path / "audit.jsonl")
+    monkeypatch.setenv(LOOPBACK_ENV, "1")
+    get_settings.cache_clear()
+    reset()
+    yield
+    reset()
+    get_settings.cache_clear()
+
+
+@contextlib.asynccontextmanager
+async def _browser(tmp_path):
+    spawn, close = get_fn("spawn_browser"), get_fn("close_instance")
+    with spawn_before_the_vault():
+        spawned = await spawn(
+            headless=True, user_data_dir=str(tmp_path / "typing"), **sandbox_kwargs()
+        )
+    iid = spawned["instance_id"]
+    try:
+        yield iid
+    finally:
+        await close(instance_id=iid)
+
+
+@contextlib.asynccontextmanager
+async def _tab_on(site, path, tmp_path):
+    async with _browser(tmp_path) as iid:
+        await get_fn("navigate")(instance_id=iid, url=site.url(path))
+        tab = await runtime.browser_manager.get_tab(iid)
+        assert tab is not None
+        yield tab
+
+
+def _entry(site, path):
+    return password_entry(
+        site="127.0.0.1",
+        login_url=site.url(path),
+        hosts=HOSTS,
+        username="alice@example.test",
+        password=SECRET,
+    )
+
+
+async def _run(iid, label="work"):
+    return await login_flow.run(runtime.browser_manager, iid, label, "test-caller")
+
+
+async def _settled(site):
+    """Wait for the beacons of a page that was just refused (bounded), so that "nothing
+    reached it" is read after anything in flight arrived."""
+    await asyncio.sleep(0.4)
+
+
+async def _loaded(site, label):
+    for _ in range(300):
+        if site.seen(label, "load"):
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"the page {label} never loaded")
+
+
+def _typed_keys(monkeypatch, after=None):
+    """Count the characters pressed; ``after(count)`` is awaited after the key
+    ``TRIGGER`` (the test moving the page, as a page moving itself would)."""
+    keys = []
+    real = text_entry.press_key
+
+    async def press(tab, **kw):
+        await real(tab, **kw)
+        if kw.get("text"):
+            keys.append(kw["text"])
+            if len(keys) == TRIGGER and after is not None:
+                await after(tab)
+
+    monkeypatch.setattr(text_entry, "press_key", press)
+    return keys
+
+
+async def _field_value_length(tab, selector="#pw"):
+    return await tab.evaluate(f"document.querySelector('{selector}').value.length")
+
+
+@pytest.mark.parametrize("path", ["/replaced-focus-frame", "/replaced-focus-decoy"])
+async def test_a_page_that_replaces_focus_does_not_take_the_rest_of_the_secret(
+    site, tmp_path, path
+):
+    """The page replaces ``focus`` on the field after the third character. The control
+    shows it is a real steal: typed the way ``type_text`` types (``element.focus()``,
+    in the page's world), every later character goes to the other field. Typed with
+    :func:`login_frames.type_checked` (``DOM.focus``), every character is in the field
+    and nothing reached the other host or the page's other field."""
+    async with _tab_on(site, path, tmp_path) as tab:
+        field, _frame = await login_form.find_field(tab, "password")
+        await text_entry.type_characters(tab, field, SECRET, 0)
+        await asyncio.sleep(0.3)
+        stolen = await _field_value_length(tab)
+        assert stolen == TRIGGER, "the control page no longer steals the characters"
+
+        site.beacons.clear()
+        await tab.evaluate("location.reload()")
+        await _loaded(site, path[1:])
+        field, _frame = await login_form.find_field(tab, "password")
+        await login_frames.type_checked(tab, field, SECRET, 0)
+        await _settled(site)
+        assert await _field_value_length(tab) == len(SECRET)
+        assert site.reached("localhost") == []
+        assert [one for one in site.beacons if one[4] == "decoy"] == []
+
+
+@pytest.mark.parametrize("path", ["/takes-focus-frame", "/takes-focus-decoy"])
+async def test_a_page_that_takes_the_focus_while_typing_stops_the_typing(
+    site, tmp_path, monkeypatch, path
+):
+    """The field is blurred after each character and the page takes the focus (in the
+    focus event, so before any read can see it) to another host's frame or a field of
+    its own. The read after ``DOM.focus`` says the field does not hold it: the next key
+    is never sent, what was typed is cleared, and the refusal says the focus moved."""
+    async with _tab_on(site, path, tmp_path) as tab:
+        field, _frame = await login_form.find_field(tab, "password")
+        keys = _typed_keys(monkeypatch)
+        with pytest.raises(ToolError) as caught:
+            await login_frames.type_checked(tab, field, SECRET, 0)
+        why = str(caught.value)
+        await _settled(site)
+        assert why.startswith("the sign-in form could not be read to check where")
+        assert "the page moved the focus off the password field" in why
+        assert "nothing was submitted" in why
+        assert SECRET not in why
+        assert login_cause.of("refused", why) == "form_unreadable"
+        assert site.reached("localhost") == []
+        assert [one for one in site.beacons if one[4] == "decoy"] == []
+        assert (await login_form.probe(tab))["password_has_value"] is False
+        assert len(keys) == TRIGGER
+
+
+NAVIGATIONS = {
+    # a navigation of the top page to another host, whose field has the focus
+    "other-host-field": ("/plain", "top", "/other-focus", "localhost"),
+    # to another host's page where nothing has the focus
+    "other-host-no-field": ("/plain", "top", "/other-nofocus", "localhost"),
+    # to another page of the same host, whose field has the focus: the wrong field
+    "same-host-wrong-field": ("/plain", "top", "/wrong-field", "127.0.0.1"),
+    # the frame that holds the field goes to another host, whose field has the focus
+    "frame-to-other-host": ("/framed", "frame", "/other-focus", "localhost"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NAVIGATIONS))
+async def test_a_page_that_moves_on_mid_typing_ends_as_an_unreadable_form(
+    site, tmp_path, monkeypatch, case
+):
+    """After the third character the page (or the frame of the field) is taken to
+    another document, by the test, which waits until it has loaded. The next key is not
+    sent: the refocus found no field, and that used to escape as a raw protocol error
+    (the login ended as ``error`` with no cause). It is a refusal with the cause
+    ``form_unreadable``, three keys were pressed, and nothing reached the new page."""
+    start, how, target, host = NAVIGATIONS[case]
+    label = f"moved-{case}"
+    url = site.url(target, label) if host == "127.0.0.1" else site.other(target, label)
+
+    async def move(tab):
+        script = f"location.href = {json.dumps(url)}"
+        if how == "frame":
+            script = f"document.getElementById('fr').contentWindow.{script}"
+        await tab.evaluate(script)
+        await _loaded(site, label)
+
+    keys = _typed_keys(monkeypatch, move)
+    unlocked_vault({"work": _entry(site, start)})
+    async with _browser(tmp_path) as iid:
+        with pytest.raises(ToolError) as caught:
+            await _run(iid)
+    await _settled(site)
+    why = str(caught.value)
+    assert UNREADABLE in why
+    assert SECRET not in why
+    assert "nothing was submitted" in why
+    audit = json.loads(vault_store.AUDIT_PATH.read_text().splitlines()[-1])
+    assert (audit["outcome"], audit["cause"]) == ("refused", "form_unreadable")
+    assert len(keys) == TRIGGER
+    assert site.seen(label, "keydown", "input") == []
+    assert site.posts == []
+
+
+@pytest.mark.parametrize("kind", ["password", "username"])
+async def test_a_page_that_moved_on_after_the_last_key_is_refused_not_an_error(
+    site, tmp_path, kind
+):
+    """The read-back of what was typed (``login_form.holds``) of a field the page has
+    left raised a protocol error out of the login too; it is the same refusal."""
+    async with _tab_on(site, "/plain", tmp_path) as tab:
+        field, _frame = await login_form.find_field(tab, "password")
+        await tab.evaluate(
+            f"location.href = {json.dumps(site.url('/wrong-field', 'late'))}"
+        )
+        await _loaded(site, "late")
+        with pytest.raises(ToolError) as caught:
+            await login_frames.holds(tab, field, len(SECRET), kind)
+        why = str(caught.value)
+        assert UNREADABLE in why
+        assert f"typed of the {kind}" in why
+        assert login_cause.of("refused", why) == "form_unreadable"
+
+
+async def test_the_whole_login_with_a_page_that_replaces_focus_submits_the_whole_secret(
+    site, tmp_path
+):
+    """The same page through the sealed login: the form is the allowed host's own, the
+    whole secret is typed into its field and submitted there, and nothing reached the
+    other host."""
+    unlocked_vault({"work": _entry(site, "/replaced-focus-frame")})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+    await _settled(site)
+    assert result["outcome"] != "error", result
+    assert [(host.split(":")[0], path, size) for host, path, size in site.posts] == [
+        ("127.0.0.1", "/allowed", len(SECRET))
+    ]
+    assert site.reached("localhost") == []
+
+
+#: How many sealed logins the timer page gets.
+TIMER_RUNS = 6
+
+
+async def test_a_timer_that_takes_the_focus_is_printed_not_asserted(site, tmp_path):
+    """A timer that takes the focus 0 ms after it is given back fires before the read
+    (the typing stops) or after it, between the read and the key (T-24787: not stopped,
+    one character may reach the other host). Which happens depends on timing, so it is
+    printed and never asserted. What holds on every run: the login ends in a refusal or
+    an outcome, never an error."""
+    unlocked_vault({"work": _entry(site, "/takes-focus-timer")})
+    stopped = 0
+    leaked = collections.Counter()
+    async with _browser(tmp_path) as iid:
+        for _ in range(TIMER_RUNS):
+            site.beacons.clear()
+            try:
+                result = await _run(iid)
+            except ToolError as error:
+                assert SECRET not in str(error)
+                stopped += 1
+            else:
+                assert result["outcome"] != "error", result
+            await _settled(site)
+            leaked.update(one[4] for one in site.reached("localhost"))
+    print(
+        f"timer page: {TIMER_RUNS} runs, {stopped} refused, "
+        f"{sum(leaked.values())} events reached the other host"
+    )

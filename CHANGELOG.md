@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### The sealed login keeps checking the field while it types the secret (T-24632)
+
+`type_gate` judged the page once, before the first character, and the typing then focused the field with `element.focus()` before each character and asked nothing else. Measured in a real headless Chrome on Windows, on one machine (the login's own 30 ms key delay, an 18-character fake password, a page that acts after the third character, 6 sealed logins per page, a local server on `127.0.0.1` and `localhost` that records what each page saw):
+
+- **A page that replaced the field's `focus` method got the rest of the secret.** After the third character `field.focus = () => other.focus()`: all 15 characters after it reached `other`, in 6 of 6 logins, whether `other` was a field in an iframe on another host or a field of the page itself. The login ended `needs_user` / `typing_failed`, after the characters had gone. The refocus was nodriver's `element.focus()`, which runs in the page's world.
+- **A page that took the focus when it was given back did the same.** With the field blurred after each character and a `focus` handler that moves the focus to an iframe field on another host, 15 characters reached it in 5 of 6 logins; with a timer 0 ms later, in 3 of 6; to a field of the page itself by timer, 4 characters in 3 of 6.
+- **A page that moved on sent nothing, and the login ended as an error.** A navigation of the page to another host (with or without a focused field there), to another page of the same host with a focused field, or of the field's own frame to another host: in 24 of 24 logins no character reached the new page (the refocus raised), but the raise was a raw protocol error, so the login ended as `error`, with no cause and no next step.
+
+Now every character is typed after `DOM.focus` (the browser's own command, which no script of the page can replace) and a native read that the field is still connected and the focused element of its tree. Any doubt (a field that is gone, a read that fails, a focus the page took) stops the typing before the next key, clears what was typed (every password field, or the username field) and ends the login as a refusal with the cause `form_unreadable` and the next step `stealthy login try LABEL --watch`: `the sign-in form could not be read to check where it sends what is typed, so what had been typed of the password was cleared where the page still held it, and nothing was submitted; try again, or watch it` (a focus the page took says `the page moved the focus off the password field` instead). The read-back of what was typed ends the same way for a field the page left. With the same pages: the replaced `focus` types the whole password into its own field in 6 of 6 logins and nothing reaches the other field; the page that takes the focus in its focus event stops after 3 characters in 6 of 6; the 24 navigations end `refused` / `form_unreadable` in 24 of 24, with the same 3 characters typed (the others never sent); the timer pages sent nothing to the other host or field in 12 logins, though a timer that fires between the check and the key is not stopped.
+
+- **Cost.** One more native read per character: 3.1 to 4.3 ms per character with no delay (a 60-character field, median of 5), and no change at the login's 30 ms delay (45.9 and 45.7 ms per character, timer granularity).
+- **What it does not stop.** A page timer that fires between the check and the key (the same limit as before Enter, T-24787), and a script of the allowed host, which can read the field anyway. The host is not read again per character: the field is the node the gate judged, in the document it was found in, so a document that changed leaves the node unreachable and the read fails.
+- **Unchanged.** `type_text` and `paste_text` still focus with `element.focus()`: `text_entry.type_characters` takes an optional `before_key` that only the login passes.
+
 ## 2.1.74
 
 ### The closed-pipe test hung on Windows Python 3.13.18 because the test never drained its child's stderr (T-24808)
