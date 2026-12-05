@@ -42,6 +42,9 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from nodriver import Tab
+    from nodriver.core.element import Element
+
+    Field = Element | login_form.RemoteField
 
     UrlIn = Callable[[Tab, cdp.page.FrameTree, str | None], Awaitable[str]]
 
@@ -216,15 +219,47 @@ async def framed_elsewhere(
     )
 
 
-async def type_gate(tab: Tab, gate: Gate, kind: str, frame_id: str | None) -> str:
-    """The three checks before a ``kind`` field is typed into, each read from the
-    browser (never from page script): the field's own frame is on a login host, the TOP
-    frame is too (a login host's page framed inside another site is not typed into),
-    and the form around the field submits to a login host (a destination that cannot
-    be read is refused, never read as "no form").
+#: What a refusal before typing begins with; the clause after it says which check
+#: failed.
+ORIGIN_REFUSAL = (
+    "the page is not on a host this login may be used on; nothing was typed"
+)
+#: The same before Enter, when the password is already typed: it is cleared, not sent.
+_ORIGIN_REFUSAL_AT_ENTER = (
+    "the page is not on a host this login may be used on; the password was cleared "
+    "and nothing was submitted"
+)
+_UNREADABLE = (
+    "the sign-in form could not be read to check where it sends the password, so {did}"
+    "; try again, or watch it"
+)
 
-    ``""`` when all pass; otherwise a clause for the refusal that says which check
-    failed, on which host, and the command that would allow it when one would."""
+
+async def _action_refusal(gate: Gate, field: Field, head: str, did: str) -> str:
+    """``""`` when the form around ``field`` sends to a login host or to none, else the
+    refusal: ``head`` and the clause for a host that is not one, or, for an action that
+    cannot be read (never taken for "no form"), a sentence of its own (``did`` says
+    what was and was not done)."""
+    try:
+        action = await login_form_action.form_action(field)
+    except login_form_action.FormActionUnreadableError:
+        login_trace.note(gate=f"{did}: the form's action could not be read")
+        return _UNREADABLE.format(did=did)
+    if action is not None and not gate.allowed(action, gate.hosts):
+        return head + _refused(gate, "the form's action", action)
+    return ""
+
+
+async def type_gate(tab: Tab, gate: Gate, field: Field, frame_id: str | None) -> str:
+    """The three checks before ``field`` (the one :func:`login_form.find_field`
+    returned, the very element typed into) is typed into, each read from the browser
+    (never from page script): the field's own frame is on a login host, the TOP frame is
+    too (a login host's page framed inside another site is not typed into), and the
+    form around the field submits to a login host (a destination that cannot be read is
+    refused, never read as "no form").
+
+    ``""`` when all pass; otherwise the whole refusal: which check failed, on which
+    host, and the command that would allow it when one would."""
     tree = await tab.send(cdp.page.get_frame_tree())
     top_url = await gate.url_in(tab, tree, None)
     gate.land(gate.hosts, top_url)
@@ -232,19 +267,33 @@ async def type_gate(tab: Tab, gate: Gate, kind: str, frame_id: str | None) -> st
     checks = [("the form's frame", frame_url), ("the page around it", top_url)]
     for what, url in checks:
         if not gate.allowed(url, gate.hosts):
-            return _refused(gate, what, url)
-    try:
-        action = await login_form_action.form_action(tab, kind, frame_id)
-    except login_form_action.FormActionUnreadableError:
-        login_trace.note(gate="not typed: the form's action could not be read")
-        return ": the form's action could not be read, so where it sends is unknown"
-    if action is not None and not gate.allowed(action, gate.hosts):
-        return _refused(gate, "the form's action", action)
+            return ORIGIN_REFUSAL + _refused(gate, what, url)
+    if why := await _action_refusal(gate, field, ORIGIN_REFUSAL, "nothing was typed"):
+        return why
     login_trace.note(
         gate="typing allowed",
         hosts={"page": _shown(_host(top_url)), "form": _shown(_host(frame_url))},
     )
     return ""
+
+
+async def before_enter(tab: Tab, gate: Gate, field: Field) -> str:
+    """The form-action check again, on the same ``field``, right before Enter submits
+    what was typed in it: ``""`` when it still sends to a login host, else the refusal,
+    after every password field was cleared (:func:`login_form.clear_passwords`).
+
+    It closes the window between the typing and the key (a script that adds a default
+    button on the first ``input``). It does not stop a page that changes the form after
+    this read, or a script of an allowed host, which can read the field anyway."""
+    why = await _action_refusal(
+        gate,
+        field,
+        _ORIGIN_REFUSAL_AT_ENTER,
+        "the password was cleared and nothing was submitted",
+    )
+    if why:
+        await login_form.clear_passwords(tab)
+    return why
 
 
 def _refused(gate: Gate, what: str, url: str) -> str:

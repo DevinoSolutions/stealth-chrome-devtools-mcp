@@ -1,7 +1,7 @@
 """The form-action check names the control Enter really uses (T-24770).
 
 The sealed login types a password and presses Enter, and before that asks
-``login_form.form_action`` where the form will send it. The browser's implicit
+``login_form_action.form_action`` where the form will send it. The browser's implicit
 submission clicks the form's DEFAULT BUTTON: the first submit control, in tree order,
 whose form OWNER is that form (nested in it, or tied to it by ``form=``). The check
 read the controls NESTED in the form instead, so a button outside the form and tied to
@@ -365,7 +365,7 @@ async def _enter(site, iid, path):
     said = "(no password field found)"
     if found is not None:
         try:
-            said = await login_form_action.form_action(tab, "password", found[1])
+            said = await login_form_action.form_action(found[0])
         except login_form_action.FormActionUnreadableError:
             said = "(unreadable)"
     site.requests.clear()

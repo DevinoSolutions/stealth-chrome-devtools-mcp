@@ -211,6 +211,13 @@ PAGES = {
       <input name=getBoundingClientRect>
       <input id=u type=email autocomplete=username>
       <input id=pw type=password autocomplete=current-password></form>""",
+    # an alert that is a FORM, with fields named like the members the script reads off
+    # it (T-24770): the read threw and the whole probe said "nothing here"
+    "/alert-form-members-shadowed": """<form role=alert>Wrong password<input
+      name=getClientRects><input name=getAttribute><input name=getBoundingClientRect>
+      <input name=innerText><input name=contains></form>
+      <form><input id=u type=email autocomplete=username>
+      <input id=pw type=password autocomplete=current-password></form>""",
     "/opacity-link": """<a id=ghost href="/signin" style="opacity:0">Sign in</a>
       <a id=seen href="/other">Cart</a>""",
     "/hostile": """<script>
@@ -386,7 +393,7 @@ async def test_form_action_is_where_the_form_submits_resolved(
         for kind in ("username", "password"):
             found = await login_form.find_field(tab, kind)
             assert found is not None
-            action = await login_form_action.form_action(tab, kind, found[1])
+            action = await login_form_action.form_action(found[0])
             assert action == (None if expected is None else _resolve(site, expected))
 
 
@@ -684,6 +691,22 @@ async def test_a_form_whose_members_a_field_shadows_is_still_read_and_never_hang
             user, _ = await login_form.find_field(tab, "username")
         assert await _read(password, "(e) => e.id") == "pw"
         assert await _read(user, "(e) => e.id") == "u"
+
+
+async def test_an_alert_that_is_a_form_with_shadowing_fields_does_not_blind_the_probe(
+    site, tmp_path
+):
+    """T-24770: ``errors()`` read ``getClientRects``, ``getAttribute`` and ``innerText``
+    off a ``[role=alert]`` element, which can be a form whose fields are named like
+    them: the script threw and ``probe`` answered all-false, as if no sign-in form was
+    there. They are read through the interface now, and the alert's text still counts."""
+    async with _tab_on(site, "/alert-form-members-shadowed", tmp_path) as tab:
+        answer = await login_form.probe(tab)
+        text = await login_form.error_text(tab)
+    assert answer["username"] is True
+    assert answer["password"] is True
+    assert answer["error"] is True
+    assert text == "Wrong password"
 
 
 async def test_a_link_the_page_hides_is_not_one_to_follow(site, tmp_path):
