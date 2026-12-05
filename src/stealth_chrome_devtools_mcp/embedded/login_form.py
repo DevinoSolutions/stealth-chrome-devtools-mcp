@@ -198,8 +198,13 @@ const isOtp = (el) => {
 // type submit or image); the form's controls below and ``submitsForm`` all use it.
 const isSubmit = (el) => el.localName === 'button' ? el.type === 'submit'
     : el.localName === 'input' && (el.type === 'submit' || el.type === 'image');
-const submitters = (form) => Array.from(form.querySelectorAll('button, input'))
-    .filter(isSubmit);
+// The submit controls a form OWNS, in tree order (the first is the default button
+// implicit submission clicks, so what Enter submits and where): a control's ``form``
+// is its owner, whether it is nested in the form or tied to it by ``form=``, and is
+// the OTHER form (or none) for a nested control that names one. ``form.elements``
+// would leave out an ``<input type=image>``.
+const submitters = (form) => Array.from(document.querySelectorAll('button, input'))
+    .filter((el) => el.form === form && isSubmit(el));
 const submits = (el) => !!el.form && submitters(el.form).some(visible);
 const passwords = inputs.filter((el) => el.type === 'password').sort((a, b) =>
     (says(b, 'current-password') - says(a, 'current-password'))
@@ -310,9 +315,12 @@ _CLEAR_JS = """(() => {
 
 
 #: Where the form around a field would send what is typed in it: the default
-#: button's ``formaction`` when it has one (implicit submission uses that button),
-#: else the form's own ``action``, both RESOLVED against the document by the
-#: browser. ``null`` for a field in no form (a script submits those).
+#: button's ``formaction`` when it has one (implicit submission, which is what Enter
+#: does, clicks that button: the first submit control the form OWNS in tree order,
+#: nested in it or tied to it by ``form=``; a disabled one included, since a page
+#: that enables it would send there), else the form's own ``action``, both RESOLVED
+#: against the document by the browser. ``null`` for a field in no form (a script
+#: submits those).
 _ACTION_JS = """const form = (target) => {
     if (!target || !target.form) return null;
     const fallback = submitters(target.form)[0];
