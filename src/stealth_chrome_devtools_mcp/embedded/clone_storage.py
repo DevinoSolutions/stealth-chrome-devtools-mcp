@@ -114,7 +114,9 @@ def _profile_may_be_held(profile_dir: Path) -> bool:
     """What every DELETING path asks: held, or an unreadable browser process (an
     elevated or other user's Chrome) leaves the holder unruled out (T-5968)."""
     return _profile_has_running_browser(profile_dir) or bool(
-        browser_cmdline.unreadable_browsers(process_cleanup._is_browser_process_name)
+        browser_cmdline.unreadable_browsers(
+            process_cleanup._is_browser_process_name, profile_dir
+        )
     )
 
 
@@ -200,20 +202,23 @@ def _enforce_clone_storage_cap_in(
     """
     clone_trash.purge_expired(clone_root, clone_trash.retention_seconds())
     removed = 0
-    for entry in _idle_autoclones_over_cap(clone_root, cap_bytes):
-        if _clone_dir_is_protected(entry):
-            # Protection acquired between selection and eviction (a spawn started
-            # mid-sweep) — respect it rather than evict a now-in-flight clone.
-            continue
-        size = profile_copy.dir_size_bytes(entry)
-        clone_trash.trash(entry, clone_root, _profile_may_be_held)
-        if not entry.exists():
-            removed += 1
-            debug_logger.log_info(
-                "server",
-                "clone_cap_sweep",
-                f"evicted auto-clone {entry.name} ({size} bytes) to trash reason={reason}",
-            )
+    with browser_cmdline.sweep():
+        for entry in _idle_autoclones_over_cap(clone_root, cap_bytes):
+            if _clone_dir_is_protected(entry):
+                # Protection acquired between selection and eviction (a spawn
+                # started mid-sweep) — respect it rather than evict a now-in-flight
+                # clone.
+                continue
+            size = profile_copy.dir_size_bytes(entry)
+            clone_trash.trash(entry, clone_root, _profile_may_be_held)
+            if not entry.exists():
+                removed += 1
+                debug_logger.log_info(
+                    "server",
+                    "clone_cap_sweep",
+                    f"evicted auto-clone {entry.name} ({size} bytes) to trash "
+                    f"reason={reason}",
+                )
     return removed
 
 
@@ -315,13 +320,14 @@ def run_storage_sweep(
     *deferred* clone deletions (only entries whose browser is already gone).
     """
     try:
-        clone_stale.reap(
-            clone_root,
-            _clone_dir_is_protected,
-            _profile_may_be_held,
-            _spared(),
-        )
-        _enforce_clone_storage_cap_in(clone_root, clone_cap, reason)
+        with browser_cmdline.sweep():  # one pause and one line per pid, for both
+            clone_stale.reap(
+                clone_root,
+                _clone_dir_is_protected,
+                _profile_may_be_held,
+                _spared(),
+            )
+            _enforce_clone_storage_cap_in(clone_root, clone_cap, reason)
         _enforce_named_profile_trim_in(clone_root, session_cap, reason)
         process_cleanup.cleanup_deferred_profiles()
     except Exception as error:

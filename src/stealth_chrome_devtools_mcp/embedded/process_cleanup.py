@@ -410,9 +410,12 @@ class ProcessCleanup:
                 success = False
         return success
 
-    def _browsers_unreadable(self, _profile: Path) -> bool:
-        """An unreadable browser process leaves any holder unruled out (T-5968)."""
-        return bool(browser_cmdline.unreadable_browsers(self._is_browser_process_name))
+    def _browsers_unreadable(self, profile: Path) -> bool:
+        """An unreadable browser process leaves any holder unruled out (T-5968),
+        unless a second read shows it gone or on another profile (T-24672)."""
+        return bool(
+            browser_cmdline.unreadable_browsers(self._is_browser_process_name, profile)
+        )
 
     def _profile_claimed_by_live_instance(self, normalized: str, skip_id: str) -> bool:
         """True when a tracked instance OTHER than *skip_id* holds *normalized*
@@ -557,30 +560,31 @@ class ProcessCleanup:
             )
             return 0
 
-        for candidate in candidates:
-            try:
-                if not candidate.is_dir():
+        with browser_cmdline.sweep():  # one pause and one line per pid
+            for candidate in candidates:
+                try:
+                    if not candidate.is_dir():
+                        continue
+                    normalized_candidate = self._normalize_path(str(candidate))
+                    if normalized_candidate in active_profile_dirs:
+                        continue
+                    age_seconds = now - candidate.stat().st_mtime
+                    if age_seconds < self.orphan_profile_max_age_seconds:
+                        continue
+                    if self._cleanup_profile_dir(
+                        str(candidate),
+                        "startup-sweep",
+                        active_profile_dirs=active_profile_dirs,
+                    ):
+                        removed_count += 1
+                except FileNotFoundError:
                     continue
-                normalized_candidate = self._normalize_path(str(candidate))
-                if normalized_candidate in active_profile_dirs:
-                    continue
-                age_seconds = now - candidate.stat().st_mtime
-                if age_seconds < self.orphan_profile_max_age_seconds:
-                    continue
-                if self._cleanup_profile_dir(
-                    str(candidate),
-                    "startup-sweep",
-                    active_profile_dirs=active_profile_dirs,
-                ):
-                    removed_count += 1
-            except FileNotFoundError:
-                continue
-            except Exception as error:
-                debug_logger.log_warning(
-                    "process_cleanup",
-                    "sweep_profiles",
-                    f"Failed processing {candidate}: {error}",
-                )
+                except Exception as error:
+                    debug_logger.log_warning(
+                        "process_cleanup",
+                        "sweep_profiles",
+                        f"Failed processing {candidate}: {error}",
+                    )
 
         if removed_count:
             debug_logger.log_info(
@@ -626,41 +630,42 @@ class ProcessCleanup:
                 f"re-attach; they are left tracked and running",
             )
 
-        for instance_id, metadata in saved_processes.items():
-            # The ownership check is INSIDE the try because it can raise: it
-            # reaches psutil through an injected callable, and a recorded pid
-            # psutil rejects outright (a negative one) raises ValueError that
-            # neither predicate converts. Escaping would abandon the remaining
-            # entries and fail backend STARTUP through activate(); landing in
-            # the except leaves the entry un-reaped instead — fail toward a
-            # leak, never toward killing what we could not classify.
-            try:
-                if not force and not browser_pid_registry.is_reapable(
-                    metadata, self._owner_backend_alive
-                ):
-                    continue
-                # Left RUNNING and left TRACKED: the record is the only thing
-                # that still names this instance, so dropping it here would
-                # leave a live Chrome nothing on disk can find. The adopter ends
-                # it either way — re-stamping the owner, or reaping and dropping
-                # when its attach fails (F-888).
-                if instance_id in spare:
-                    continue
-                # Recorded as reaped BEFORE the attempt, so a failed kill or a
-                # locked profile dir still drops the entry, as the previous
-                # unconditional wipe did. Retries: _sweep_orphaned_temp_profiles
-                # (gettempdir) and clone_storage.run_storage_sweep.
-                reaped.add(instance_id)
-                if browser_reattach.reap_recorded(
-                    self, instance_id, metadata, protected
-                ):
-                    recovered_count += 1
-            except Exception as error:
-                debug_logger.log_warning(
-                    "process_cleanup",
-                    "recovery",
-                    f"Failed recovering {instance_id}: {error}",
-                )
+        with browser_cmdline.sweep():  # one pause and one line per pid
+            for instance_id, metadata in saved_processes.items():
+                # The ownership check is INSIDE the try because it can raise: it
+                # reaches psutil through an injected callable, and a recorded pid
+                # psutil rejects outright (a negative one) raises ValueError that
+                # neither predicate converts. Escaping would abandon the remaining
+                # entries and fail backend STARTUP through activate(); landing in
+                # the except leaves the entry un-reaped instead — fail toward a
+                # leak, never toward killing what we could not classify.
+                try:
+                    if not force and not browser_pid_registry.is_reapable(
+                        metadata, self._owner_backend_alive
+                    ):
+                        continue
+                    # Left RUNNING and left TRACKED: the record is the only thing
+                    # that still names this instance, so dropping it here would
+                    # leave a live Chrome nothing on disk can find. The adopter ends
+                    # it either way — re-stamping the owner, or reaping and dropping
+                    # when its attach fails (F-888).
+                    if instance_id in spare:
+                        continue
+                    # Recorded as reaped BEFORE the attempt, so a failed kill or a
+                    # locked profile dir still drops the entry, as the previous
+                    # unconditional wipe did. Retries: _sweep_orphaned_temp_profiles
+                    # (gettempdir) and clone_storage.run_storage_sweep.
+                    reaped.add(instance_id)
+                    if browser_reattach.reap_recorded(
+                        self, instance_id, metadata, protected
+                    ):
+                        recovered_count += 1
+                except Exception as error:
+                    debug_logger.log_warning(
+                        "process_cleanup",
+                        "recovery",
+                        f"Failed recovering {instance_id}: {error}",
+                    )
 
         if recovered_count:
             debug_logger.log_info(
@@ -825,20 +830,21 @@ class ProcessCleanup:
         """
         finalized_count = 0
 
-        for instance_id in list(self.browser_processes.keys()):
-            metadata = self.browser_processes.get(instance_id)
-            if metadata is None:
-                continue
+        with browser_cmdline.sweep():
+            for instance_id in list(self.browser_processes.keys()):
+                metadata = self.browser_processes.get(instance_id)
+                if metadata is None:
+                    continue
 
-            pid = metadata.get("pid")
-            if isinstance(pid, int) and pid_alive.listed(pid):
-                continue
+                pid = metadata.get("pid")
+                if isinstance(pid, int) and pid_alive.listed(pid):
+                    continue
 
-            cleaned = self._cleanup_profile_for_metadata(instance_id, metadata)
-            if self._should_untrack_after_cleanup(
-                metadata, cleaned
-            ) and self.untrack_browser_process(instance_id):
-                finalized_count += 1
+                cleaned = self._cleanup_profile_for_metadata(instance_id, metadata)
+                if self._should_untrack_after_cleanup(
+                    metadata, cleaned
+                ) and self.untrack_browser_process(instance_id):
+                    finalized_count += 1
 
         if finalized_count:
             debug_logger.log_info(

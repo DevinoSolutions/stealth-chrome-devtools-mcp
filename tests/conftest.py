@@ -458,7 +458,9 @@ def _the_host_has_no_unreadable_browser(request, monkeypatch):
         return
     from stealth_chrome_devtools_mcp.embedded import browser_cmdline
 
-    monkeypatch.setattr(browser_cmdline, "unreadable_browsers", lambda _is_name: ())
+    monkeypatch.setattr(
+        browser_cmdline, "unreadable_browsers", lambda _is_name, _profile=None: ()
+    )
 
 
 @pytest.fixture(autouse=True)
