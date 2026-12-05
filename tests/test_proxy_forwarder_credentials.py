@@ -286,9 +286,30 @@ def test_credentials_that_are_not_utf8_once_decoded_are_refused_by_name(scheme):
     with pytest.raises(ProxyConfigError) as info:
         AuthenticatedProxyForwarder(url)
     assert "UTF-8" in str(info.value)
+    assert "write a literal % as %25" in str(info.value)
     assert "ffw" not in str(info.value)
     with pytest.raises(CallerError, match="UTF-8"):
         require_valid_proxy(url)
+
+
+def test_what_the_spawn_tool_documents_about_writing_credentials_is_true():
+    """``spawn_browser``'s ``proxy`` argument says: ``/``, ``?`` and ``#`` are written
+    percent-encoded, ``@`` and ``:`` in a password work either way, a ``:`` in a username
+    is ``%3A``."""
+    raw = parse_proxy_config("http://user:p@s:s@h.example:8080")
+    assert (raw.username, raw.password) == ("user", "p@s:s")
+    assert parse_proxy_config("http://user:p%40s%3As@h.example:8080") == raw
+    assert (
+        parse_proxy_config(
+            "http://us%3Aer:pw@h.example:1080".replace("http", "socks5")
+        ).username
+        == "us:er"
+    )
+    for written in ("/", "?", "#"):
+        with pytest.raises(ProxyConfigError):
+            parse_proxy_config(f"http://user:p{written}w@h.example:8080")
+    encoded = parse_proxy_config("http://user:p%2F%3F%23w@h.example:8080")
+    assert encoded.password == "p/?#w"
 
 
 def test_the_parsed_config_carries_the_decoded_credentials_once():
