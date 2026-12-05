@@ -26,14 +26,18 @@ two consumers of the argv facts since F-931. The process walk is read by
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from time import sleep
 from typing import TYPE_CHECKING
 
 import psutil
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import Callable, Collection, Iterator
+    from pathlib import Path
 
 from stealth_chrome_devtools_mcp.embedded import browser_pid_registry, pid_alive
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
@@ -53,6 +57,13 @@ _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]", "::1"})
 # pathological local firewall, and it is spent once per adoption candidate.
 _PROXY_PROBE_SECONDS = 0.5
 
+# How long a browser process that refused its command line is given before it is
+# asked once more (T-24672). The refusals worth waiting for are a helper in the
+# middle of its own start or exit, which settle in tens of milliseconds; the same
+# order as ``profile_copy.RENAME_BACKOFF_SECONDS``, the other short wait on a
+# racing process. A leaf does not import that, so the value is spelled here.
+_REREAD_PAUSE_SECONDS = 0.1
+
 
 def arguments(pid: int) -> list[str]:
     """That pid's argv, or empty when it cannot be read.
@@ -66,24 +77,122 @@ def arguments(pid: int) -> list[str]:
         return []
 
 
-def unreadable_browsers(is_browser_name: Callable[[str], bool]) -> tuple[int, ...]:
+@dataclass
+class _Sweep:
+    """What one sweep remembers between its questions: which pids it has already
+    reported, and whether it has already spent its one pause."""
+
+    noted: set[int] = field(default_factory=set)
+    paused: bool = False
+
+
+_SWEEP: contextvars.ContextVar[_Sweep | None] = contextvars.ContextVar(
+    "browser_cmdline_sweep", default=None
+)
+
+
+@contextlib.contextmanager
+def sweep() -> Iterator[None]:
+    """One sweep over many directories (T-24672): inside it a pid is reported ONCE
+    and the re-read pause is paid ONCE, however many directories ask. A sweep
+    nested in another is the outer one, so reaper and cap sweep share a scope."""
+    if _SWEEP.get() is not None:
+        yield
+        return
+    token = _SWEEP.set(_Sweep())
+    try:
+        yield
+    finally:
+        _SWEEP.reset(token)
+
+
+def unreadable_browsers(
+    is_browser_name: Callable[[str], bool], profile: Path | None = None
+) -> tuple[int, ...]:
     """The pids of browser-named processes whose command line cannot be READ
     (``AccessDenied``: an elevated or another user's Chrome). A process like that
     names no profile to any scan, so its profile reads as FREE; a caller about to
     DELETE a profile asks this first, because the holder is then not ruled out
     (T-5968). Spawn selection does not: refusing every spawn because some other
-    user runs a Chrome would be a different, much larger change."""
-    found = []
+    user runs a Chrome would be a different, much larger change.
+
+    With *profile*, the caller is asking about THAT directory, and a refusal is
+    read once more after :data:`_REREAD_PAUSE_SECONDS` (T-24672): a process that
+    is gone then (``NoSuchProcess``, a zombie included), or readable and on
+    another ``--user-data-dir``, no longer stands in the way, and the caller says
+    why in one line. A process still refused, one that answers an empty argv (a
+    live Chrome does during its launcher ``exec``), one that fails any other way,
+    and one now readable ON *profile* all stay in the answer: nothing is assumed
+    safe because it is the same user's, since an elevated or protected process
+    of one's own is unreadable for good. Inside :func:`sweep` the pause is paid
+    once and each pid is reported once. Without *profile* the answer is the
+    first read's, unchanged."""
+    refused = []
     for process, name in named_processes():
         if not is_browser_name(name):
             continue
         try:
             process.cmdline()
         except psutil.AccessDenied:
-            found.append(process.pid)
+            refused.append((process, name))
         except (psutil.Error, OSError, SystemError):
             continue
-    return tuple(found)
+    if profile is None or not refused:
+        return tuple(process.pid for process, _name in refused)
+    return tuple(process.pid for process, _name in _reread(refused, profile))
+
+
+def _second_read(process: psutil.Process, target: str | None) -> tuple[bool, str]:
+    """Whether *process*, refused a moment ago, STILL stands in the way of the
+    directory *target* (normalized), and the clause that says what the second
+    read found. Only two findings clear it: the process is gone, or it answers a
+    command line that names another ``--user-data-dir``. Everything else keeps it
+    in the way, an empty argv and an unexpected failure included."""
+    try:
+        cmdline = process.cmdline()
+    except psutil.NoSuchProcess:
+        return False, "is gone on a second read"
+    except (psutil.Error, OSError, SystemError):
+        return True, "still cannot be read"
+    if not cmdline:
+        return True, "still cannot be read (it answers an empty command line)"
+    on_disk = browser_pid_registry.normalize_path(
+        flag_value(cmdline, "--user-data-dir")
+    )
+    if on_disk != target:
+        return False, "is on another profile on a second read"
+    return True, "can be read on a second read and has this profile open"
+
+
+def _reread(
+    refused: list[tuple[psutil.Process, str]], profile: Path
+) -> list[tuple[psutil.Process, str]]:
+    """Of *refused*, the ones still standing in the way of *profile*, each
+    reported once per sweep (see :func:`unreadable_browsers`)."""
+    state = _SWEEP.get()
+    if state is None or not state.paused:
+        sleep(_REREAD_PAUSE_SECONDS)
+        if state is not None:
+            state.paused = True
+    target = browser_pid_registry.normalize_path(str(profile))
+    blocking = []
+    for process, name in refused:
+        blocks, finding = _second_read(process, target)
+        if blocks:
+            blocking.append((process, name))
+        if state is not None:
+            if process.pid in state.noted:
+                continue
+            state.noted.add(process.pid)
+        who = f"browser process pid {process.pid} ({name}) {finding}"
+        debug_logger.log_info(
+            "browser_cmdline",
+            "unreadable_browser",
+            f"kept {profile.name}: {who}, so it is not ruled out as the holder"
+            if blocks
+            else f"{who}, so it no longer holds back {profile.name}",
+        )
+    return blocking
 
 
 def named_processes() -> Iterator[tuple[psutil.Process, str]]:

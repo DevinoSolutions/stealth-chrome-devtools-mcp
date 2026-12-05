@@ -387,6 +387,11 @@ class PsutilProc:
     an exception set"). ``as_dict`` is psutil 7's own: it absorbs
     ``AccessDenied`` and ``ZombieProcess`` into ``ad_value`` and lets anything
     else out, ``NoSuchProcess`` and ``SystemError`` included.
+
+    ``cmdline_script`` is the sequence of answers successive ``cmdline()`` reads
+    give (T-24672): an exception INSTANCE is raised, a list is returned, and the
+    last entry repeats. It is how a process that refuses once and then answers,
+    or is gone on the second read, is built.
     """
 
     def __init__(
@@ -397,8 +402,11 @@ class PsutilProc:
         cmdline: list[str] | None = None,
         name_error: BaseException | None = None,
         cmdline_error: BaseException | None = None,
+        cmdline_script: list[BaseException | list[str]] | None = None,
     ) -> None:
         self.pid = pid
+        self._script = list(cmdline_script or [])
+        self.cmdline_reads = 0
         self._name = name
         self._cmdline = cmdline if cmdline is not None else [name]
         self._name_error = name_error
@@ -410,6 +418,12 @@ class PsutilProc:
         return self._name
 
     def cmdline(self) -> list[str]:
+        if self._script:
+            answer = self._script[min(self.cmdline_reads, len(self._script) - 1)]
+            self.cmdline_reads += 1
+            if isinstance(answer, BaseException):
+                raise answer
+            return list(answer)
         if self._cmdline_error is not None:
             raise self._cmdline_error
         return list(self._cmdline)
