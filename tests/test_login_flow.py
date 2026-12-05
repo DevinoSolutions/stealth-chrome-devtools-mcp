@@ -910,8 +910,10 @@ async def test_a_refused_login_on_a_timer_page_never_reaches_the_other_host(
             try:
                 result = await _run(iid)
             except ToolError as error:
-                refused += 1
                 assert RIGHT not in str(error)
+                if "nothing was submitted" not in str(error):
+                    continue  # not a refusal at Enter (e.g. a timeout after it)
+                refused += 1
                 after = len([p for p in site.posts if p["path"] == "/collect"])
                 leaked_after_refusal += after - before
             else:
