@@ -388,6 +388,9 @@ class FakeTextField(AppliesOverCdp):
         self.multiline = multiline
         self.focused = False
         self.focusable = True
+        #: the key watch's counts of events at another element / at this one
+        self.outside = 0
+        self.inside = 0
         #: a node of its own, as a real one is: a successor is a NEW backend id
         self.backend_node_id = cdp_dom.BackendNodeId(next(_NODE_IDS))
         #: what the idle read answers (nothing in particular holds the focus)
@@ -423,7 +426,11 @@ class FakeTextField(AppliesOverCdp):
         if "const editors" in js_function:
             return self.page_idle
         if "'activeElement'" in js_function:
-            return "gone" if self.disconnected else self.focused
+            return "gone" if self.disconnected else self.watch_reading(js_function)
+        if "kinds.forEach" in js_function and "addEventListener" in js_function:
+            return True  # element_focus.ARM_JS: the key watch is armed
+        if "watch.dispose()" in js_function:
+            return True  # element_focus.DISARM_JS
         if "'isContentEditable'" in js_function:
             return self.content_editable
         if "getAttribute" in js_function:
@@ -437,6 +444,16 @@ class FakeTextField(AppliesOverCdp):
         if "JSON.stringify" in js_function:
             return json.dumps({"editable": self.content_editable, "text": self.value})
         return None
+
+    def watch_reading(self, js_function: str) -> dict[str, Any]:
+        """What the held-focus read answers (``element_focus.ASK_JS``): whether this
+        node holds the focus, and the key watch's counts of trusted input events that
+        reached another element (``outside``) and this one (``inside``) since the last
+        read that cleared them (T-24804). Both are set by a test; none by default."""
+        reading = {"held": self.focused, "outside": self.outside, "inside": self.inside}
+        if "if (true && watch" in js_function:  # the draining form of the read
+            self.outside = self.inside = 0
+        return reading
 
     def receive(self, params: dict[str, Any]) -> None:
         """Insert one key event's ``text``, the way the renderer would."""

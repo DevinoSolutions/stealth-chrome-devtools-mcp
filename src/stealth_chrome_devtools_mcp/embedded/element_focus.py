@@ -26,6 +26,27 @@ sibling, the keys would land there, so the node is not held. The login asks the 
 form, where a field that is not itself the focused element is not held, whatever
 contains it.
 
+**Where a key's text went (T-24804).** Holding the focus BEFORE a key says nothing about
+where the key's text lands: Chrome delivers it to whatever holds the focus AFTER
+``keydown``, so a page whose ``keydown`` focuses another field and whose ``keyup`` or
+``input`` gives the focus back passes every check and takes every character. So the
+typing arms a WATCH (:data:`ARM_JS`) before the first key: a capturing ``beforeinput`` /
+``input`` listener on the ``window`` of the field's frame, in the isolated world (a page
+cannot reach it, replace what it calls, or see it), that counts the TRUSTED events (the
+ones Chrome raised for a key, never one a script dispatched) whose real target
+(``composedPath()[0]``) is not the field: the field, the host of the closed shadow root
+the field is in, or the editing host it is typed into are the field. The count is read
+in the same script as the held-focus question (:data:`ASK_JS`, :data:`ASK_IN_HOST_JS`),
+which also clears it, so the question asked before every key costs no extra round trip
+and says what the PREVIOUS key did. The rule for keys that raise no event is one line:
+an event at another target is a failure and the absence of an event is never one (Enter
+in an input, Tab, a key a page cancels on ``keydown``, an arrow). The absence is what
+the held-focus question and the read-back after the keys judge, as before. What it
+cannot see is a page that stops the event before the watch hears it (a capturing
+listener on the same ``window``, registered earlier, that calls
+``stopImmediatePropagation``): that page is the field's own site, which can read the
+field anyway.
+
 :func:`fingerprint` is what a successor is compared with (see ``text_entry.Entry``): a
 page that replaces the field before the first key may have left a DIFFERENT element
 matching the caller's selector, and only one that looks like the field is typed into.
@@ -38,7 +59,7 @@ and the one connectivity fragment from :mod:`click_target`.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from nodriver import cdp
 
@@ -78,14 +99,127 @@ if (connected) {
 #: The strict form, for a script that goes on to ask something else of the field.
 HELD_JS = _HELD.replace("__HOST__", "false")
 
-#: ``(field) => held``, or :data:`GONE`: the question asked before every key.
-ASK_JS = (
+#: The one key the watch lives under, a ``Symbol.for`` property of the ISOLATED world's
+#: ``window`` (the page's world has its own ``window`` and never sees it).
+WATCH_KEY = "stealth.typing.watch"
+
+#: ``(field) => true``: arms the watch for ``field`` (any watch left by an earlier call
+#: is disposed first). ``outside`` counts the trusted ``beforeinput`` / ``input`` events
+#: whose real target is not ``field``: both, because ``beforeinput`` fires at the
+#: element the key was addressed to and ``input`` at the one that took the edit, and a
+#: page's ``beforeinput`` handler can move the focus in between (measured:
+#: ``Input.insertText`` then put the text in the other field, ``beforeinput`` at the
+#: field and ``input`` at the other). ``seen`` counts every one. A node inside a closed
+#: shadow root is told by the host of the root (the target is retargeted to it, and
+#: nothing else can be named).
+ARM_JS = (
     "(field) => {"
     + page_natives.NATIVE_JS
-    + HELD_JS
-    + f"return connected ? held : '{GONE}'; }}"
-)
-ASK_IN_HOST_JS = ASK_JS.replace(HELD_JS, _HELD.replace("__HOST__", "true"))
+    + page_natives.ROOTS_JS
+    + """
+const key = Symbol.for('__KEY__');
+if (window[key] !== undefined) window[key].dispose();
+const closedHosts = [];
+for (let n = field, r = getRootNode.call(n); shadow(r, 'host') !== null;
+     r = getRootNode.call(n)) {
+    if (shadow(r, 'mode') === 'closed') closedHosts.push(shadow(r, 'host'));
+    n = shadow(r, 'host');
+}
+const landed = (at) => {
+    if (at === field || closedHosts.includes(at)) return true;
+    try {
+        return native(HTMLElement, 'isContentEditable').call(at)
+            && native(Node, 'contains').call(at, field);
+    } catch (error) { return false; }
+};
+const kinds = ['beforeinput', 'input'];
+const watch = {outside: 0, seen: 0};
+const hear = (e) => {
+    if (!e.isTrusted) return;
+    const path = native(Event, 'composedPath').call(e);
+    watch.seen += 1;
+    if (!landed(path.length ? path[0] : native(Event, 'target').call(e))) {
+        watch.outside += 1;
+    }
+};
+kinds.forEach((kind) => window.addEventListener(kind, hear, true));
+watch.dispose = () => {
+    kinds.forEach((kind) => window.removeEventListener(kind, hear, true));
+    delete window[key];
+};
+Object.defineProperty(window, key,
+    {configurable: true, enumerable: false, value: watch});
+return true; }"""
+).replace("__KEY__", WATCH_KEY)
+
+#: ``(any node) => true``: disposes the watch of the node's frame, if there is one.
+DISARM_JS = (
+    "(node) => {"
+    + """
+const watch = window[Symbol.for('__KEY__')];
+if (watch !== undefined) watch.dispose();
+return true; }"""
+).replace("__KEY__", WATCH_KEY)
+
+#: What ``outside`` is read as (and cleared, unless ``__DRAIN__`` is false) in the same
+#: script as the held-focus question, after it.
+_WATCH_READ = (
+    """
+const watch = window[Symbol.for('__KEY__')];
+const outside = watch === undefined ? 0 : watch.outside;
+const inside = watch === undefined ? 0 : watch.seen - watch.outside;
+if (__DRAIN__ && watch !== undefined) { watch.outside = 0; watch.seen = 0; }"""
+).replace("__KEY__", WATCH_KEY)
+
+
+def _ask(*, host: bool, drain: bool) -> str:
+    """``(field) => {held, outside}``, or :data:`GONE` for a node that is not in a
+    document: the question asked before every key, and the watch's count with it."""
+    return (
+        "(field) => {"
+        + page_natives.NATIVE_JS
+        + _HELD.replace("__HOST__", "true" if host else "false")
+        + _WATCH_READ.replace("__DRAIN__", "true" if drain else "false")
+        + f"return connected ? {{held, outside, inside}} : '{GONE}'; }}"
+    )
+
+
+#: The strict form (the login's) and the editing-host form (the text tools'), each
+#: clearing the count; the last is the same question without clearing it.
+ASK_JS = _ask(host=False, drain=True)
+ASK_IN_HOST_JS = _ask(host=True, drain=True)
+ASK_IN_HOST_PEEK_JS = _ask(host=True, drain=False)
+
+
+class Reading(NamedTuple):
+    """The answer to :data:`ASK_JS`: whether the node holds the focus, and how many
+    trusted input events reached another element (``outside``) and the field
+    (``inside``) since the last drained read."""
+
+    held: bool
+    outside: int
+    inside: int
+
+
+def reading(answer: object) -> Reading | None:
+    """:class:`Reading` of a page's answer, ``None`` for :data:`GONE`. An answer that is
+    neither is :class:`page_natives.ReadError`, never "held" and never "nothing went
+    elsewhere"."""
+    if answer == GONE:
+        return None
+    if isinstance(answer, dict):
+        held = answer.get("held")
+        outside, inside = answer.get("outside"), answer.get("inside")
+        if (
+            isinstance(held, bool)
+            and isinstance(outside, int)
+            and isinstance(inside, int)
+        ):
+            return Reading(held, outside, inside)
+    raise page_natives.ReadError(
+        "the page could not say whether the element holds the focus: it answered "
+        f"with {type(answer).__name__}"
+    )
 
 
 #: ``(field) => string``: tag, ``type``, ``name`` and ``id`` of ``field``, through the
@@ -174,17 +308,33 @@ async def focus(element: Element) -> None:
     await element.tab.send(cdp.dom.focus(backend_node_id=element.backend_node_id))
 
 
-async def holds(element: Element) -> bool:
+async def arm(element: Element) -> None:
+    """Arm the watch for ``element`` (:data:`ARM_JS`): from now on the reads of
+    :func:`read` say whether an edit went to another element."""
+    if await page_natives.run(element, ARM_JS) is not True:
+        raise page_natives.ReadError("the page could not arm the key watch")
+
+
+async def disarm(element: Element) -> None:
+    """Dispose the watch of ``element``'s frame (:data:`DISARM_JS`)."""
+    await page_natives.run(element, DISARM_JS)
+
+
+async def read(element: Element, *, drain: bool = True) -> Reading:
     """Whether ``element`` is the focused element of its tree, or sits inside the
-    focused editing host (:data:`ASK_IN_HOST_JS`). Raises :class:`ElementDisconnected`
-    for a node the page removed or replaced; a read that fails (a reply that is no
-    boolean, a script that threw) is :class:`page_natives.ReadError`, never "held"."""
-    answer = await page_natives.run(element, ASK_IN_HOST_JS)
-    if answer == GONE:
+    focused editing host (:data:`ASK_IN_HOST_JS`), and the watch's count of edits that
+    reached another element since the last read that drained it. Raises
+    :class:`ElementDisconnected` for a node the page removed or replaced; a read that
+    fails (a reply that is neither, a script that threw) is
+    :class:`page_natives.ReadError`, never "held"."""
+    script = ASK_IN_HOST_JS if drain else ASK_IN_HOST_PEEK_JS
+    answer = reading(await page_natives.run(element, script))
+    if answer is None:
         raise ElementDisconnected("the element is no longer in its document")
-    if not isinstance(answer, bool):
-        raise page_natives.ReadError(
-            "the page could not say whether the element holds the focus: it answered "
-            f"with {type(answer).__name__}"
-        )
     return answer
+
+
+async def holds(element: Element) -> bool:
+    """:attr:`Reading.held` of ``element``, leaving the watch's count for the read that
+    asks about the keys (:func:`read`)."""
+    return (await read(element, drain=False)).held

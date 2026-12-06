@@ -68,13 +68,18 @@ and the last key by one more check after it (:meth:`Entry.after_keys`): a key wh
 handler moves the focus and leaves it there costs at most ONE key's text elsewhere,
 and then the call stops and says so.
 
-What this does NOT see (T-24804, open): a page that moves the focus away on ``keydown``
-and gives it back before the next check (on ``keyup``, ``input`` or a timer) is not
-detected. Every key's text then goes to the other element, and the call can still
-return ``True`` when only some keys were so redirected (the value changed, by the
-others); when every key was, the field is unchanged and the verification below fails,
-saying the text did not arrive in the field and may have gone elsewhere.
-
+A key's text goes to whatever holds the focus AFTER ``keydown``, and the next check
+cannot see a focus that was moved away and given back in between (on ``keyup``, on
+``input``, from a microtask): so the typing also arms a watch before the first key
+(:func:`element_focus.arm`), a capturing ``beforeinput`` / ``input`` listener of the
+field's frame in the isolated world, and the read that is made before every key and
+after the last (:func:`element_focus.read`) says whether any trusted edit reached an
+element other than the field since the one before (T-24804). One that did stops the call
+at once (:meth:`Entry.elsewhere`): at most ONE key's text is elsewhere, and the sentence
+says which. The rule for keys that raise no event is that the absence of one is never a
+failure (Enter in an input, a key the page cancels on ``keydown``, a full or read-only
+field): only an event at another target is, and what no event can say is left to the
+focus question and to the read-back below. The watch is disposed when the call ends.
 Only while NOTHING has been sent is a departure answered by resolving the caller's own
 selector again (nothing is typed yet, so a retry cannot duplicate anything); the
 focus, the clear and the baseline are then done on the successor, and only on a
@@ -424,6 +429,8 @@ class Entry:
         self.known: set[int] = set()
         #: the new node a field replaced by the last key was read back through
         self.successor: Element | None = None
+        #: the node the key watch is armed for (:meth:`watch`)
+        self.watched: Element | None = None
 
     def replaced(self) -> ToolError:
         """The sentence for a field the page replaced or removed. Counts and the
@@ -473,6 +480,40 @@ class Entry:
             "typing again."
         )
 
+    def elsewhere(self) -> ToolError:
+        """The sentence for a key whose text reached another element than the field
+        while the field held the focus at every check (T-24804). Counts and the selector
+        only, never the text."""
+        return ToolError(
+            f"after {self.sent} of {self.total} {self.unit} had been sent, the page "
+            f"took number {self.sent} to another element than '{self.selector}' (it "
+            "moved the focus while that key was delivered and gave it back before "
+            f"the check): number {self.sent} is in another field of the page, and "
+            f"the field holds the {self.sent - 1} before it. The other "
+            f"{self.total - self.sent} were not sent and nothing was sent twice. "
+            "Read the page back before typing again."
+        )
+
+    async def watch(self, element: Element) -> None:
+        """Arm the key watch for ``element`` (once per node: the call's first field, or
+        the successor it was re-run on), before anything is sent to it."""
+        if self.watched is not element:
+            await element_focus.arm(element)
+            self.watched = element
+
+    async def unwatch(self) -> None:
+        """Dispose the watch when the call ends. A page that is gone has nothing to
+        dispose, and the next call's arm replaces whatever is left."""
+        element, self.watched = self.watched, None
+        if element is None:
+            return
+        try:
+            await element_focus.disarm(element)
+        except (ProtocolException, ToolError) as exc:
+            debug_logger.log_debug(
+                "text_entry", self.tool, f"key watch not disposed: {type(exc).__name__}"
+            )
+
     @contextlib.asynccontextmanager
     async def guard(self) -> AsyncIterator[None]:
         """Word what goes wrong inside: a departure once a key is out is
@@ -490,11 +531,29 @@ class Entry:
 
     async def focus_for_key(self, element: Element) -> None:
         """Focus ``element`` for the next key. Once a key is out, ask whether the node
-        still holds the focus that key left it with BEFORE focusing it again: focusing
-        first would hand the focus back and hide that the key's own handler took it."""
-        if self.sent and not await element_focus.holds(element):
-            raise NotHeldError("another element holds the page's focus")
+        still holds the focus that key left it with, and whether that key's text
+        reached it, BEFORE focusing it again: focusing first would hand the focus back
+        and hide that the key's own handler had taken it."""
+        if self.sent:
+            await self.landed(element)
         await take_focus(element)
+
+    async def landed(self, element: Element, *, last: bool = False) -> None:
+        """Require that ``element`` holds the focus and that nothing the keys sent
+        since the last read reached another element (:meth:`elsewhere`).
+
+        After the LAST key a field that no longer holds the focus is still a success
+        when the watch saw the key's text arrive in it and nowhere else: the page moved
+        the focus AFTER delivering the text (the one-digit-per-box code input, which
+        focuses the next box when this one is full). Before another key the same focus
+        is a refusal, as the next key would go to what holds it."""
+        reading = await element_focus.read(element)
+        if not reading.held:
+            if last and reading.inside and not reading.outside:
+                return
+            raise NotHeldError("another element holds the page's focus")
+        if reading.outside:
+            raise self.elsewhere()
 
     async def before_key(self, element: Element) -> None:
         """THE hook before every key (:func:`type_characters`' ``before_key``): focus
@@ -521,7 +580,7 @@ class Entry:
         if not self.sent:
             return
         try:
-            held = await element_focus.holds(element)
+            await self.landed(element, last=True)
         except ProtocolException as exc:
             if detached_element(exc) is None:
                 raise
@@ -530,9 +589,6 @@ class Entry:
                 may_leave and await self.no_editor_focused()
             ):
                 raise
-            return
-        if not held:
-            raise NotHeldError("another element holds the page's focus")
 
     async def find_successor(self) -> Element | None:
         """The element the selector names now, when it is a re-mounted field: a node
@@ -714,6 +770,7 @@ async def type_lines(  # noqa: PLR0913  PERMANENT(function interface)
 
     def act_for(kind: str, line: str) -> Callable[[Element], Awaitable[str]]:
         async def act(held: Element) -> str:
+            await entry.watch(held)
             if kind == "enter":
                 await entry.before_key(held)
                 await press_enter(tab, shift=shift_enter)
@@ -733,18 +790,21 @@ async def type_lines(  # noqa: PLR0913  PERMANENT(function interface)
         return ""
 
     current = element
-    for index, (kind, line) in enumerate(steps or [("", "")]):
-        act = act_for(kind, line) if kind else nothing
-        if index == 0:
-            current, before = await entry.first(act, clear_first=clear_first)
-        else:
-            async with entry.guard():
-                before = await act(current)
-        if kind == "text":
-            after = await entry.read_back(current, before, line)
-            verify_received(selector, line, before, after)
-        elif kind:
-            await asyncio.sleep(delay)
+    try:
+        for index, (kind, line) in enumerate(steps or [("", "")]):
+            act = act_for(kind, line) if kind else nothing
+            if index == 0:
+                current, before = await entry.first(act, clear_first=clear_first)
+            else:
+                async with entry.guard():
+                    before = await act(current)
+            if kind == "text":
+                after = await entry.read_back(current, before, line)
+                verify_received(selector, line, before, after)
+            elif kind:
+                await asyncio.sleep(delay)
+    finally:
+        await entry.unwatch()
 
 
 async def paste(
@@ -770,13 +830,17 @@ async def paste(
         if not text:
             await tab.send(cdp.input_.insert_text(text))
             return ""
+        await entry.watch(held)
         before = await entry.read(held)
         await entry.before_key(held)
         await tab.send(cdp.input_.insert_text(text))
         await entry.after_keys(held)
         return before
 
-    current, before = await entry.first(act, clear_first=clear_first)
-    if text:
-        after = await entry.read_back(current, before, text)
-        verify_received(selector, text, before, after)
+    try:
+        current, before = await entry.first(act, clear_first=clear_first)
+        if text:
+            after = await entry.read_back(current, before, text)
+            verify_received(selector, text, before, after)
+    finally:
+        await entry.unwatch()

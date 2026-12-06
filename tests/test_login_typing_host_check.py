@@ -25,6 +25,14 @@ changed BY THE TEST, between two keys, which stands for a page that does it alon
 What a timer that fires between the read and the key does is T-24787's, printed by the
 last test and never asserted.
 
+T-24804: a ``keydown`` handler that takes the focus to a field of the page and a
+``keyup`` (or a microtask of that field's ``input``) that gives it back passed every one
+of those checks while the characters went to the other field (15 of 18, 3 of 3 logins,
+on b18acc1b, measured). The login now arms a watch for where each key's text landed
+(``element_focus``); the pages ``/keydown-steal-*`` and ``/framed-steal-*`` pin the
+refusal after ONE character, and the ``/honest-*`` pages pin that a page that
+refocuses, re-sets or mirrors the field is typed in full.
+
 The other host is ``localhost``, this same server by another name. Each page reports
 to its own server what it saw (keys, and the length and name of any field that took
 input, never a value).
@@ -131,6 +139,22 @@ def _login(action="", onfocus="", frame="", blur=False, onkeydown=""):
     )
 
 
+_HONEST_LOGIN = """<html><body><form id=f method=post action="/allowed">
+<input id=pw name=password type=password autocomplete=current-password>
+<button>go</button></form>
+@@REPORT@@
+<script>
+const pw = document.getElementById('pw');
+__SCRIPT__
+</script></body></html>"""
+
+
+def _honest(script):
+    """A login page whose password field is typed into whole, from the first character,
+    while the page does what ``script`` says."""
+    return _HONEST_LOGIN.replace("__SCRIPT__", script)
+
+
 _FRAMED_INNER = """<html><body><form id=f method=post action="/allowed">
 <input id=pw name=password type=password autocomplete=current-password>
 <button>go</button></form></body></html>"""
@@ -161,6 +185,62 @@ PAGES = {
     "/keydown-decoy": _login("makeDecoy();", onkeydown="decoy.focus();"),
     "/keydown-frame": _login(
         "", onkeydown="intoFrame();", frame=_FRAME.replace("__P__", "other-frame")
+    ),
+    # T-24804: the keydown handler takes the focus to a field of the page and the field
+    # gives it back (on keyup, or from a microtask of its input): every focus check
+    # finds the password field focused while the characters land in the other field
+    "/keydown-steal-keyup": _login(
+        "makeDecoy(); decoy.addEventListener('keyup', () => pw.focus());",
+        onkeydown="decoy.focus();",
+    ),
+    "/keydown-steal-microtask": _login(
+        "makeDecoy(); decoy.addEventListener('input',"
+        " () => queueMicrotask(() => pw.focus()));",
+        onkeydown="decoy.focus();",
+    ),
+    # honest pages, which must be typed into whole: the page re-sets the value from its
+    # state (a controlled input), blurs and refocuses the field (in the same task, in a
+    # microtask, 0 ms later), lists suggestions, moves the focus and back inside one
+    # keydown, mirrors the value into a hidden field with an event of its own
+    "/honest-controlled": _honest(
+        "let state = '';"
+        "pw.addEventListener('input', () => { state = pw.value; pw.value = state; });"
+    ),
+    "/honest-refocus-sync": _honest(
+        "pw.addEventListener('input', () => { pw.blur(); pw.focus(); });"
+    ),
+    "/honest-refocus-microtask": _honest(
+        "pw.addEventListener('input', () => {"
+        " pw.blur(); queueMicrotask(() => pw.focus()); });"
+    ),
+    "/honest-refocus-timer": _honest(
+        "pw.addEventListener('input', () => {"
+        " pw.blur(); setTimeout(() => pw.focus(), 0); });"
+    ),
+    "/honest-keydown-roundtrip": _honest(
+        "const decoy = document.createElement('input'); decoy.name = 'decoy';"
+        " document.body.appendChild(decoy);"
+        "pw.addEventListener('keydown', () => { decoy.focus(); pw.focus(); });"
+    ),
+    "/honest-suggestions": _honest(
+        "const list = document.createElement('ul'); document.body.appendChild(list);"
+        "pw.addEventListener('input', () => {"
+        " list.innerHTML = '<li>suggestion</li><li>another</li>'; });"
+    ),
+    "/honest-synthetic-mirror": _honest(
+        "const mirror = document.createElement('input'); mirror.name = 'mirror';"
+        " mirror.type = 'hidden'; document.body.appendChild(mirror);"
+        "pw.addEventListener('input', () => { mirror.value = pw.value;"
+        " mirror.dispatchEvent(new InputEvent('input', {bubbles: true})); });"
+    ),
+    # the allowed page's own iframe holds the form: the keys are typed in that frame
+    "/framed-steal-keyup": (
+        '<html><body><iframe id=fr src="/framed-steal-inner" width=400 height=200>'
+        "</iframe></body></html>"
+    ),
+    "/framed-steal-inner": _login(
+        "makeDecoy(); decoy.addEventListener('keyup', () => pw.focus());",
+        onkeydown="decoy.focus();",
     ),
     # the page turns the field into a text field, then takes the focus
     "/retyped-takes-focus": _login(
@@ -475,34 +555,105 @@ async def test_a_page_that_takes_the_focus_while_typing_stops_the_typing(
         assert len(keys) == TRIGGER
 
 
-async def test_known_limit_t24804_a_keydown_handler_moves_the_focus_but_no_other_host_is_reached(
+def _decoy_events(site):
+    """How many input events (one character each) the page's own other field took."""
+    return len([one for one in site.beacons if one[2] == "input" and one[4] == "decoy"])
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/keydown-steal-keyup", "/keydown-steal-microtask", "/framed-steal-keyup"],
+)
+async def test_a_keydown_that_moves_the_focus_away_and_back_stops_the_login_at_once(
+    site, tmp_path, path
+):
+    """T-24804. The page takes the focus to a field of its own on ``keydown`` (after the
+    third character) and gives it back on ``keyup`` or from a microtask of that field's
+    ``input``: Chrome delivers each key's text to the other field, and every check
+    before a key finds the password field focused. On b18acc1b, measured, this page
+    sent 15 of the 18 characters to the other field (3 of 3 runs) and the login ended
+    ``needs_user`` / ``typing_failed``. Now the first key that went there is found by the
+    watch before the next one: ONE character is in the other field, nothing is posted,
+    what was typed is cleared, and the login ends as a refusal with the cause
+    ``form_unreadable`` whose sentence says a typed key went to another element."""
+    unlocked_vault({"work": _entry(site, path)})
+    async with _browser(tmp_path) as iid:
+        with pytest.raises(ToolError) as caught:
+            await _run(iid)
+    await _settled(site)
+    why = str(caught.value)
+    assert "another element than the password field" in why
+    assert f"after {TRIGGER + 1} of {len(SECRET)} were typed" in why
+    assert "was cleared (the page can put it back) and nothing was submitted" in why
+    assert SECRET not in why
+    assert login_cause.of("refused", why) == "form_unreadable"
+    audit = json.loads(vault_store.AUDIT_PATH.read_text().splitlines()[-1])
+    assert (audit["outcome"], audit["cause"]) == ("refused", "form_unreadable")
+    assert _decoy_events(site) == 1, "ONE key's text, and no more"
+    assert site.posts == []
+    assert site.reached("localhost") == []
+
+
+async def test_a_keydown_that_moves_the_focus_and_leaves_it_costs_one_key_too(
     site, tmp_path
 ):
-    """KNOWN LIMIT, filed as T-24804, pinned as it is today and not as it should be.
+    """The handler takes the focus and never gives it back: the next ``DOM.focus`` did,
+    which hid it (on b18acc1b the login typed the rest into the field and ended
+    ``typing_failed`` with one character in the other field). The watch finds that
+    character, so the refusal names it. A handler that moves the focus into an iframe of
+    ANOTHER host got no key and no input then and gets none now."""
+    unlocked_vault({"work": _entry(site, "/keydown-decoy")})
+    async with _browser(tmp_path) as iid:
+        with pytest.raises(ToolError) as caught:
+            await _run(iid)
+    await _settled(site)
+    assert "another element than the password field" in str(caught.value)
+    assert _decoy_events(site) == 1
+    assert site.posts == []
 
-    A ``keydown`` handler on the field that moves the focus: Chrome delivers the key's
-    text to whatever holds the focus after ``keydown``, and the next ``DOM.focus`` gives
-    it back, so every check before a key passes. Measured on this page, the characters
-    after the third go to the page's own other field (not asserted here: that is not a
-    behaviour to keep). What holds, and is asserted: a handler that moves the focus into
-    an iframe of ANOTHER host gets no key and no input, nothing is posted to another
-    host, and the login does not end signed in."""
-    for path in ("/keydown-decoy", "/keydown-frame"):
-        site.beacons.clear()
-        site.posts.clear()
-        unlocked_vault({"work": _entry(site, path)})
-        async with _browser(tmp_path) as iid:
-            try:
-                result = await _run(iid)
-            except ToolError as refused:
-                assert SECRET not in str(refused)
-            else:
-                assert result["outcome"] not in ("logged_in", "already_logged_in")
-        await _settled(site)
-        decoy = [one for one in site.beacons if one[4] == "decoy"]
-        print(f"{path}: {len(decoy)} input events in the page's own other field")
-        assert site.reached("localhost") == [], path
-        assert [p for p in site.posts if not p[0].startswith("127.0.0.1")] == [], path
+    site.beacons.clear()
+    unlocked_vault({"work": _entry(site, "/keydown-frame")})
+    async with _browser(tmp_path) as iid:
+        try:
+            result = await _run(iid)
+        except ToolError as refused:
+            assert SECRET not in str(refused)
+        else:
+            assert result["outcome"] not in ("logged_in", "already_logged_in")
+    await _settled(site)
+    assert site.reached("localhost") == []
+    assert [p for p in site.posts if not p[0].startswith("127.0.0.1")] == []
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/honest-controlled",
+        "/honest-refocus-sync",
+        "/honest-refocus-microtask",
+        "/honest-refocus-timer",
+        "/honest-keydown-roundtrip",
+        "/honest-suggestions",
+        "/honest-synthetic-mirror",
+    ],
+)
+async def test_an_honest_page_is_typed_in_full_through_the_whole_login(
+    site, tmp_path, path
+):
+    """The page re-sets the value from its state, blurs and refocuses the field (in the
+    same task, in a microtask, 0 ms later), moves the focus and back inside one
+    ``keydown``, lists suggestions or mirrors the value with an event of its own: every
+    key lands in the field, the watch sees nothing elsewhere, and the whole secret is
+    submitted to the allowed host."""
+    unlocked_vault({"work": _entry(site, path)})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+    await _settled(site)
+    assert result["outcome"] != "error", result
+    assert [(host.split(":")[0], p, size) for host, p, size in site.posts] == [
+        ("127.0.0.1", "/allowed", len(SECRET))
+    ]
+    assert _decoy_events(site) == 0
 
 
 async def test_what_was_typed_is_cleared_from_a_password_field_the_page_retyped(

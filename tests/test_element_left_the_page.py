@@ -1139,6 +1139,7 @@ async def test_the_one_connectivity_read_builds_every_script_that_asks():
         ("HELD_JS", element_focus.HELD_JS),
         ("ASK_JS", element_focus.ASK_JS),
         ("ASK_IN_HOST_JS", element_focus.ASK_IN_HOST_JS),
+        ("ASK_IN_HOST_PEEK_JS", element_focus.ASK_IN_HOST_PEEK_JS),
         ("login _CLEAR_JS", login_form_action._CLEAR_JS),
     ):
         assert click_target.CONNECTIVITY_JS in js, name

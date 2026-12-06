@@ -233,13 +233,135 @@ async def test_replaced_and_lost_the_focus_are_different_sentences():
     assert len(set(messages.values())) == 3
 
 
+def _watch_calls(field):
+    """``(armed, disposed)``: how many times the key watch was armed and disposed."""
+    return (
+        sum(
+            "kinds.forEach" in js and "addEventListener" in js
+            for js in field.apply_calls
+        ),
+        sum(
+            "watch.dispose()" in js and "activeElement" not in js
+            for js in field.apply_calls
+        ),
+    )
+
+
+async def test_the_watch_is_armed_once_before_the_keys_and_disposed_when_the_call_ends():
+    """T-24804: ONE arm before the first key, one dispose after the last, whatever the
+    number of keys, and the read before each key is the held read (no extra script)."""
+    events = []
+    field = _Field(events, value="old")
+    tab = _Page(field, events)
+
+    assert await DOMHandler.type_text(tab, SELECTOR, "abcd", delay_ms=0) is True
+
+    assert _watch_calls(field) == (1, 1)
+    held_reads = [js for js in field.apply_calls if "'activeElement'" in js]
+    drains = ["if (true && watch" in js for js in held_reads]
+    # the reads before the first key and the one after each DOM.focus only peek; the
+    # one before each later key (3) and the one after the last drain: no extra read
+    assert drains == [False] * 3 + [True, False] * 3 + [True], drains
+
+
+async def test_the_watch_is_disposed_when_the_call_fails():
+    events = []
+    field = _Field(events)
+    tab = _Page(field, events)
+    tab.after[2] = lambda: setattr(field, "outside", 1)
+
+    with pytest.raises(ToolError, match="another element than"):
+        await DOMHandler.type_text(tab, SELECTOR, "abcd", delay_ms=0)
+
+    assert _watch_calls(field) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("after_event", "sent"), [(2, 1), (4, 2), (6, 3)], ids=["first", "second", "last"]
+)
+async def test_a_key_that_reached_another_element_stops_the_call_before_the_next(
+    after_event, sent
+):
+    """The field held the focus at every check and a trusted edit reached another
+    element: the call stops at the next read (the last key's: the one after it), after
+    that key and no later one, with a sentence that carries counts only."""
+    events = []
+    field = _Field(events)
+    tab = _Page(field, events)
+    tab.after[after_event] = lambda: setattr(field, "outside", 1)
+
+    with pytest.raises(ToolError) as caught:
+        await DOMHandler.type_text(tab, SELECTOR, "abc", delay_ms=0)
+    message = str(caught.value)
+
+    assert f"after {sent} of 3 key press(es) had been sent" in message
+    assert f"took number {sent} to another element than '{SELECTOR}'" in message
+    assert f"the field holds the {sent - 1} before it" in message
+    assert f"The other {3 - sent} were not sent and nothing was sent twice" in message
+    assert _typed(tab) == "abc"[:sent]
+    assert "abc" not in message
+
+
+async def test_a_paste_that_reached_another_element_raises_the_same_sentence():
+    class _Inserted(_Field):
+        def insert(self, text):
+            super().insert(text)
+            self.outside = 1  # the insert's input event was heard at another element
+
+    events = []
+    field = _Inserted(events)
+    tab = _Page(field, events)
+
+    with pytest.raises(ToolError, match=r"after 1 of 1 insert\(s\) had been sent"):
+        await DOMHandler.paste_text(tab, SELECTOR, SECRET)
+
+
+async def test_a_page_that_moved_the_focus_after_the_last_key_is_a_success_only_with_proof():
+    """After the LAST key, a field that lost the focus is a success when the watch saw
+    the text arrive in it and nowhere else (a code box that advances), and a refusal
+    when it saw nothing, or saw an edit elsewhere."""
+    for inside, outside, ok in ((1, 0, True), (0, 0, False), (1, 1, False)):
+        events = []
+        field = _Field(events)
+        tab = _Page(field, events)
+
+        def moved(field=field, inside=inside, outside=outside):
+            field.focused, field.inside, field.outside = False, inside, outside
+
+        tab.after[2] = moved
+        if ok:
+            assert await DOMHandler.type_text(tab, SELECTOR, "a", delay_ms=0) is True
+        else:
+            with pytest.raises(
+                ToolError, match="no longer held the focus after 1 of 1"
+            ):
+                await DOMHandler.type_text(tab, SELECTOR, "a", delay_ms=0)
+
+
+async def test_a_page_that_moved_the_focus_before_another_key_is_refused_whatever_it_saw():
+    events = []
+    field = _Field(events)
+    tab = _Page(field, events)
+
+    def moved():
+        field.focused, field.inside = False, 1
+
+    tab.after[2] = moved
+    with pytest.raises(ToolError, match="no longer held the focus after 1 of 2"):
+        await DOMHandler.type_text(tab, SELECTOR, "ab", delay_ms=0)
+
+
 async def test_the_sentences_never_carry_the_text():
     entry = text_entry.Entry(
         FakeTab(), FakeTextField(), SELECTOR, tool="type_text", verb="typed", total=17
     )
     for sent in (0, 5):
         entry.sent = sent
-        for error in (entry.replaced(), entry.not_held("another element")):
+        for error in (
+            entry.replaced(),
+            entry.not_held("another element"),
+            entry.elsewhere(),
+        ):
             assert SECRET not in str(error)
             assert SELECTOR in str(error)
 
