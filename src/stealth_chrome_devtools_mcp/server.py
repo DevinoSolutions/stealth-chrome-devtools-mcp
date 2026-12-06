@@ -103,6 +103,7 @@ def main() -> None:
         wants_answer = _ANSWER_AND_EXIT.intersection(extra)
 
         if known.transport == "stdio" and not known.standalone and not wants_answer:
+            from stealth_chrome_devtools_mcp.embedded import reader_gone
             from stealth_chrome_devtools_mcp.embedded.logging_setup import (
                 configure_logging,
             )
@@ -118,6 +119,9 @@ def main() -> None:
             # registration). The log handler must precede ensure_server_running,
             # whose cold-start daemon thread logs — including "backend cold start
             # failed" — otherwise race the handler install.
+            # First, so the exit guard is registered before anything that can
+            # register an atexit handler of its own (Sentry) and runs after it.
+            reader_gone.quiet_stderr()
             configure_logging("proxy")
             _start_proxy_error_reporting()
             port = ensure_server_running(port=known.singleton_port)

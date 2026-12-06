@@ -28,7 +28,9 @@ own ``faulthandler`` dump (to a file, never to the pipe under test) is attached.
 
 from __future__ import annotations
 
+import atexit
 import json
+import logging
 import os
 import pathlib
 import subprocess
@@ -49,7 +51,7 @@ KIB = "w" * 1023
 
 _CHILD = textwrap.dedent(
     """
-    import faulthandler, json, logging, sys, time, warnings
+    import atexit, faulthandler, json, logging, os, sys, time, warnings
     import anyio
     from mcp import types
     from mcp.shared.message import SessionMessage
@@ -73,10 +75,29 @@ _CHILD = textwrap.dedent(
         elif scenario == "gone-direct":
             warnings.warn(cfg["kib"] + str(time.monotonic()))  # straight to stderr
 
+    def tolerant_write(text):
+        # What Python's own writers do with a dead stderr: try, and carry on.
+        try:
+            print(text, file=sys.stderr)
+        except OSError:
+            pass
+
     async def proxy_streams(client_read, client_write, port):
         scenario = cfg["scenario"]
         if scenario == "boom":
             raise RuntimeError("the proxy failed to start")
+        if scenario.startswith("eof-"):
+            # The usual way a client leaves: stdin ends first, stdout is never
+            # written, so the stdout writer never meets EPIPE.
+            async for _ in client_read:
+                pass
+            if scenario == "eof-warn":
+                warnings.warn(cfg["kib"] + str(time.monotonic()))
+            elif scenario == "eof-print":
+                tolerant_write(cfg["kib"])
+            elif scenario == "eof-atexit":  # written while the interpreter comes down
+                atexit.register(tolerant_write, cfg["kib"])
+            return
         if scenario == "warnings":
             for _ in range(cfg["count"]):
                 say(cfg["kib"])
@@ -93,6 +114,17 @@ _CHILD = textwrap.dedent(
         finally:
             speak(scenario)  # and again while the proxy is coming down
 
+    if cfg["scenario"] == "eof-after-loop":
+        real_bridge = singleton._bridge
+
+        async def bridge(port):
+            await real_bridge(port)
+            raise RuntimeError("raised after the proxy loop ended")
+
+        singleton._bridge = bridge
+    if cfg.get("unopenable_log"):
+        # A directory where the log FILE should be: opening it fails at emit time.
+        os.makedirs(os.path.join(cfg["logs"], "proxy-%d.log" % os.getpid()))
     singleton.ensure_server_running = lambda port=None: 4242
     singleton._proxy_streams = proxy_streams
     sys.argv = ["stealth-chrome-devtools-mcp", "--singleton-port", "4242"]
@@ -108,7 +140,7 @@ class Run(NamedTuple):
     log: str
 
 
-def _spawn(tmp_path: pathlib.Path, scenario: str, **extra):
+def _spawn(tmp_path: pathlib.Path, scenario: str, *, log_dir=None, **extra):
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     logs = tmp_path / "logs"
@@ -116,7 +148,7 @@ def _spawn(tmp_path: pathlib.Path, scenario: str, **extra):
     env.update(
         HOME=str(home),
         USERPROFILE=str(home),
-        STEALTH_MCP_LOG_DIR=str(logs),
+        STEALTH_MCP_LOG_DIR=str(log_dir or logs),
         STEALTH_MCP_NO_ERROR_REPORTING="1",
         STEALTH_MCP_NO_AUTO_RECOVERY="1",
         STEALTH_MCP_BROWSER_SESSION_ROOT=str(tmp_path / "sessions"),
@@ -128,7 +160,8 @@ def _spawn(tmp_path: pathlib.Path, scenario: str, **extra):
         "dump": str(tmp_path / f"{scenario}-dump.txt"),
         "marker": str(tmp_path / f"{scenario}-marker.txt"),
         "kib": KIB,
-        "count": 64,
+        "logs": str(logs),
+        "count": 256,  # KiB: more than a Linux pipe (64 KiB) holds, not just Windows
         "wait": 1.5,
         **extra,
     }
@@ -179,37 +212,68 @@ def _gone(
     return Run(code, time.monotonic() - started, b"", _log_text(tmp_path))
 
 
+def _alive_then_end(tmp_path: pathlib.Path, **extra) -> tuple[int, bytes, float, float]:
+    """A live client that never drains stderr; the proxy logs 256 KiB of WARNING.
+
+    Returns (exit code, what stderr held, seconds to log, seconds to exit after
+    stdin ended). A child still blocked at the bound is killed and named.
+    """
+    child, cfg = _spawn(tmp_path, "warnings", **extra)
+    started = time.monotonic()
+    try:
+        marker = tmp_path / "warnings-marker.txt"
+        while not marker.exists():
+            if child.poll() is not None or time.monotonic() - started > BOUND:
+                break
+            time.sleep(0.1)
+        if not marker.exists():
+            _hung(
+                child,
+                cfg,
+                f"the proxy was still blocked {BOUND} s after it logged 256 KiB "
+                "of WARNING (writing a stderr pipe nobody reads)",
+            )
+        logged_after = time.monotonic() - started
+        closing = time.monotonic()
+        child.stdin.close()  # the client ends the session
+        try:
+            code = child.wait(timeout=BOUND)
+        except subprocess.TimeoutExpired:
+            _hung(child, cfg, f"the proxy did not exit {BOUND} s after stdin ended")
+        ended_after = time.monotonic() - closing
+        stderr = child.stderr.read()
+    finally:
+        child.kill()
+        _close(child.stdin, child.stdout, child.stderr)
+    return code, stderr, logged_after, ended_after
+
+
 class TestAliveButNotDrainingStderr:
     def test_a_stderr_pipe_nobody_reads_does_not_stop_the_proxy(self, tmp_path):
-        """Defect 1: 64 KiB of third-party WARNING, 16 pipes' worth, unread."""
-        child, cfg = _spawn(tmp_path, "warnings")
-        started = time.monotonic()
-        try:
-            marker = tmp_path / "warnings-marker.txt"
-            while not marker.exists():
-                if child.poll() is not None or time.monotonic() - started > BOUND:
-                    break
-                time.sleep(0.1)
-            if not marker.exists():
-                _hung(
-                    child,
-                    cfg,
-                    f"the proxy was still blocked {BOUND} s after it logged 64 KiB "
-                    "of WARNING (writing a stderr pipe nobody reads)",
-                )
-            logged_after = time.monotonic() - started
-            closing = time.monotonic()
-            child.stdin.close()  # the client ends the session
-            try:
-                code = child.wait(timeout=BOUND)
-            except subprocess.TimeoutExpired:
-                _hung(child, cfg, f"the proxy did not exit {BOUND} s after stdin ended")
-            ended_after = time.monotonic() - closing
-            stderr = child.stderr.read()
-        finally:
-            child.kill()
-            _close(child.stdin, child.stdout, child.stderr)
-        print(f"logged 64 KiB in {logged_after:.1f} s, exit {code} {ended_after:.1f} s")
+        """Defect 1: 256 KiB of third-party WARNING, 64 Windows pipes, unread."""
+        code, stderr, logged, ended = _alive_then_end(tmp_path)
+        print(f"logged 256 KiB in {logged:.1f} s, exit {code} {ended:.1f} s")
+        assert code == 0
+        assert stderr == b"", stderr[:500]
+        assert _log_text(tmp_path).count(KIB) == 256, "every line is in the file"
+
+    def test_a_log_dir_that_cannot_be_created_does_not_bring_stderr_back(
+        self, tmp_path
+    ):
+        """No file handler to attach: ``lastResort`` must not take its place."""
+        blocker = tmp_path / "blocker"
+        blocker.write_text("a file where the log directory should go")
+        code, stderr, logged, ended = _alive_then_end(
+            tmp_path, log_dir=blocker / "logs"
+        )
+        print(f"no log dir: logged in {logged:.1f} s, exit {code} {ended:.1f} s")
+        assert code == 0
+        assert stderr == b"", stderr[:500]
+
+    def test_a_log_file_that_cannot_be_opened_prints_no_logging_errors(self, tmp_path):
+        """``delay=True`` opens at the first record; its failure is not stderr's."""
+        code, stderr, logged, ended = _alive_then_end(tmp_path, unopenable_log=True)
+        print(f"unopenable file: logged in {logged:.1f} s, exit {code} {ended:.1f} s")
         assert code == 0
         assert stderr == b"", stderr[:500]
 
@@ -230,18 +294,51 @@ class TestAliveButNotDrainingStderr:
 
 
 class TestClientGone:
+    """The client has exited and closed all three pipes: exit 0, whatever is written."""
+
     def test_a_warning_logged_after_the_client_went_still_exits_0(self, tmp_path):
-        """Defect 2, the reviewer's case: 1 KB logged to the dead stderr."""
+        """Stdout writer meets EPIPE first. 1 KB logged to the dead stderr."""
         done = _gone(tmp_path, "gone-logged")
         print(f"gone-logged: exit {done.code} in {done.seconds:.1f} s")
         assert done.code == 0
         assert KIB in done.log
 
     def test_a_write_straight_to_the_dead_stderr_still_exits_0(self, tmp_path):
-        """Defect 2 without logging in the way: the descriptor itself is abandoned."""
+        """Stdout writer meets EPIPE first, with logging out of the way."""
         done = _gone(tmp_path, "gone-direct")
         print(f"gone-direct: exit {done.code} in {done.seconds:.1f} s")
         assert done.code == 0
+
+    @pytest.mark.parametrize("scenario", ["eof-warn", "eof-print", "eof-atexit"])
+    def test_the_usual_way_out_stdin_ends_first_exits_0(self, tmp_path, scenario):
+        """Nothing is ever written to stdout, so no EPIPE: the proxy ends on stdin EOF.
+
+        ``warnings.warn`` and a ``print`` to stderr after the loop, and a write
+        made while the interpreter is coming down (an ``atexit`` handler the
+        proxy's own code registered).
+        """
+        done = _gone(tmp_path, scenario)
+        print(f"{scenario}: exit {done.code} in {done.seconds:.1f} s")
+        assert done.code == 0
+
+
+class TestStderrWithALiveReaderIsLeftAlone:
+    def test_a_traceback_after_the_proxy_loop_still_reaches_it(self, tmp_path):
+        child, cfg = _spawn(tmp_path, "eof-after-loop")
+        try:
+            child.stdin.close()
+            try:
+                code = child.wait(timeout=BOUND)
+            except subprocess.TimeoutExpired:
+                _hung(child, cfg, f"the proxy did not end {BOUND} s after it failed")
+            stderr = child.stderr.read()
+        finally:
+            child.kill()
+            _close(child.stdin, child.stdout, child.stderr)
+        assert code != 0
+        assert b"RuntimeError: raised after the proxy loop ended" in stderr, stderr[
+            -500:
+        ]
 
 
 class TestStartupFailureIsStillSeen:
@@ -260,6 +357,52 @@ class TestStartupFailureIsStillSeen:
             _close(child.stdin, child.stdout, child.stderr)
         assert code != 0
         assert b"RuntimeError: the proxy failed to start" in stderr, stderr[-500:]
+
+
+class _Stderr:
+    def __init__(self, flush_error: BaseException | None) -> None:
+        self.flush_error = flush_error
+
+    def flush(self) -> None:
+        if self.flush_error is not None:
+            raise self.flush_error
+
+
+class TestTheExitGuard:
+    """``abandon_stderr_if_dead`` runs at exit, before the interpreter's own flush."""
+
+    @pytest.fixture
+    def abandoned(self, monkeypatch):
+        calls: list[int] = []
+        monkeypatch.setattr(reader_gone, "abandon_stderr", lambda: calls.append(1))
+        return calls
+
+    def test_a_stderr_that_flushes_is_never_redirected(self, monkeypatch, abandoned):
+        monkeypatch.setattr(sys, "stderr", _Stderr(None))
+        reader_gone.abandon_stderr_if_dead()
+        assert abandoned == []
+
+    @pytest.mark.parametrize(
+        "error", [BrokenPipeError(), OSError(22, "Invalid argument"), ValueError()]
+    )
+    def test_a_stderr_that_cannot_flush_is_redirected(
+        self, monkeypatch, abandoned, error
+    ):
+        monkeypatch.setattr(sys, "stderr", _Stderr(error))
+        reader_gone.abandon_stderr_if_dead()
+        assert abandoned == [1]
+
+    def test_quiet_stderr_leaves_logging_no_way_to_write_to_it(self, monkeypatch):
+        registered: list[object] = []
+        monkeypatch.setattr(logging, "raiseExceptions", True)
+        monkeypatch.setattr(logging, "lastResort", logging.lastResort)
+        monkeypatch.setattr(atexit, "register", lambda fn: registered.append(fn))
+        monkeypatch.setattr(atexit, "unregister", lambda _fn: None)
+        reader_gone.quiet_stderr()
+        reader_gone.quiet_stderr()
+        assert logging.raiseExceptions is False
+        assert logging.lastResort is None
+        assert registered == [reader_gone.abandon_stderr_if_dead] * 2
 
 
 class _Descriptor:

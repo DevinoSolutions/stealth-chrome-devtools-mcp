@@ -6,8 +6,11 @@ client, not a failure of the program. Two surfaces here answer it, and they must
 agree on what the event IS, so they share this one definition:
 
 * the ``stealthy`` CLI (``cli_call``) turns it into exit 141 and a quiet stdout;
-* the stdio proxy (``singleton._bridge``) turns it into a quiet normal exit,
-  and abandons its stderr with it (T-24809).
+* the stdio proxy (``singleton._bridge``) turns it into a quiet normal exit.
+
+The same proxy has a second, separate rule for its STDERR (T-24809, ``quiet_stderr``
+and ``abandon_stderr_if_dead``): a client that leaves usually ends stdin first and
+never sees stdout written, so it cannot hang on the stdout event.
 
 What the event looks like, measured
 -----------------------------------
@@ -40,6 +43,7 @@ A leaf: stdlib only.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import errno
 import logging
@@ -126,17 +130,65 @@ def abandon_stdout() -> None:
 
 
 def abandon_stderr() -> None:
-    """Point stderr at the void: the reader of THIS stream has gone.
+    """Point stderr at the void: nothing is going to read it again.
 
-    The stdio proxy's event (T-24809). Its client reads stdout, stdin AND stderr
-    through pipes it opened, and when it exits all three ends close together, so
-    a proxy that has just lost its stdout reader has lost its stderr reader too.
-    Anything still written there (a last-resort log line, a traceback, a
-    ``warnings`` text) stays in the buffer when the write fails, and the final
-    flush turns it into exit 120. Not part of :func:`abandon_stdout` because the
-    CLI's stderr is a terminal that outlives its stdout pipe.
+    Reached only through :func:`abandon_stderr_if_dead`, which has just seen a
+    flush of it fail. Not part of :func:`abandon_stdout`: the CLI's stderr is a
+    terminal that outlives its stdout pipe.
     """
     _abandon("stderr")
+
+
+def abandon_stderr_if_dead() -> None:
+    """At exit, flush stderr; if that fails, abandon it (T-24809).
+
+    A client that exits closes every pipe it held. Anything the proxy then writes
+    to its stderr (a ``warnings`` text, a ``print``, an ``atexit`` handler) fails
+    at the write and STAYS in the buffer, and the interpreter's own final flush
+    fails on it: exit 120. That happens whichever way the client left, the stdout
+    writer's EPIPE or, the usual way, stdin ending first with nothing ever
+    written to stdout, so this is not tied to either event.
+
+    It tries the flush instead of probing the pipe: the flush is exactly what
+    would fail at finalisation, it needs no platform test (Windows reports a dead
+    pipe as ``OSError(EINVAL)``, POSIX as ``BrokenPipeError`` because Python
+    ignores SIGPIPE, and both are ``OSError``), and a stderr somebody still reads
+    flushes, so it is never redirected. A zero-byte write would prove nothing:
+    POSIX returns 0 for it without looking at the readers.
+
+    What it cannot see is a write made AFTER it has run: :func:`quiet_stderr`
+    registers it at the proxy's start so that only a handler registered before
+    that, or the interpreter's own teardown, runs later.
+    """
+    try:
+        sys.stderr.flush()
+    except (OSError, ValueError, AttributeError):
+        # The buffered text cannot be delivered and never will be: dropping it is
+        # the point (``None``, a closed stream and a dead pipe all land here).
+        abandon_stderr()
+
+
+def quiet_stderr() -> None:
+    """Make the stdio proxy's stderr something that cannot decide how it ends.
+
+    Called once, first, from the proxy's start. A pipe nobody reads holds 4096
+    bytes on Windows, so a client that is alive and does not drain stderr blocked
+    the proxy in the logging module after a few warnings; and one that has gone
+    turned the buffered remainder into exit 120 (above).
+
+    * ``logging.lastResort`` is what writes a handler-less record (a dependency's
+      WARNING when ``configure_logging`` could not create the log directory) to
+      stderr, and ``logging.raiseExceptions`` is what makes a handler that fails
+      (a log file that cannot be opened when the first record arrives) print a
+      multi-KB "Logging error" there for every record. Both are switched off for
+      this process only. A record the proxy cannot file is then dropped, which is
+      the cost, instead of stalling the proxy.
+    * :func:`abandon_stderr_if_dead` runs at exit. Idempotent.
+    """
+    logging.raiseExceptions = False
+    logging.lastResort = None
+    atexit.unregister(abandon_stderr_if_dead)
+    atexit.register(abandon_stderr_if_dead)
 
 
 def _written_by_stdio_server(exc: BaseException) -> bool:
@@ -179,8 +231,8 @@ def quiet_when_reader_gone() -> Iterator[None]:
     """Let the stdio proxy end normally when its client has gone.
 
     Wrap the ``async with stdio_server()`` block. Whatever leaves it that
-    :func:`is_the_client_leaving` accepts ends the block quietly with stdout and
-    stderr abandoned (see :func:`_abandon`); anything else, a mixed group
+    :func:`is_the_client_leaving` accepts ends the block quietly with stdout
+    abandoned (see :func:`abandon_stdout`); anything else, a mixed group
     included, propagates unchanged.
     """
     try:
@@ -189,5 +241,4 @@ def quiet_when_reader_gone() -> Iterator[None]:
         if not is_the_client_leaving(exc):
             raise
         abandon_stdout()
-        abandon_stderr()
         logger.info("the stdio client went away; ending the proxy")

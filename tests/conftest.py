@@ -184,7 +184,14 @@ def _stealth_logger_hygiene():
         for lg in _stealth_loggers()
     }
     root_before = list(logging.getLogger().handlers)
+    last_resort, raise_exceptions = logging.lastResort, logging.raiseExceptions
     yield
+    # ``reader_gone.quiet_stderr`` (the proxy's start) switches both off and
+    # registers an exit guard; none of that is a later test's to inherit.
+    logging.lastResort, logging.raiseExceptions = last_resort, raise_exceptions
+    from stealth_chrome_devtools_mcp.embedded import reader_gone
+
+    atexit.unregister(reader_gone.abandon_stderr_if_dead)
     # ``configure_logging("proxy")`` also puts its file handler on ROOT (T-24809),
     # so what it added there goes too. Only a file handler: pytest's own capture
     # handlers come and go on root by themselves.

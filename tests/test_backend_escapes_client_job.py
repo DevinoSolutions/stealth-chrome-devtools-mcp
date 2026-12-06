@@ -65,6 +65,7 @@ _STILL_ACTIVE = 259
 _PID_READY_TIMEOUT = 60.0
 _ANNOUNCE_JOIN = 120.0
 _HELPER_EXIT_WAIT = 60.0
+_READER_JOIN = 10.0
 _CREATE_NO_WINDOW = 0x08000000
 
 _HELPER = '''\
@@ -403,6 +404,7 @@ def _exercise_once(tmp_path: Path, session_end: str) -> str | None:
         job = None
 
         _wait_for_exit(helper, _HELPER_EXIT_WAIT)
+        reader.join(_READER_JOIN)  # its output ends with the helper's: quick
         transcript = "\n".join(lines)  # all it said, to its end
         assert helper.poll() is not None, (
             f"the client's proxy outlived its own job ({session_end}); the pin "
