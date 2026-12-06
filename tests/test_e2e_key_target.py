@@ -560,10 +560,11 @@ async def test_an_honest_page_is_not_refused(
         ),
     )
     try:
-        # a timer that fires 0 ms later needs a key delay to fire before the next check
-        # (the login's own is 30 ms): without one the check can come first, and that
-        # refusal is the same on b18acc1b (T-24787, the timer window)
-        delay = 30 if name == "refocus-timer" else 0
+        # a timer that fires 0 ms later needs a key delay to fire before the next check:
+        # without one the check can come first, and that refusal is the same on b18acc1b
+        # (T-24787, the timer window). 30 ms (the login's own) lost that race once on the
+        # 2.1.75 macOS gate, at key 2 of 5; 250 ms leaves the timer room on a loaded runner
+        delay = 250 if name == "refocus-timer" else 0
         assert await _call(tool, iid, "#tb", text, delay) is True
 
         assert await _value(iid, "tb") == expected
