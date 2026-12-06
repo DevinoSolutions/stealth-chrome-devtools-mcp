@@ -214,12 +214,21 @@ def _still_running(process_handle) -> bool:
     return code.value == _STILL_ACTIVE
 
 
-def _read_until_pid(helper, sink: list[str]) -> None:
-    """Drain the helper's merged stdout/stderr until it announces the pid."""
-    for line in helper.stdout:
-        sink.append(line.rstrip())
-        if line.startswith("PID "):
-            return
+def _drain_helper_output(helper, sink: list[str], announced: threading.Event) -> None:
+    """Drain the helper's merged stdout/stderr to its end, flagging the pid line.
+
+    Not "until the pid": the helper lives on after it and keeps logging, and a
+    pipe nobody reads holds 4096 bytes on Windows, so a reader that stopped at
+    the pid left the helper to block on its next burst and a failure to be
+    reported as the wrong thing, with what it said lost (T-24809, as T-24808).
+    """
+    try:
+        for line in helper.stdout:
+            sink.append(line.rstrip())
+            if line.startswith("PID "):
+                announced.set()
+    finally:
+        announced.set()  # the helper's output ended: nothing more can announce
 
 
 # backend_launch.HANDBACK_TIMEOUT_PHRASE is the phrase _run_task logs when the
@@ -349,11 +358,14 @@ def _exercise_once(tmp_path: Path, session_end: str) -> str | None:
 
         helper.stdin.write("go\n")
         helper.stdin.flush()
-        reader = threading.Thread(target=_read_until_pid, args=(helper, lines))
+        announced = threading.Event()
+        reader = threading.Thread(
+            target=_drain_helper_output, args=(helper, lines, announced), daemon=True
+        )
         reader.start()
-        reader.join(_ANNOUNCE_JOIN)
+        announced_in_time = announced.wait(_ANNOUNCE_JOIN)
         transcript = "\n".join(lines)
-        assert not reader.is_alive(), f"helper never announced a pid:\n{transcript}"
+        assert announced_in_time, f"helper never announced a pid:\n{transcript}"
         pid_lines = [line for line in lines if line.startswith("PID ")]
         assert pid_lines, f"helper never announced a pid:\n{transcript}"
         backend_pid = int(pid_lines[-1].split()[1])
@@ -391,6 +403,7 @@ def _exercise_once(tmp_path: Path, session_end: str) -> str | None:
         job = None
 
         _wait_for_exit(helper, _HELPER_EXIT_WAIT)
+        transcript = "\n".join(lines)  # all it said, to its end
         assert helper.poll() is not None, (
             f"the client's proxy outlived its own job ({session_end}); the pin "
             f"cannot say anything about the backend:\n{transcript}"

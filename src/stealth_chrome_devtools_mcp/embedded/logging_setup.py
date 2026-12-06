@@ -815,6 +815,8 @@ def configure_logging(role: str) -> Path:
         handler.addFilter(CorrelationIdFilter())
         handler.setFormatter(logging.Formatter(LOG_FORMAT))
         logger.addHandler(handler)
+        if role == "proxy":  # T-24809: root's file too; no WARNING reaches stderr
+            logging.getLogger().addHandler(handler)
         logger.propagate = False
         level_name = get_settings().log_level.upper()
         logger.setLevel(getattr(logging, level_name, logging.INFO))

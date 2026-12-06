@@ -89,6 +89,32 @@ class TestConfigureLogging:
         after = logging.getLogger("stealth.proxy-idem").handlers[0]
         assert before is after
 
+    def test_the_proxy_root_carries_the_file_handler_so_warnings_skip_stderr(
+        self, tmp_path, monkeypatch
+    ):
+        """T-24809: a dependency's WARNING goes to the proxy file, not lastResort."""
+        monkeypatch.setenv("STEALTH_MCP_LOG_DIR", str(tmp_path))
+        root = logging.getLogger()
+        before = list(root.handlers)
+        log_path = configure_logging("proxy")
+        configure_logging("proxy")  # idempotent: the same one handler, once
+        added = [h for h in root.handlers if h not in before]
+        assert added == logging.getLogger("stealth.proxy").handlers
+        logging.getLogger("httpx").warning("a dependency's warning")
+        logging.getLogger("stealth.backend").warning("a debug_logger warning")
+        added[0].flush()
+        text = log_path.read_text(encoding="utf-8")
+        assert "a dependency's warning" in text
+        assert "a debug_logger warning" in text
+        assert text.count("a dependency's warning") == 1, "one line, not two"
+
+    def test_the_backend_root_is_left_alone(self, tmp_path, monkeypatch):
+        """Its stderr is ``backend-boot.log``: that part of F-303 is unchanged."""
+        monkeypatch.setenv("STEALTH_MCP_LOG_DIR", str(tmp_path))
+        before = list(logging.getLogger().handlers)
+        configure_logging("backend")
+        assert logging.getLogger().handlers == before
+
     def test_never_raises_when_log_dir_unwritable(self, tmp_path, monkeypatch):
         # A file where a directory is expected makes mkdir(parents=True) raise
         # OSError/NotADirectoryError — configure_logging must degrade silently
