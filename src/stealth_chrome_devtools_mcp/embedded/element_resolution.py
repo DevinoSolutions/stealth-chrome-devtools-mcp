@@ -450,40 +450,6 @@ async def retry_detached(
 REFIND_SECONDS = 2.0
 
 
-async def read_current(
-    tab: Tab,
-    element: Element,
-    selector: str,
-    read: Callable[[Element], Awaitable[_T]],
-) -> tuple[Element, _T]:
-    """``(element, answer)``: ``read`` of the element the page holds NOW.
-
-    ``read`` goes to ``element`` first. When Chrome says that element has left
-    (:func:`detached_element`) -- a framework re-mounted it, or input made the
-    page navigate (STEALTH-…-FQ) -- ``selector`` is resolved again and ``read``
-    goes to its current match, which the caller carries on with. Only a READ may
-    be passed: it is what gets re-run, so nothing is ever sent to the page twice.
-    No successor is a ``ToolError`` that says so.
-    """
-    try:
-        return element, await read(element)
-    except ProtocolException as exc:
-        if detached_element(exc) is None:
-            raise
-
-    async def attempt(budget: float) -> tuple[Element, _T]:
-        successor = await resolve_element(tab, selector, timeout=budget)
-        if not successor:
-            raise ToolError(
-                f"'{selector}' left the page and nothing matches it now, so it "
-                "could not be read again (what was already sent to it was not "
-                "repeated)"
-            )
-        return successor, await read(successor)
-
-    return await retry_detached(f"re-read {selector!r}", attempt, REFIND_SECONDS)
-
-
 async def act_on_current(  # noqa: PLR0913  PERMANENT(one message per outcome)
     tab: Tab,
     selector: str,

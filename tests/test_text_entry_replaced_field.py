@@ -268,12 +268,13 @@ async def test_a_paste_into_a_field_replaced_before_the_insert_goes_to_its_succe
 
 def test_there_is_no_second_way_to_focus_a_field_before_a_key():
     """Convention 4 (review of 3a97aca2): ``type_characters`` cannot be called without
-    a hook, and ``read_current`` no longer carries a page-world ``focus`` of its own."""
+    a hook, and the text tools have ONE way to find a field again after a key
+    (``Entry.find_successor``): ``element_resolution.read_current`` is gone."""
     from stealth_chrome_devtools_mcp.embedded import element_resolution
 
     parameters = inspect.signature(text_entry.type_characters).parameters
     assert parameters["before_key"].default is inspect.Parameter.empty
-    assert "focus" not in inspect.signature(element_resolution.read_current).parameters
+    assert not hasattr(element_resolution, "read_current")
 
 
 async def test_a_successor_that_looks_different_is_refused_and_one_that_looks_the_same_is_not():
@@ -305,3 +306,86 @@ async def test_a_successor_that_looks_different_is_refused_and_one_that_looks_th
             assert successor.value == "2"
             assert _typed(tab) == ""
         old.dom_focus = real_focus
+
+
+class _SuccessorPage(_Page):
+    """A page that, after the Nth key event, replaces ``old`` with ``successor``."""
+
+    def __init__(self, old, successor, *, after):
+        super().__init__(old)
+        self.after[after] = lambda: self._swap(old, successor)
+
+    def _swap(self, old, successor):
+        old.disconnected = True
+        self._select_result = successor
+
+
+async def test_a_successor_holding_the_wrong_text_is_not_a_success():
+    """Round 2, 1b/1c: a new node of the same look that holds the focus is accepted
+    after the last key only when it holds exactly the baseline plus the text."""
+    for carried in ("ohell", "hell", "hello"):
+        old = _Field([], value="")
+        successor = _Field([], value=carried)
+        successor.focused = True
+        tab = _SuccessorPage(old, successor, after=10)  # the last keyUp of "hello"
+        if carried == "hello":
+            assert await DOMHandler.type_text(tab, SELECTOR, "hello", delay_ms=0)
+        else:
+            with pytest.raises(ToolError, match="replaced by the page after 5 of 5"):
+                await DOMHandler.type_text(tab, SELECTOR, "hello", delay_ms=0)
+
+
+async def test_a_successor_that_was_already_on_the_page_is_never_a_successor():
+    """Round 2, 1a and 2: the selector may name another element that was there from
+    the start; a re-mounted field is a NEW node."""
+    old = _Field([], value="")
+    other = _Field([], value="")
+    other.focused = True
+    other.look = old.look  # the same look: only its id says it was already there
+    tab = _Page(old)
+    real_select_all = tab.query_selector_all
+
+    async def both(selector, *args, **kwargs):
+        await real_select_all(selector)
+        return [old, other]
+
+    tab.query_selector_all = both
+    tab.after[10] = lambda: (
+        setattr(old, "disconnected", True),
+        setattr(tab, "_select_result", other),
+    )
+    with pytest.raises(ToolError, match="replaced by the page after 5 of 5"):
+        await DOMHandler.type_text(tab, SELECTOR, "hello", delay_ms=0)
+    assert other.value == ""
+
+
+async def test_a_departed_enter_node_is_a_submit_only_when_nothing_holds_the_focus():
+    for idle, ok in ((True, True), (False, False)):
+        old = _Field([], value="")
+        old.multiline = True
+        tab = _Page(old)
+        gone = _Field([], value="")
+        gone.page_idle = idle
+        tab.after[6] = lambda old=old, tab=tab, gone=gone: (
+            setattr(old, "disconnected", True),
+            setattr(tab, "_select_result", gone),
+        )
+        call = DOMHandler.type_text(
+            tab, SELECTOR, "ab\n", delay_ms=0, parse_newlines=True
+        )
+        if ok:
+            assert await call is True
+        else:
+            with pytest.raises(ToolError, match="replaced by the page after 3 of 3"):
+                await call
+
+
+async def test_a_caret_in_another_part_of_the_editor_is_named():
+    class _Child(FakeTextField):
+        def __init__(self):
+            super().__init__(content_editable=True)
+            self.focusable = False  # Chrome: Element is not focusable
+
+    tab = FakeTab(select_result=_Child())
+    with pytest.raises(ToolError, match="the caret is in another part of the editor"):
+        await DOMHandler.type_text(tab, SELECTOR, "X", delay_ms=0, clear_first=False)

@@ -366,7 +366,9 @@ async def test_a_later_line_is_never_typed_into_the_successor_of_a_replaced_fiel
         assert await _value(iid, "other") == "keep-me"
         log = await eval_js(iid, "window.__log")
         assert log == ["tb=a", "tb=ab"], f"keys after the replacement: {log}"
-        assert resolutions == ["#tb"]
+        # the caller's resolution, and the one read-only look after the Enter that
+        # replaced the field (nothing is sent to what it finds)
+        assert resolutions == ["#tb", "#tb"]
     finally:
         await get_fn("close_instance")(instance_id=iid)
 
@@ -747,8 +749,13 @@ async def test_a_child_of_an_editing_host_is_not_typed_into_with_the_caret_elsew
     and the call refuses instead of typing elsewhere."""
     iid = await _raw_page(fixture_app_server, _EDITABLE.replace("__CARET__", "b"))
     try:
-        with pytest.raises(Exception, match="did not take the page's focus"):
+        with pytest.raises(
+            Exception, match="the caret is in another part of the editor"
+        ) as c:
             await _call(tool, iid, "#a", "X", clear_first=False)
+
+        assert "did not take the page's focus" in str(c.value)
+        assert "disabled" not in str(c.value)
 
         assert await eval_js(iid, "document.getElementById('a').textContent") == "aa"
         assert await eval_js(iid, "document.getElementById('b').textContent") == "bb"
@@ -781,5 +788,198 @@ async def test_the_editing_host_itself_is_typed_into(
         assert (
             await eval_js(iid, "document.getElementById('host').textContent")
         ).count("X") == 1
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+# ---------------------------------------------------------------------------
+# Round 2 (review of 1fde75c6): the last key's successor must be a NEW node that
+# holds exactly what was typed; an Enter that replaces the field; and the limit.
+# RED on 1fde75c6 measured as above (a ``git archive`` export, PYTHONPATH on its src).
+# ---------------------------------------------------------------------------
+
+_TWO_FORMS = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<form id="login"><input name="q" value=""></form>' +
+    '<form id="search" action="/elsewhere"><input name="q" value=""></form>');
+  const a = document.querySelector('#login input');
+  const b = document.querySelector('#search input');
+  a.addEventListener('keydown', (e) => { if (e.key === 'o') { a.remove(); b.focus(); } });
+  return true;
+})()"""
+
+
+async def test_a_field_that_was_already_on_the_page_is_not_the_successor_of_the_last_key(
+    fixture_app_server, tmp_empty_root
+):
+    """Round 2, 1a. RED on 1fde75c6, measured: ``True`` with the OTHER form's field
+    holding ``o``: the selector matched both inputs, the first was removed on the last
+    key and the second (same look, focused) was accepted as its re-mount. Now every
+    element the selector matched when the call began is recorded, and none of them can
+    be a successor."""
+    iid = await _raw_page(fixture_app_server, _TWO_FORMS)
+    try:
+        with pytest.raises(Exception, match=r"replaced by the page after 5 of 5"):
+            await _call("type_text", iid, "input[name=q]", "hello")
+
+        search = await eval_js(iid, "document.querySelector('#search input').value")
+        assert len(search) <= 1, search
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+_LAST_KEY_CLONE = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<input id="tb" value="old"><input id="other" value="keep-me">');
+  const tb = document.getElementById('tb');
+  tb.addEventListener('keydown', (e) => { if (e.key === 'o') {
+    if (__DROP__) e.preventDefault();
+    const clone = tb.cloneNode(true);
+    clone.value = tb.value;
+    tb.replaceWith(clone);
+    clone.focus();
+  } });
+  return true;
+})()"""
+
+
+@pytest.mark.parametrize("drop", ["false", "true"])
+async def test_a_same_look_clone_that_holds_the_wrong_text_is_not_a_success(
+    fixture_app_server, tmp_empty_root, drop
+):
+    """Round 2, 1b (``drop=false``) and 1c (``true``: the last key is cancelled).
+    RED on 1fde75c6, measured: ``True`` with ``ohell`` (1b) and ``hell`` (1c) in the
+    clone. A re-mounted field is accepted after the last key only when it holds
+    exactly what the baseline plus the text makes."""
+    iid = await _raw_page(fixture_app_server, _LAST_KEY_CLONE.replace("__DROP__", drop))
+    try:
+        with pytest.raises(Exception, match=r"replaced by the page after 5 of 5"):
+            await _call("type_text", iid, "#tb", "hello")
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+_IDENTICAL = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<form id="fm"><input class="f" value="1"><input class="f" value="2"></form>');
+  const one = document.querySelector('.f');
+  one.addEventListener('focus', () => {
+    const clone = one.cloneNode(true);
+    clone.setAttribute('value', '1');
+    one.remove();
+    document.getElementById('fm').appendChild(clone);
+  }, {once: true});
+  return true;
+})()"""
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_identical_looking_fields_the_second_is_not_the_successor_of_the_first(
+    fixture_app_server, tmp_empty_root, tool
+):
+    """Round 2, item 2. RED on 1fde75c6, measured: ``True`` with the PRE-EXISTING
+    second field holding ``pw``: the two fields have one fingerprint, so the
+    fingerprint alone could not tell them apart; their backend node ids can."""
+    iid = await _raw_page(fixture_app_server, _IDENTICAL)
+    try:
+        with pytest.raises(Exception, match="left the page, or the page replaced it"):
+            await _call(tool, iid, ".f", "pw")
+
+        values = await eval_js(
+            iid, "[...document.querySelectorAll('.f')].map(e => e.value).join(',')"
+        )
+        assert values == "2,1", values
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+_ENTER_REPLACES_AND_STEALS = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<textarea id="tb"></textarea><textarea id="other"></textarea>');
+  const tb = document.getElementById('tb');
+  const other = document.getElementById('other');
+  tb.addEventListener('keydown', (e) => { if (e.key === 'Enter') {
+    const clone = tb.cloneNode(true);
+    clone.value = tb.value;
+    tb.replaceWith(clone);
+    other.focus();
+  } });
+  return true;
+})()"""
+
+
+async def test_an_enter_that_replaces_the_field_and_focuses_another_is_not_a_submit(
+    fixture_app_server, tmp_empty_root
+):
+    """Round 2, item 3. RED on 1fde75c6, measured: ``True`` with ``other == "\\n"``:
+    after an Enter a field that is gone was always taken for a submit. Now it is one
+    only when the page holds the focus on nothing in particular (or the selector names
+    a new node that holds it); here another field holds it."""
+    iid = await _raw_page(fixture_app_server, _ENTER_REPLACES_AND_STEALS)
+    try:
+        with pytest.raises(Exception, match=r"replaced by the page after 3 of 3"):
+            await get_fn("type_text")(
+                instance_id=iid,
+                selector="#tb",
+                text="ab\n",
+                delay_ms=0,
+                parse_newlines=True,
+            )
+
+        assert await _value(iid, "other") == "\n"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+_STEAL_AND_RESTORE = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<input id="tb" value="old"><input id="other" value="">');
+  const tb = document.getElementById('tb');
+  const other = document.getElementById('other');
+  tb.addEventListener('keydown', (e) => { if (__COND__) other.focus(); });
+  other.addEventListener('keyup', () => tb.focus());
+  return true;
+})()"""
+
+
+async def test_known_limit_t24804_every_key_moved_away_and_back_is_not_detected_but_not_true(
+    fixture_app_server, tmp_empty_root
+):
+    """KNOWN LIMIT (T-24804, open): a page that moves the focus away on ``keydown`` and
+    back on ``keyup`` is not detected by the per-key checks (each one finds the field
+    focused), and every key's text goes to the other element. Measured: when EVERY key
+    does it the field is unchanged, so the final verification raises, and the sentence
+    no longer blames a read-only or disabled control without evidence: it says the
+    text did not arrive in the field and may have gone elsewhere. This test documents
+    that; when T-24804 detects it earlier, the sentence it pins will change."""
+    iid = await _raw_page(
+        fixture_app_server, _STEAL_AND_RESTORE.replace("__COND__", "true")
+    )
+    try:
+        with pytest.raises(Exception, match="may have gone to another element") as c:
+            await _call("type_text", iid, "#tb", "hello")
+
+        assert "did not arrive in the field" in str(c.value)
+        assert await _value(iid, "other") == "hello", "the text went elsewhere"
+        assert await _value(iid, "tb") == ""
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_known_limit_t24804_one_key_moved_away_and_back_can_still_return_true(
+    fixture_app_server, tmp_empty_root
+):
+    """KNOWN LIMIT (T-24804, open), stated as it is: when only SOME keys do it the
+    field's value changes (by the others), the verification passes, and the call
+    returns ``True`` although one key's text is in the other field. Documented, not
+    endorsed: it is the one case this change does not close."""
+    iid = await _raw_page(
+        fixture_app_server, _STEAL_AND_RESTORE.replace("__COND__", "e.key === 'h'")
+    )
+    try:
+        assert await _call("type_text", iid, "#tb", "hello") is True
+
+        assert await _value(iid, "other") == "h"
+        assert await _value(iid, "tb") == "ello"
     finally:
         await get_fn("close_instance")(instance_id=iid)

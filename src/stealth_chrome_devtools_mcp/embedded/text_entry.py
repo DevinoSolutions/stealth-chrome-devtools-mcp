@@ -64,20 +64,30 @@ The hook asks BEFORE it focuses, once a key is out: ``DOM.focus`` hands the focu
 so focusing first would hide that the last key's own handler had taken it (a ``keydown``
 that moves the focus sends that key's text to the other element, and the next focus
 makes everything look fine). So a key is judged by what the PREVIOUS key left behind,
-and the last key by one more check after it (:meth:`Entry.after_keys`): at most ONE
-key's text can reach another element in a call, and then the call stops and says so;
-it never answers ``True`` for a key that may have gone elsewhere.
+and the last key by one more check after it (:meth:`Entry.after_keys`): a key whose
+handler moves the focus and leaves it there costs at most ONE key's text elsewhere,
+and then the call stops and says so.
+
+What this does NOT see (T-24804, open): a page that moves the focus away on ``keydown``
+and gives it back before the next check (on ``keyup``, ``input`` or a timer) is not
+detected. Every key's text then goes to the other element, and the call can still
+return ``True`` when only some keys were so redirected (the value changed, by the
+others); when every key was, the field is unchanged and the verification below fails,
+saying the text did not arrive in the field and may have gone elsewhere.
 
 Only while NOTHING has been sent is a departure answered by resolving the caller's own
 selector again (nothing is typed yet, so a retry cannot duplicate anything); the
 focus, the clear and the baseline are then done on the successor, and only on a
-successor that passed the check AND looks like the field it replaces
-(:func:`element_focus.fingerprint`: tag, ``type``, ``name``, ``id``): the selector may
-now match a DIFFERENT element, and typing into that is not recovering. Once any key
-is out the field is never swapped for
-its successor: the call stops and says how many keys went where. A page that replaces
-its field on every key therefore fails on its second key, with that sentence, instead
-of typing wherever its focus happens to be.
+successor that is a NEW node (the backend ids of every element the selector matched
+when the call began are recorded, and none of them is a successor: a field that was
+already on the page is not a re-mounted one) AND looks like the field it replaces
+(:func:`element_focus.fingerprint`: tag, ``type``, ``name``, ``id``). Once any key is
+out nothing is typed into anything re-resolved: the call stops and says how many keys
+went where. A page that replaces its field on every key therefore fails on its second
+key, with that sentence, instead of typing wherever its focus happens to be. The one
+re-resolve after the LAST key only reads: a framework re-mount that keeps the focus
+(STEALTH-...-FQ) is read back through its successor, and only when that successor is a
+new node, holds the focus and holds exactly what the baseline plus the text makes.
 
 The tab and the element both arrive as arguments; what this module imports besides
 ``nodriver`` and ``tool_errors`` is the departure vocabulary of
@@ -99,9 +109,9 @@ from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.embedded.element_resolution import (
     REFIND_SECONDS,
     detached_element,
-    read_current,
     require_connected,
     resolve_element,
+    resolve_elements,
     retry_detached,
 )
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
@@ -328,10 +338,11 @@ def verify_received(selector: str, entered: str, before: str, after: str) -> Non
     raise ToolError(
         f"entered {len(entered)} character(s) into '{selector}' but the "
         f"element's text did not change (still {len(after)} character(s)) — "
-        "the page did not accept the input. The control may be read-only or "
-        "disabled, a non-text input type (range and color take neither typed "
-        "characters nor an insert), or governed by a script that cancels the "
-        "input."
+        "the text did not arrive in the field and may have gone to another "
+        "element, or the page did not accept the input. The control may be "
+        "read-only or disabled, a non-text input type (range and color take "
+        "neither typed characters nor an insert), or governed by a script that "
+        "cancels the input."
     )
 
 
@@ -369,6 +380,8 @@ async def take_focus(element: Element) -> None:
         return
     if refusal is None:
         raise NotHeldError("another element holds the page's focus")
+    if await element_focus.editable(element):
+        raise NotHeldError("the caret is in another part of the editor")
     raise NotHeldError(
         f"Chrome would not focus it: {getattr(refusal, 'message', refusal)}; it may "
         "be disabled, hidden or not an element that takes the focus"
@@ -405,6 +418,10 @@ class Entry:
         self.unit = unit
         self.sent = 0
         self.look: str | None = None
+        #: backend ids of every element the selector matched when the call began
+        self.known: set[int] = set()
+        #: the new node a field replaced by the last key was read back through
+        self.successor: Element | None = None
 
     def replaced(self) -> ToolError:
         """The sentence for a field the page replaced or removed. Counts and the
@@ -478,10 +495,13 @@ class Entry:
         Enter, which may submit and navigate the page away: a node that is gone is then
         no failure (the next step, if any, finds it gone and stops).
 
-        A node that is gone is also no failure when the selector's CURRENT match looks
-        like it and holds the focus (:meth:`successor_holds`): a framework re-mount
-        that keeps the focus, which is where that key's text went too
-        (STEALTH-...-FQ). Anything else is the departure, worded by :meth:`guard`.
+        A node that is gone is also no failure when the selector's CURRENT match is a
+        new node that looks like the field and holds the focus
+        (:meth:`find_successor`): a framework re-mount that keeps the focus, which is
+        where that key's text went too (STEALTH-...-FQ). After an Enter it is also none
+        when the page holds the focus on nothing in particular (the page navigated, or
+        the submit took the form away). Anything else is the departure, worded by
+        :meth:`guard`.
         """
         if not self.sent:
             return
@@ -490,26 +510,58 @@ class Entry:
         except ProtocolException as exc:
             if detached_element(exc) is None:
                 raise
-            if may_leave or await self.successor_holds():
-                return
-            raise
+            self.successor = await self.find_successor()
+            if self.successor is None and not (may_leave and await self.page_idle()):
+                raise
+            return
         if not held:
             raise NotHeldError("another element holds the page's focus")
 
-    async def successor_holds(self) -> bool:
-        """Whether the selector now names an element that looks like the field and holds
-        the focus. Reads only: nothing is sent to it, and it is not typed into."""
+    async def find_successor(self) -> Element | None:
+        """The element the selector names now, when it is a re-mounted field: a node
+        that was not on the page when the call began, that looks like the field, and
+        that holds the focus. Reads only: nothing is sent to it."""
         try:
-            successor = await resolve_element(
+            found = await resolve_element(
                 self.tab, self.selector, timeout=REFIND_SECONDS
             )
-            return bool(
-                successor
-                and await element_focus.fingerprint(successor) == self.look
-                and await element_focus.holds(successor)
-            )
+            if (
+                found
+                and found.backend_node_id not in self.known
+                and await element_focus.fingerprint(found) == self.look
+                and await element_focus.holds(found)
+            ):
+                return found
         except ProtocolException:
-            return False
+            pass
+        return None
+
+    async def page_idle(self) -> bool:
+        """Whether the page's focus is on nothing in particular, or the page is going
+        away: what an Enter that submitted leaves behind."""
+        try:
+            body = await resolve_element(self.tab, "body", timeout=0)
+            return body is None or await element_focus.idle(body)
+        except ProtocolException:
+            return True
+
+    async def read_back(self, element: Element, before: str, entered: str) -> str:
+        """What the field holds after the keys of a step. A field the last key replaced
+        is read through the successor :meth:`after_keys` accepted, and only if that
+        holds exactly ``before + entered``: anything else means the text did not all
+        go where the tool looked, which is the replaced sentence, never a success."""
+        try:
+            return await self.read(element)
+        except ProtocolException as exc:
+            if detached_element(exc) is None:
+                raise
+            successor = self.successor or await self.find_successor()
+            if successor is None:
+                raise self.replaced() from exc
+            after = await self.read(successor)
+            if after != before + entered:
+                raise self.replaced() from exc
+            return after
 
     async def read(self, element: Element) -> str:
         """What ``element`` holds, asked only of a node that is still in a document: a
@@ -529,11 +581,26 @@ class Entry:
             await take_focus(element)
             await clear_via_keyboard(self.tab)
 
-    async def same_field(self, element: Element) -> None:
-        """Remember what the first field looks like, and refuse a successor that looks
-        like something else: re-resolving the selector may find a different element
-        (the next of several matches), and that is not the field that was meant. A
-        successor of the same tag, ``type``, ``name`` and ``id`` is accepted."""
+    async def note_matches(self) -> None:
+        """Record every element the selector matches NOW, before anything is focused: a
+        field the page replaces gets a new backend node id, so an element that was
+        already on the page can never be mistaken for its successor."""
+        ids = {self.element.backend_node_id}
+        try:
+            for found in await resolve_elements(self.tab, self.selector, timeout=0):
+                ids.add(found.backend_node_id)
+        except ProtocolException:
+            pass
+        self.known = ids
+
+    async def same_field(self, element: Element, *, successor: bool) -> None:
+        """Remember what the first field looks like, and refuse a successor that is not
+        the field: re-resolving the selector may find an element that was already on
+        the page (the next of several matches) or one that looks like something else,
+        and typing into that is not recovering. A NEW node of the same tag, ``type``,
+        ``name`` and ``id`` is accepted."""
+        if successor and element.backend_node_id in self.known:
+            raise self.replaced()
         look = await element_focus.fingerprint(element)
         if self.look is None:
             self.look = look
@@ -556,12 +623,14 @@ class Entry:
         sentence for a field that never stayed.
         """
         held = [self.element]
+        await self.note_matches()
 
         async def attempt(budget: float) -> tuple[Element, str]:
+            fresh = not held
             element = (
-                held.pop()
-                if held
-                else await resolve_element(self.tab, self.selector, timeout=budget)
+                await resolve_element(self.tab, self.selector, timeout=budget)
+                if fresh
+                else held.pop()
             )
             if not element:
                 raise ToolError(
@@ -570,7 +639,7 @@ class Entry:
                     "field."
                 )
             async with self.guard():
-                await self.same_field(element)
+                await self.same_field(element, successor=fresh)
                 await take_focus(element)
                 await asyncio.sleep(_SETTLE_S)
                 if clear_first:
@@ -655,7 +724,7 @@ async def type_lines(  # noqa: PLR0913  PERMANENT(function interface)
             async with entry.guard():
                 before = await act(current)
         if kind == "text":
-            _, after = await read_current(tab, current, selector, entry.read)
+            after = await entry.read_back(current, before, line)
             verify_received(selector, line, before, after)
         elif kind:
             await asyncio.sleep(delay)
@@ -692,5 +761,5 @@ async def paste(
 
     current, before = await entry.first(act, clear_first=clear_first)
     if text:
-        _, after = await read_current(tab, current, selector, entry.read)
+        after = await entry.read_back(current, before, text)
         verify_received(selector, text, before, after)

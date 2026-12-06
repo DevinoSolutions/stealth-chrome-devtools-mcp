@@ -7,6 +7,7 @@ tests keep writing ``from fakes import ...``.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 from pathlib import Path
@@ -331,6 +332,9 @@ class AppliesOverCdp:
         return self._log("contexts")
 
 
+_NODE_IDS = itertools.count(100)
+
+
 class FakeTextField(AppliesOverCdp):
     """A nodriver ``Element`` double for a text control, PAGE-BACKED (F-873).
 
@@ -384,6 +388,10 @@ class FakeTextField(AppliesOverCdp):
         self.multiline = multiline
         self.focused = False
         self.focusable = True
+        #: a node of its own, as a real one is: a successor is a NEW backend id
+        self.backend_node_id = cdp_dom.BackendNodeId(next(_NODE_IDS))
+        #: what the idle read answers (nothing in particular holds the focus)
+        self.page_idle = False
         #: what ``element_focus.fingerprint`` answers (tag, type, name, id)
         self.look = "INPUTtexttb"
         self.apply_calls: list[str] = []
@@ -412,8 +420,12 @@ class FakeTextField(AppliesOverCdp):
         connectivity = self._connectivity_answer(js_function)
         if connectivity is not None:
             return connectivity
+        if "'documentElement'" in js_function:
+            return self.page_idle
         if "'activeElement'" in js_function:
             return "gone" if self.disconnected else self.focused
+        if "'isContentEditable'" in js_function:
+            return self.content_editable
         if "getAttribute" in js_function:
             return self.look
         if "focus()" in js_function:
