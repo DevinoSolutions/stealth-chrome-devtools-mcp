@@ -1,7 +1,6 @@
 """DOM manipulation and element interaction utilities."""
 
 import asyncio
-import functools
 import time
 from pathlib import Path
 from typing import Any
@@ -23,7 +22,6 @@ from stealth_chrome_devtools_mcp.embedded.element_resolution import (
     act_on_current,
     detached_element,
     node_is_visible,
-    read_current,
     refresh_element,
     require_connected_or,
     resolve_by_text,
@@ -504,14 +502,11 @@ class DOMHandler:
         """
         Type text with human-like delays and optional newline parsing.
 
-        Every key press and the "did the page take it" check belong to
-        ``text_entry``; what lives here is the ORDER (F-873). A line's
-        characters are verified BEFORE that line's Enter, never after: an Enter
-        that submits may navigate the page away, and a read against the
-        detached element would report a failure the page had in fact accepted.
-        An empty line is skipped entirely, which is what keeps the common
-        ``"query\\n"`` \u2014 type, submit, done \u2014 from reading back across its own
-        navigation.
+        Every key press, the order of a line's characters and its Enter, and the
+        "did the page take it" check belong to ``text_entry.type_lines`` (F-873,
+        T-24641): what lives here is the resolve. A field the page replaced after
+        it was resolved is re-resolved before the first key only; once a key is
+        out, the call stops with the number of keys that went where.
 
         Args:
             tab (Tab): The browser tab object.
@@ -536,36 +531,16 @@ class DOMHandler:
             if not element:
                 raise ToolError(f"Element not found: {selector}")
 
-            await element.focus()
-            await asyncio.sleep(0.1)
-
-            if clear_first:
-                try:
-                    await element.apply(text_entry.CLEAR_JS)
-                except Exception as e:
-                    debug_logger.log_debug("dom_handler", "type_text", str(e))
-                    await text_entry.clear_via_keyboard(tab)
-                await asyncio.sleep(0.1)
-
-            delay = delay_ms / 1000
-            lines = text.split("\n") if parse_newlines else [text]
-            read = functools.partial(text_entry.entered_text, selector=selector)
-            for index, line in enumerate(lines):
-                if line:
-                    element, before = await read_current(
-                        tab, element, selector, read, focus=True
-                    )
-                    await text_entry.type_characters(tab, element, line, delay)
-                    element, after = await read_current(tab, element, selector, read)
-                    text_entry.verify_received(selector, line, before, after)
-                if index < len(lines) - 1:
-                    # Enter goes to the focused element: focus the one the page
-                    # holds now (a focus is safe to re-run, nothing is re-sent).
-                    element, _ = await read_current(
-                        tab, element, selector, lambda held: held.focus()
-                    )
-                    await text_entry.press_enter(tab, shift=shift_enter)
-                    await asyncio.sleep(delay)
+            await text_entry.type_lines(
+                tab,
+                element,
+                selector,
+                text,
+                clear_first=clear_first,
+                delay=delay_ms / 1000,
+                parse_newlines=parse_newlines,
+                shift_enter=shift_enter,
+            )
 
             return True
 
@@ -601,33 +576,14 @@ class DOMHandler:
                 be read back, or the insert was delivered and the element's text
                 did not move.
         """
-        from nodriver import cdp
-
         try:
             element = await resolve_element(tab, selector)
             if not element:
                 raise ToolError(f"Element not found: {selector}")
 
-            await element.focus()
-            await asyncio.sleep(0.1)
-
-            if clear_first:
-                try:
-                    await element.apply(text_entry.CLEAR_JS)
-                except Exception as e:
-                    debug_logger.log_debug("dom_handler", "paste_text", str(e))
-                    await text_entry.clear_via_keyboard(tab)
-                await asyncio.sleep(0.1)
-
-            if not text:
-                await tab.send(cdp.input_.insert_text(text))
-                return True
-
-            read = functools.partial(text_entry.entered_text, selector=selector)
-            held, before = await read_current(tab, element, selector, read, focus=True)
-            await tab.send(cdp.input_.insert_text(text))
-            _, after = await read_current(tab, held, selector, read)
-            text_entry.verify_received(selector, text, before, after)
+            await text_entry.paste(
+                tab, element, selector, text, clear_first=clear_first
+            )
 
             return True
 

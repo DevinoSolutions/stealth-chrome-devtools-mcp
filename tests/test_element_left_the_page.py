@@ -52,7 +52,9 @@ from fakes_elements import PageThrew
 from stealth_chrome_devtools_mcp.embedded import (
     click_target,
     dom_handler,
+    element_focus,
     element_resolution,
+    login_form_action,
 )
 from stealth_chrome_devtools_mcp.embedded.dom_handler import DOMHandler
 from stealth_chrome_devtools_mcp.embedded.element_resolution import (
@@ -1134,6 +1136,10 @@ async def test_the_one_connectivity_read_builds_every_script_that_asks():
         ("SYNTHETIC_JS", click_target.SYNTHETIC_JS),
         ("VISIBLE_JS", element_resolution.VISIBLE_JS),
         ("AIM_JS", click_target.AIM_JS),
+        ("HELD_JS", element_focus.HELD_JS),
+        ("ASK_JS", element_focus.ASK_JS),
+        ("ASK_IN_HOST_JS", element_focus.ASK_IN_HOST_JS),
+        ("login _CLEAR_JS", login_form_action._CLEAR_JS),
     ):
         assert click_target.CONNECTIVITY_JS in js, name
         assert re.search(r"\belem\.isConnected\b", js) is None, name

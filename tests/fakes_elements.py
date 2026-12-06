@@ -62,95 +62,6 @@ def fake_element(node_id: int = 1, **attrs: Any) -> SimpleNamespace:
     return SimpleNamespace(node_id=cdp_dom.NodeId(node_id), **attrs)
 
 
-class FakeTextField:
-    """A nodriver ``Element`` double for a text control, PAGE-BACKED (F-873).
-
-    Models the one thing the typing path depends on and nothing else: a CDP key
-    event carrying ``text`` inserts that text at the caret — **only if the
-    control accepts typed characters**. ``accepts=False`` is the whole of
-    F-873's "reported success, typed nothing" class: a ``readonly`` input, a
-    ``range``/``date``/``color`` control, or a page whose script cancels the
-    key. In every one of them Chrome DELIVERS the events and the value never
-    moves (measured on Chrome 152 — see the finding's §2 matrix), which is why
-    a double that simply appended whatever it was sent could not express the
-    defect at all.
-
-    ``"\\r"``/``"\\n"`` are deliberately NOT inserted into a single-line
-    control: a literal newline character is dropped by Chrome (measured), so
-    the ONLY thing that can produce a newline or a submit is a real Enter key
-    press, which is what the Enter pins assert against ``FakeTab.cdp_frames``.
-
-    ``content_editable=True`` is the OTHER control shape the typing path has to
-    hold: such an element has no ``.value`` at all (measured — it is
-    ``undefined``), it carries its text in ``textContent``, and it takes an
-    Enter as a newline where a single-line ``<input>`` drops it. The double
-    reports itself as ``editable`` in the read-back so the surrounding contract
-    is pinnable here; whether the JS picks the right property is the page's to
-    evaluate and its witness is a real Chrome
-    (``tests/test_e2e_hard_dom.py::test_contenteditable_and_multiselect``).
-
-    The read-back answer is COMPUTED from this object's own state, never
-    supplied by the test, so no fixture here can quietly encode the bug.
-    """
-
-    def __init__(
-        self,
-        value: str = "",
-        accepts: bool = True,
-        content_editable: bool = False,
-        multiline: bool = False,
-    ) -> None:
-        self.value = value
-        self.accepts = accepts
-        self.content_editable = content_editable
-        self.multiline = multiline
-        self.focused = False
-        self.apply_calls: list[str] = []
-
-    async def focus(self) -> None:
-        self.focused = True
-
-    async def apply(self, js_function: str, *args: Any, **kwargs: Any) -> Any:
-        """``Element.apply`` — ``Runtime.callFunctionOn(returnByValue=True)``.
-
-        Answers the three functions the typing path sends: the focus call, the
-        programmatic clear, and the read-back (whose answer is a JSON STRING,
-        which is what ``return_by_value`` really hands back).
-        """
-        self.apply_calls.append(js_function)
-        if "focus()" in js_function:
-            self.focused = True
-            return None
-        if "elem.value = ''" in js_function:
-            self.value = ""
-            return None
-        if "JSON.stringify" in js_function:
-            return json.dumps({"editable": self.content_editable, "text": self.value})
-        return None
-
-    def receive(self, params: dict[str, Any]) -> None:
-        """Insert one key event's ``text``, the way the renderer would."""
-        text = params.get("text")
-        if not text or params.get("type") == "keyUp":
-            return
-        self.insert(text)
-
-    def insert(self, text: str) -> None:
-        """Commit *text* at the caret — the ONE place this double changes value.
-
-        Both entry seams land here: a key event carrying ``text``
-        (``Input.dispatchKeyEvent``) and ``paste_text``'s single
-        ``Input.insertText`` (F-876). One home, because the whole point of the
-        double is that a control which refuses one refuses the other, which is
-        what the F-876 matrix measured on Chrome 152.
-        """
-        if not text or not self.accepts:
-            return
-        if text in ("\r", "\n") and not (self.multiline or self.content_editable):
-            return
-        self.value += "\n" if text == "\r" else text
-
-
 class PageThrew(Exception):  # noqa: N818  PERMANENT(a page-side throw, not an error of the test)
     """What a page script throws: ``value`` is the thrown JavaScript value.
 
@@ -252,6 +163,9 @@ class _ApplyTab:
                     )
             owner.open_groups.append(params.get("objectGroup"))
             return {"object": {"type": "object", "objectId": "fake"}}
+        if method == "DOM.focus":
+            owner.dom_focus()
+            return {}
         if method == "Runtime.releaseObjectGroup":
             if owner.release_error is not None:
                 raise owner.release_error
@@ -383,6 +297,10 @@ class AppliesOverCdp:
             return None
         return state
 
+    def dom_focus(self) -> None:
+        """``DOM.focus``: only a double of a control that can take the focus answers."""
+        raise AssertionError("unexpected command DOM.focus")
+
     @property
     def tab(self) -> _ApplyTab:
         # ONE tab per node, as a real ``Element`` has: what a read remembers about
@@ -411,6 +329,120 @@ class AppliesOverCdp:
     @property
     def resolved_contexts(self) -> list[Any]:
         return self._log("contexts")
+
+
+class FakeTextField(AppliesOverCdp):
+    """A nodriver ``Element`` double for a text control, PAGE-BACKED (F-873).
+
+    Models the one thing the typing path depends on and nothing else: a CDP key
+    event carrying ``text`` inserts that text at the caret — **only if the
+    control accepts typed characters**. ``accepts=False`` is the whole of
+    F-873's "reported success, typed nothing" class: a ``readonly`` input, a
+    ``range``/``date``/``color`` control, or a page whose script cancels the
+    key. In every one of them Chrome DELIVERS the events and the value never
+    moves (measured on Chrome 152 — see the finding's §2 matrix), which is why
+    a double that simply appended whatever it was sent could not express the
+    defect at all.
+
+    ``"\\r"``/``"\\n"`` are deliberately NOT inserted into a single-line
+    control: a literal newline character is dropped by Chrome (measured), so
+    the ONLY thing that can produce a newline or a submit is a real Enter key
+    press, which is what the Enter pins assert against ``FakeTab.cdp_frames``.
+
+    ``content_editable=True`` is the OTHER control shape the typing path has to
+    hold: such an element has no ``.value`` at all (measured — it is
+    ``undefined``), it carries its text in ``textContent``, and it takes an
+    Enter as a newline where a single-line ``<input>`` drops it. The double
+    reports itself as ``editable`` in the read-back so the surrounding contract
+    is pinnable here; whether the JS picks the right property is the page's to
+    evaluate and its witness is a real Chrome
+    (``tests/test_e2e_hard_dom.py::test_contenteditable_and_multiselect``).
+
+    The read-back answer is COMPUTED from this object's own state, never
+    supplied by the test, so no fixture here can quietly encode the bug.
+
+    **Where the keys go (T-24641).** ``focused`` is whether this node is the page's
+    focused element: ``DOM.focus`` (the product's own command, answered by
+    :meth:`dom_focus`) sets it, and the held-focus read answers from it. A node the
+    page REPLACED (``disconnected``, from :class:`AppliesOverCdp`) keeps answering
+    every read, answers the connectivity read ``no`` and the focus read ``gone``,
+    takes no focus and hears no key; ``focusable=False`` is Chrome's "Element is not
+    focusable". The tab routes a key to the field its latest resolution handed out
+    when that field is ``focused``.
+    """
+
+    def __init__(
+        self,
+        value: str = "",
+        accepts: bool = True,
+        content_editable: bool = False,
+        multiline: bool = False,
+    ) -> None:
+        self.value = value
+        self.accepts = accepts
+        self.content_editable = content_editable
+        self.multiline = multiline
+        self.focused = False
+        self.focusable = True
+        self.apply_calls: list[str] = []
+
+    async def focus(self) -> None:
+        """``Element.focus``: ``node.focus()`` in the PAGE's world."""
+        if not self.disconnected:
+            self.focused = True
+
+    def dom_focus(self) -> None:
+        """``DOM.focus``: the browser's own command, which no script can replace."""
+        if self.disconnected or not self.focusable:
+            raise ProtocolException(
+                {"message": "Element is not focusable", "code": -32000}
+            )
+        self.focused = True
+
+    async def apply(self, js_function: str, *args: Any, **kwargs: Any) -> Any:
+        """``Element.apply`` — ``Runtime.callFunctionOn(returnByValue=True)``.
+
+        Answers the three functions the typing path sends: the focus call, the
+        programmatic clear, and the read-back (whose answer is a JSON STRING,
+        which is what ``return_by_value`` really hands back).
+        """
+        self.apply_calls.append(js_function)
+        connectivity = self._connectivity_answer(js_function)
+        if connectivity is not None:
+            return connectivity
+        if "'activeElement'" in js_function:
+            return "gone" if self.disconnected else self.focused
+        if "focus()" in js_function:
+            self.focused = True
+            return None
+        if "elem.value = ''" in js_function:
+            self.value = ""
+            return None
+        if "JSON.stringify" in js_function:
+            return json.dumps({"editable": self.content_editable, "text": self.value})
+        return None
+
+    def receive(self, params: dict[str, Any]) -> None:
+        """Insert one key event's ``text``, the way the renderer would."""
+        text = params.get("text")
+        if not text or params.get("type") == "keyUp":
+            return
+        self.insert(text)
+
+    def insert(self, text: str) -> None:
+        """Commit *text* at the caret — the ONE place this double changes value.
+
+        Both entry seams land here: a key event carrying ``text``
+        (``Input.dispatchKeyEvent``) and ``paste_text``'s single
+        ``Input.insertText`` (F-876). One home, because the whole point of the
+        double is that a control which refuses one refuses the other, which is
+        what the F-876 matrix measured on Chrome 152.
+        """
+        if not text or not self.accepts or self.disconnected:
+            return
+        if text in ("\r", "\n") and not (self.multiline or self.content_editable):
+            return
+        self.value += "\n" if text == "\r" else text
 
 
 class FakeClickTarget(AppliesOverCdp):

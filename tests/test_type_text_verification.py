@@ -333,6 +333,16 @@ class _ReplacedField(FakeTextField):
         if self.gone:
             raise left_the_document(DETACHED)
         await super().focus()
+        self._focus_heard()
+
+    def dom_focus(self):
+        """``DOM.focus``, which the product uses now: the same hook, the same reply."""
+        if self.gone:
+            raise left_the_document(DETACHED)
+        super().dom_focus()
+        self._focus_heard()
+
+    def _focus_heard(self):
         hook, self.on_focus = self.on_focus, None
         if hook is not None:
             hook()
@@ -412,19 +422,23 @@ async def test_a_field_that_left_with_no_successor_is_reported_and_not_retyped(
     assert _typed(tab) == "abc"
 
 
-async def test_the_line_after_an_enter_goes_into_the_re_mounted_field():
-    """An Enter that makes the page re-render: the next line is read and typed
-    through the field the page holds now, and the first line is not re-sent."""
+async def test_the_line_after_an_enter_is_not_typed_into_the_re_mounted_field():
+    """T-24641 (review of 91e29435, MEDIUM): an Enter that makes the page replace
+    its field is the last key the old field gets. The next line used to be typed
+    into the successor (at the START of it, when it was a fresh node) and the tool
+    answered ``True``. Once a key is out the call never continues into a
+    successor: it stops, says how many keys went where, and sends nothing more."""
     field = _ReplacedField()
     tab = _RemountingTab(field, after=6, keep=True)  # "ab" (4), then Enter (2)
 
-    assert await DOMHandler.type_text(
-        tab, SELECTOR, "ab\ncd", delay_ms=0, parse_newlines=True
-    )
+    with pytest.raises(ToolError, match=r"replaced by the page after 3 of 5"):
+        await DOMHandler.type_text(
+            tab, SELECTOR, "ab\ncd", delay_ms=0, parse_newlines=True
+        )
 
     assert field.value == "ab"
-    assert tab.successor.value == "abcd"
-    assert _typed(tab) == "abcd"
+    assert tab.successor.value == "ab"  # what the page carried over, untouched
+    assert _typed(tab) == "ab"
 
 
 async def test_paste_reads_back_through_the_re_mounted_field():
@@ -438,19 +452,22 @@ async def test_paste_reads_back_through_the_re_mounted_field():
     assert len(inserts) == 1
 
 
-async def test_an_enter_after_the_re_mount_reaches_the_successor():
-    """Codex review, MEDIUM: the read-back found a successor the page had not
-    focused, and the Enter that followed went to whatever held the focus. The
-    tool answered True and the field never got its newline (or its submit)."""
+async def test_an_enter_is_not_sent_to_the_successor_of_a_replaced_field():
+    """T-24641: the same stop for the Enter. Codex's review of an earlier fix found
+    the Enter going to whatever held the focus after a re-mount; the answer is now
+    that it goes nowhere, and the tool says so instead of answering ``True``."""
     field = _ReplacedField()
     successor = FakeTextField(value="abc", multiline=True)
     tab = _RemountingTab(field, after=6, keep=True, successor=successor)
 
-    assert await DOMHandler.type_text(
-        tab, SELECTOR, "abc\n", delay_ms=0, parse_newlines=True
-    )
+    with pytest.raises(ToolError, match=r"replaced by the page after 3 of 4"):
+        await DOMHandler.type_text(
+            tab, SELECTOR, "abc\n", delay_ms=0, parse_newlines=True
+        )
 
-    assert successor.value == "abc\n"
+    assert successor.value == "abc"
+    assert _typed(tab) == "abc"
+    assert not [p for p in _key_frames(tab, type_="keyDown") if p.get("key") == "Enter"]
 
 
 class _FocusRewritingField(FakeTextField):
@@ -460,6 +477,11 @@ class _FocusRewritingField(FakeTextField):
         if not self.focused:
             self.value = self.value.strip()
         await super().focus()
+
+    def dom_focus(self):
+        if not self.focused:
+            self.value = self.value.strip()
+        super().dom_focus()
 
 
 async def test_a_focus_listener_on_the_successor_is_not_credited_as_the_paste():
@@ -521,35 +543,35 @@ class _LeavesAfterOneRead(_ReplacedField):
         return answer
 
 
-async def test_the_enter_reaches_a_field_that_was_re_mounted_twice():
-    """Codex review of f67752f4, MEDIUM: the focus before the Enter ran outside
-    the re-resolve, so a successor that left again made the tool fail without
-    sending the Enter, although the page held a field for it."""
+async def test_a_field_re_mounted_twice_still_gets_no_enter():
+    """T-24641: the successor the read-back found leaves again; the Enter belongs to
+    the field that was typed into, which is gone, so it is sent to neither."""
     field = _ReplacedField()
     first = _LeavesAfterOneRead(value="abc")
     second = FakeTextField(value="abc", multiline=True)
     tab = _RemountingTab(field, after=6, keep=True, successor=first)
     first.then = (tab, second)
 
-    assert await DOMHandler.type_text(
-        tab, SELECTOR, "abc\n", delay_ms=0, parse_newlines=True
-    )
+    with pytest.raises(ToolError, match=r"replaced by the page after 3 of 4"):
+        await DOMHandler.type_text(
+            tab, SELECTOR, "abc\n", delay_ms=0, parse_newlines=True
+        )
 
-    assert second.value == "abc\n"
+    assert second.value == "abc"
     assert _typed(tab) == "abc"
 
 
-async def test_an_empty_line_s_enter_reaches_the_re_mounted_field():
-    """Codex review of f67752f4, MEDIUM: an Enter on an empty line skipped the
-    re-resolve. The first Enter made the page re-mount its field, the second
-    went to whatever held the focus, and the tool still reported success."""
+async def test_an_empty_line_s_enter_is_not_sent_after_the_field_was_re_mounted():
+    """T-24641: the first Enter makes the page re-mount its field; the second (an
+    empty line) used to reach the successor and the tool reported success."""
     field = _ReplacedField(multiline=True)
     successor = FakeTextField(value="ab\n", multiline=True)
     tab = _RemountingTab(field, after=6, keep=True, successor=successor)
 
-    assert await DOMHandler.type_text(
-        tab, SELECTOR, "ab\n\ncd", delay_ms=0, parse_newlines=True
-    )
+    with pytest.raises(ToolError, match=r"replaced by the page after 3 of 6"):
+        await DOMHandler.type_text(
+            tab, SELECTOR, "ab\n\ncd", delay_ms=0, parse_newlines=True
+        )
 
-    assert successor.value == "ab\n\ncd"
-    assert _typed(tab) == "abcd"
+    assert successor.value == "ab\n"
+    assert _typed(tab) == "ab"
