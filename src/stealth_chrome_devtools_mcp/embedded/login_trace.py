@@ -42,11 +42,10 @@ from __future__ import annotations
 import contextvars
 import html
 import re
-import time
 import urllib.parse
 from typing import cast
 
-from stealth_chrome_devtools_mcp.embedded import secret_registry
+from stealth_chrome_devtools_mcp.embedded import secret_clock, secret_registry
 
 #: Most steps one login records; the rest are counted in a final ``dropped`` step.
 MAX_STEPS = 60
@@ -69,7 +68,7 @@ Step = dict[str, object]
 
 class _Trace:
     def __init__(self) -> None:
-        self.started = time.monotonic()
+        self.started = secret_clock.now()
         self.label = ""
         self.steps: list[Step] = []
         self.dropped = 0
@@ -280,7 +279,7 @@ def at(did: str) -> None:
     step: Step = {
         "n": len(trace.steps) + 1,
         "did": did,
-        "ms": int((time.monotonic() - trace.started) * 1000),
+        "ms": int((secret_clock.now() - trace.started) * 1000),
     }
     if trace.page:
         step["page"] = trace.page
@@ -295,7 +294,7 @@ def page(url: object, document: object = "") -> None:
     if trace is not None:
         if document and str(document) != trace.document:
             trace.document = str(document)
-            trace.loaded = time.monotonic()
+            trace.loaded = secret_clock.now()
             trace.readings = 0
         trace.page = clean_url(url)
         if trace.steps and trace.page:
@@ -330,7 +329,7 @@ def since_load() -> tuple[int, int] | None:
     trace = _CURRENT.get()
     if trace is None:
         return None
-    return int((time.monotonic() - trace.loaded) * 1000), trace.readings
+    return int((secret_clock.now() - trace.loaded) * 1000), trace.readings
 
 
 def typed_username(value: object) -> None:

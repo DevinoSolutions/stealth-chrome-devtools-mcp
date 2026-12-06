@@ -1485,6 +1485,35 @@ async def test_a_login_returns_a_trace_of_what_it_did_and_saw(site, tmp_path):
     assert RIGHT not in vault_store.AUDIT_PATH.read_text()
 
 
+async def test_no_step_time_of_a_real_login_depends_on_the_length_of_its_secrets(
+    site, tmp_path
+):
+    """T-25002: the typing takes about 46 ms a character, and the time between the
+    "typing the password" step and the next one was the password's length. In a real
+    Chrome, on a page that rejects both (fake secrets of 6 and 40 characters), the
+    typing step and the one after it carry the same time, in the result and in the
+    audit line."""
+    short, long = "u" * 6, "u" * 40
+    unlocked_vault(
+        {
+            "short": _entry(site, username=short, password="p" * 6),
+            "long": _entry(site, username=long, password="p" * 40),
+        }
+    )
+    async with _browser(tmp_path) as iid:
+        results = [await _run(iid, label) for label in ("short", "long")]
+    audited = [
+        json.loads(line)["trace"]
+        for line in vault_store.AUDIT_PATH.read_text().splitlines()
+    ]
+    for trace in [*(r["trace"] for r in results), *audited]:
+        for kind in ("username", "password"):
+            [typing] = [s for s in trace if s["did"] == f"typing the {kind}"]
+            after = trace[typing["n"]]
+            assert after["did"] == f"reading back the {kind}", after
+            assert after["ms"] == typing["ms"], (kind, typing, after)
+
+
 async def test_the_username_is_in_the_trace_only_for_a_show_username_login(
     site, tmp_path
 ):

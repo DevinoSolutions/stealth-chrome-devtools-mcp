@@ -2,6 +2,18 @@
 
 ## 2.1.75
 
+### The times of a sealed login no longer tell how long its username and password are (T-25002)
+
+The backend types a vault entry's username and password key by key, about 46 ms a character, and the `login` tool's `trace` gives each step the time it began (`ms`). The step after "typing the password" therefore began later by exactly the typing time, so a caller could read the password's length to within one character from the trace, from the audit line (`stealthy login audit`, `stealthy login why`) that holds the same steps, and from the `tool login end (N ms)` line of the backend log. T-24804 had taken the length out of every sentence; the times still carried it. Measured in a real headless Chrome on Windows, on one machine, on a loopback page that rejects the fake secrets: the "typing the username" step and the step after it were 275 to 285 ms apart for a 6-character username and 1850 to 1861 ms apart for a 40-character one (the password step the same), in the result and in the audit line.
+
+Now:
+
+- **The clock stands still while a secret is typed.** `embedded/secret_clock.py` is the one clock that every shown time reads (the trace's `ms` and its "read N s after it loaded" fact, and the elapsed time of a tool's own log line); `login_frames.type_checked` runs on a stopped clock. The "typing the username" step and the step after it carry the same `ms`, and no step of a login carries a time that depends on the length of what was typed: in the same real-Chrome run the gap is 0 ms for 6 and for 40 characters, in the result and in the audit line. A deadline or a timeout still reads the real clock.
+- **The `tool login end (N ms)` log line** (and the Sentry breadcrumb it becomes on the next error) reads the same clock, through `embedded/tool_call_log.py`, which `with_correlation_id` now uses for the start and end lines of every tool. That line is now the time the call took without its typing, for every tool. Each tool call has a clock of its own, so one login's typing never shortens another call's times.
+- **Pinned** in `tests/test_login_trace_timing.py` (no browser: the typing is stubbed to cost 46 ms a character on a clock the test advances, 6 against 40 characters, no wall-clock tolerance, and each pin fails when the clock is left running) and in a real Chrome in `tests/test_login_flow.py`.
+
+What is left, and not hidden: a caller that times the whole `login` call from outside still sees the typing in it (in the real-Chrome run above the typing alone took about 0.3 s for 6 characters and about 1.9 s for 40); only padding the call could stop that, and no padding was added. The keys are still sent at the same pace (a 30 ms delay between them), so a page script that times its own key events still sees the length, which a page on an allowed host can read from the field anyway.
+
 ### A typed key is judged by where its text landed, not by who holds the focus (T-24804)
 
 `type_text`, `paste_text` and the sealed login asked, before every key, whether the field held the focus (T-24641, T-24632). Chrome delivers a key's text to whatever holds the focus AFTER `keydown`, so a page whose `keydown` focuses another field and whose `keyup` or `input` gives the focus back passed every one of those questions while the characters went to the other field. Measured in a real headless Chrome on Windows, on one machine, against `b18acc1b` (a `git archive` export, `PYTHONPATH` at its `src`):
