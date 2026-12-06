@@ -109,3 +109,43 @@ def assert_one_quick_retry(
         f"clicked again {quick} s after a click; after the one quick retry only the "
         f"retry timer ({retry_after_s} s) may click: {pressed}"
     )
+
+
+def assert_lost_first_click_retried_on_schedule(
+    first_ms: float,
+    counted_ms: float,
+    held_ms: float,
+    *,
+    retry_after_s: float,
+    interval_s: float,
+    first_xy: tuple[float, float],
+    counted_xy: tuple[float, float],
+    max_apart_px: float = 10.0,
+) -> None:
+    """What a widget whose first click the PROVIDER did not take may be followed by.
+
+    Only for a widget the monitor cannot read (Turnstile: its checkbox is in a
+    closed shadow root), whose retry timer is ``retry_after_s`` (the 2.1.75 gate,
+    macOS: the first click 220 ms after the page's ``before-interactive-callback``
+    did nothing, the retry at 1813 ms passed, 14 ms of it page hold). The monitor
+    cannot tell a lost click from a slow verdict, so the budget does not hold the
+    retry's delay from ``ready``; it holds what the monitor is responsible for:
+
+    * the retry came ``retry_after_s`` plus at most two sweeps after the first click
+      (``first_ms`` and ``counted_ms`` are the click log's, ms after ready), less
+      what the page held the monitor's CDP calls in between (``held_ms``): not the
+      timer's ``RETRY_AFTER`` doubled, not a click that waited for the next widget;
+    * the retry landed on the same checkbox as the first (within ``max_apart_px``),
+      so the first was lost to the widget, not aimed wrong."""
+    gap = counted_ms - first_ms
+    bound = (retry_after_s + 2 * interval_s) * 1000
+    assert charged_ms(gap, held_ms) <= bound, (
+        f"the retry came {gap:.0f} ms after the lost first click (the page held "
+        f"{held_ms:.0f} ms of it), over {bound:.0f} ms = RETRY_AFTER "
+        f"{retry_after_s:g} s + two {interval_s:g} s sweeps"
+    )
+    apart = max(abs(a - b) for a, b in zip(first_xy, counted_xy, strict=True))
+    assert apart <= max_apart_px, (
+        f"the first click {first_xy} and the one that counted {counted_xy} are "
+        f"{apart:.1f} px apart: the first was aimed elsewhere, not lost"
+    )

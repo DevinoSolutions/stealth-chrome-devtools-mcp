@@ -12,6 +12,7 @@ import pytest
 from captcha_timeline import (
     HEALTHY_CALL_MS,
     Timeline,
+    assert_lost_first_click_retried_on_schedule,
     assert_one_quick_retry,
     charged_ms,
 )
@@ -130,4 +131,29 @@ def test_no_more_clicks_than_the_cap_are_accepted():
     with pytest.raises(AssertionError, match="more than 5 clicks"):
         assert_one_quick_retry(
             [*cap, 26.5], quick_s=1.5, retry_after_s=6.0, max_clicks=5
+        )
+
+
+_LOST = {"retry_after_s": 1.5, "interval_s": 0.25}
+
+
+def test_the_gates_lost_turnstile_click_is_accepted():
+    """2.1.75 macOS gate: clicks 220 and 1813 ms after ready (the log's own gap of
+    1594 ms), 14 ms held, 1.1 and 1.8 px apart."""
+    assert_lost_first_click_retried_on_schedule(
+        220, 1813, 14, first_xy=(36.4, 35.8), counted_xy=(35.3, 37.6), **_LOST
+    )
+
+
+def test_a_retry_slower_than_the_timer_is_refused_unless_the_page_held_it():
+    kwargs = {"first_xy": (36.0, 36.0), "counted_xy": (36.0, 36.0), **_LOST}
+    with pytest.raises(AssertionError, match="after the lost first click"):
+        assert_lost_first_click_retried_on_schedule(220, 3200, 14, **kwargs)
+    assert_lost_first_click_retried_on_schedule(220, 3200, 1200, **kwargs)
+
+
+def test_a_retry_aimed_elsewhere_is_refused():
+    with pytest.raises(AssertionError, match="aimed elsewhere"):
+        assert_lost_first_click_retried_on_schedule(
+            220, 1813, 0, first_xy=(36.0, 36.0), counted_xy=(36.0, 90.0), **_LOST
         )

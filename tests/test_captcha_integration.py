@@ -51,6 +51,7 @@ import pytest
 from captcha_timeline import (
     STALL_WARN_MS,
     Timeline,
+    assert_lost_first_click_retried_on_schedule,
     assert_one_quick_retry,
     charged_ms,
     now_ms,
@@ -161,6 +162,12 @@ WAIT_SECONDS = 30.0
 #: the Linux job's hCaptcha click came 1083 and 1032 ms after ready (0 ms of page
 #: hold: ``tests/test_captcha_clicker.py`` pins the sweep).
 CLICK_BUDGET_S = 1.0
+
+#: How soon after a first click the provider did not take Turnstile's retry timer
+#: clicks again (``captcha_clicker.RETRY_AFTER["turnstile"]``). Written out here,
+#: not read from the module: a node that took its bound from the constant it
+#: checks would accept any value of it (a 3 s retry passed that way).
+LOST_CLICK_RETRY_S = 1.5
 
 
 @pytest.fixture(autouse=True)
@@ -371,12 +378,53 @@ async def test_the_monitor_clicks_the_widget_fast(
                 f"monitor); monitor, ms after ready: {timeline.since(ready)}",
                 stacklevel=1,
             )
-        assert charged_ms(click_ms, held_ms) <= CLICK_BUDGET_S * 1000, (
-            f"{kind}: the click that counted came {click_ms:.0f} ms after the "
-            f"checkbox was ready, of which the page held the monitor's CDP calls "
-            f"for {held_ms:.0f} ms, over the {CLICK_BUDGET_S:g} s budget: {clicks}; "
-            f"monitor, ms after ready: {timeline.since(ready)}"
-        )
+        # A widget whose checkbox the monitor cannot read (Turnstile) can lose its
+        # FIRST click to the provider: the 2.1.75 macOS gate pressed 122 ms after
+        # the page's mark, aimed at the checkbox, and the widget did nothing; the
+        # retry timer (``RETRY_AFTER``, 1.5 s) then clicked and passed. Nothing in
+        # the page tells that from a slow monitor, so the first click is held to
+        # the budget and the retry to its timer (below); more than one lost click
+        # is not accepted, nor is any other kind (they read the checkbox and retry
+        # a dropped click within ``DROPPED_AFTER``, which the budget includes).
+        if (
+            passed
+            and kind not in captcha_clicker.CHECKBOX_SELECTORS
+            and len(before_pass) == 2
+            and counted is before_pass[1]
+        ):
+            first = before_pass[0]
+            first_ms = max(0.0, _epoch_ms(first) - ready)
+            first_held = timeline.held_ms(ready, _epoch_ms(first))
+            assert charged_ms(first_ms, first_held) <= CLICK_BUDGET_S * 1000, (
+                f"{kind}: the first click came {first_ms:.0f} ms after the "
+                f"checkbox was ready, of which the page held the monitor's CDP "
+                f"calls for {first_held:.0f} ms, over the {CLICK_BUDGET_S:g} s "
+                f"budget: {clicks}; monitor, ms after ready: {timeline.since(ready)}"
+            )
+            assert_lost_first_click_retried_on_schedule(
+                first_ms,
+                click_ms,
+                timeline.held_ms(_epoch_ms(first), _epoch_ms(counted)),
+                retry_after_s=LOST_CLICK_RETRY_S,
+                interval_s=captcha_clicker.DEFAULT_INTERVAL,
+                first_xy=(first["clicked_at"]["x"], first["clicked_at"]["y"]),
+                counted_xy=(counted["clicked_at"]["x"], counted["clicked_at"]["y"]),
+            )
+            record_property(f"captcha_{kind}_lost_first_click", 1)
+            warnings.warn(
+                f"{kind}: the widget did not take the first click ({first_ms:.0f} ms "
+                f"after ready); the retry at {click_ms:.0f} ms passed (the provider's "
+                f"loss, not the monitor's delay); monitor, ms after ready: "
+                f"{timeline.since(ready)}",
+                stacklevel=1,
+            )
+        else:
+            assert charged_ms(click_ms, held_ms) <= CLICK_BUDGET_S * 1000, (
+                f"{kind}: the click that counted came {click_ms:.0f} ms after the "
+                f"checkbox was ready, of which the page held the monitor's CDP calls "
+                f"for {held_ms:.0f} ms, over the {CLICK_BUDGET_S:g} s budget: {clicks}; "
+                f"monitor, ms after ready: {timeline.since(ready)}"
+            )
         for click in clicks:
             assert click["type"] == kind
 
