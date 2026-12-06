@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import pathlib
+import runpy
 import subprocess
 import sys
 import textwrap
@@ -95,6 +96,8 @@ _CHILD = textwrap.dedent(
                 warnings.warn(cfg["kib"] + str(time.monotonic()))
             elif scenario == "eof-print":
                 tolerant_write(cfg["kib"])
+            elif scenario == "eof-bare-print":  # no try: the OSError is the proxy's
+                print(cfg["kib"], file=sys.stderr)
             elif scenario == "eof-atexit":  # written while the interpreter comes down
                 atexit.register(tolerant_write, cfg["kib"])
             return
@@ -322,6 +325,19 @@ class TestClientGone:
         assert done.code == 0
 
 
+class TestABarePrintToTheDeadStderr:
+    def test_exits_1_its_own_honest_code_and_not_120(self, tmp_path):
+        """A write that does not catch its error raises ``OSError`` at the call.
+
+        The process then dies of that exception: exit 1, which is its truthful
+        code. Before the guard the unflushable remainder of the traceback turned
+        that 1 into 120.
+        """
+        done = _gone(tmp_path, "eof-bare-print")
+        print(f"eof-bare-print: exit {done.code} in {done.seconds:.1f} s")
+        assert done.code == 1
+
+
 class TestStderrWithALiveReaderIsLeftAlone:
     def test_a_traceback_after_the_proxy_loop_still_reaches_it(self, tmp_path):
         child, cfg = _spawn(tmp_path, "eof-after-loop")
@@ -392,57 +408,112 @@ class TestTheExitGuard:
         reader_gone.abandon_stderr_if_dead()
         assert abandoned == [1]
 
-    def test_quiet_stderr_leaves_logging_no_way_to_write_to_it(self, monkeypatch):
-        registered: list[object] = []
-        monkeypatch.setattr(logging, "raiseExceptions", True)
-        monkeypatch.setattr(logging, "lastResort", logging.lastResort)
-        monkeypatch.setattr(atexit, "register", lambda fn: registered.append(fn))
-        monkeypatch.setattr(atexit, "unregister", lambda _fn: None)
-        reader_gone.quiet_stderr()
-        reader_gone.quiet_stderr()
-        assert logging.raiseExceptions is False
-        assert logging.lastResort is None
-        assert registered == [reader_gone.abandon_stderr_if_dead] * 2
+    def test_calling_it_again_leaves_one_guard_not_several(self):
+        """Idempotent on the REAL ``atexit``, counted by how often it RUNS.
+
+        ``atexit._ncallbacks()`` is no count of live handlers (it keeps the slot
+        of an unregistered one), so a child interpreter calls ``quiet_stderr``
+        three times with a counting stand-in for the guard and exits: the real
+        ``atexit`` runs whatever is still registered. It also leaves logging
+        with nowhere to write.
+        """
+        code = textwrap.dedent(
+            """
+            import logging, sys
+            from stealth_chrome_devtools_mcp.embedded import reader_gone
+
+            reader_gone.abandon_stderr_if_dead = lambda: print("GUARD-RAN")
+            for _ in range(3):
+                reader_gone.quiet_stderr()
+            print("LASTRESORT", logging.lastResort, "RAISE", logging.raiseExceptions)
+            """
+        )
+        done = subprocess.run(
+            [sys.executable, "-I", "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, "STEALTH_MCP_NO_ERROR_REPORTING": "1"},
+        )
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.count("GUARD-RAN") == 1, done.stdout
+        assert "LASTRESORT None RAISE False" in done.stdout
 
 
-class _Descriptor:
-    def __init__(self, fd: int) -> None:
-        self.fd = fd
+class TestOnlyTheStdioProxyIsQuieted:
+    """The backend and the CLI have a stderr somebody reads, or a log of their own.
 
-    def fileno(self) -> int:
-        return self.fd
-
-
-class TestEachAbandonTouchesOnlyItsOwnStream:
-    """The CLI's stderr is a terminal that outlives its stdout pipe (``| head``)."""
+    ``conftest`` unregisters the exit guard after every test, so a product path
+    that registered it outside the proxy would be cleaned up silently there: this
+    class is what would notice. Each test fails if ``quiet_stderr()`` moves out of
+    the stdio branch of ``server.main``.
+    """
 
     @pytest.fixture
-    def redirected(self, monkeypatch):
-        """Call it IN the test body: pytest's capture re-installs ``sys.stdout``
-        and ``sys.stderr`` when the call phase starts, over anything a fixture set.
+    def spy(self, monkeypatch):
+        """Count calls to the REAL ``quiet_stderr`` and to ``atexit.register``."""
+        calls: list[str] = []
+        real = reader_gone.quiet_stderr
+
+        def counting() -> None:
+            calls.append("quiet_stderr")
+            real()
+
+        monkeypatch.setattr(reader_gone, "quiet_stderr", counting)
+        monkeypatch.setattr(logging, "raiseExceptions", True)
+        monkeypatch.setattr(logging, "lastResort", logging.lastResort)
+        monkeypatch.setattr(
+            atexit, "register", lambda fn, *a, **k: calls.append(f"atexit:{fn}")
+        )
+        monkeypatch.setattr(atexit, "unregister", lambda fn: None)
+        return calls
+
+    def _start_seams(self, monkeypatch) -> list[str]:
+        """Everything that would start a backend or a proxy, replaced.
+
+        Returns the list the ``runpy.run_path`` stand-in appends to.
         """
+        runpy_calls: list[str] = []
+        from stealth_chrome_devtools_mcp import server as entrypoint
+        from stealth_chrome_devtools_mcp.embedded import logging_setup, singleton
 
-        def install() -> list[int]:
-            calls: list[int] = []
-            monkeypatch.setattr(sys, "stdout", _Descriptor(1001))
-            monkeypatch.setattr(sys, "stderr", _Descriptor(1002))
-            monkeypatch.setattr(os, "open", lambda *_a, **_k: 1003)
-            monkeypatch.setattr(os, "close", lambda _fd: None)
-            monkeypatch.setattr(os, "dup2", lambda _spare, fd: calls.append(fd))
-            return calls
+        monkeypatch.setattr(logging_setup, "configure_logging", lambda role: None)
+        monkeypatch.setattr(entrypoint, "_start_proxy_error_reporting", lambda: None)
+        monkeypatch.setattr(singleton, "ensure_server_running", lambda port: 4242)
+        monkeypatch.setattr(singleton, "run_stdio_proxy", lambda port: None)
+        monkeypatch.setattr(
+            runpy, "run_path", lambda *a, **k: runpy_calls.append(a[0] if a else "")
+        )
+        return runpy_calls
 
-        return install
+    def test_the_stdio_branch_quiets_it_once_and_effectively(self, spy, monkeypatch):
+        self._start_seams(monkeypatch)
+        monkeypatch.setattr(sys, "argv", ["stealth-chrome-devtools-mcp"])
+        from stealth_chrome_devtools_mcp import server as entrypoint
 
-    def test_the_cli_abandons_stdout_only(self, redirected):
-        calls = redirected()
-        reader_gone.abandon_stdout()
-        assert calls == [1001]
+        entrypoint.main()
+        assert [c for c in spy if c == "quiet_stderr"] == ["quiet_stderr"]
+        assert any(c.startswith("atexit:") for c in spy)
+        assert logging.raiseExceptions is False
+        assert logging.lastResort is None
 
-    def test_abandon_stderr_redirects_stderr_only(self, redirected):
-        calls = redirected()
-        reader_gone.abandon_stderr()
-        assert calls == [1002]
+    def test_the_backend_role_leaves_it_alone(self, spy, monkeypatch):
+        """``--transport http`` is the runpy branch that becomes the backend."""
+        runpy_calls = self._start_seams(monkeypatch)
+        monkeypatch.setattr(sys, "argv", ["x", "--transport", "http"])
+        lastresort = logging.lastResort
+        from stealth_chrome_devtools_mcp import server as entrypoint
 
-    def test_a_stream_with_no_descriptor_is_left_alone(self, monkeypatch):
-        monkeypatch.setattr(sys, "stderr", None)  # a windowed process has none
-        reader_gone.abandon_stderr()  # nothing to point at the void, and no raise
+        entrypoint.main()
+        assert runpy_calls, "premise: the http branch reached the runpy load"
+        assert spy == []
+        assert logging.raiseExceptions is True
+        assert logging.lastResort is lastresort
+
+    def test_the_cli_leaves_it_alone(self, spy, capsys):
+        from stealth_chrome_devtools_mcp import cli
+
+        assert cli.main([]) != 0  # no verb: argparse's usage, nothing started
+        assert "usage" in capsys.readouterr().out.lower()
+        assert spy == []
+        assert logging.raiseExceptions is True

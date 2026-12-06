@@ -94,7 +94,7 @@ All under `logging_setup.resolve_log_dir()` — `~/.stealth-mcp/logs` unless
 |---|---|
 | `backend-<pid>.log` | the running backend's own rotating log (5 MB × 3) |
 | `backend-boot.log` | the raw redirect of the child's stdout/stderr, opened by whoever launched it — **look here first** if the backend never reached `status`, because a crash *before* `main()` (bad import, bad env) lands here and nowhere else |
-| `proxy-<pid>.log` | one per stdio proxy (a client connection). Also holds the WARNING-and-above lines of the proxy's dependencies (`mcp`, `httpx`, `anyio`); they never reach the proxy's stderr (T-24809), which stays empty unless the proxy is given bad arguments or dies with a traceback. If the log directory cannot be created, or the file cannot be opened, those lines (and the logging errors that would describe the failure) are dropped, not printed: an empty `proxy-<pid>.log` with a failing proxy means check the log directory first |
+| `proxy-<pid>.log` | one per stdio proxy (a client connection). Also holds the WARNING-and-above lines of the proxy's dependencies (`mcp`, `httpx`, `anyio`); they never reach the proxy's stderr (T-24809), which stays empty unless the proxy is given bad arguments or dies with a traceback. If the log directory cannot be created, or the file cannot be opened, those lines (and the logging errors that would describe the failure) are dropped, not printed: a missing or empty `proxy-<pid>.log` with a failing proxy means check the log directory first |
 
 Each backend log line carries a `[correlation_id]` tying one MCP request's lines
 together.
