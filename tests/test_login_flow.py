@@ -627,13 +627,16 @@ async def test_the_hint_has_a_placeholder_when_no_page_was_seen_signing_out(
         )
 
 
-async def test_a_dropped_key_is_needs_user_and_never_a_wrong_submit_or_a_freeze(
+async def test_a_dropped_key_is_refused_and_never_a_wrong_submit_or_a_freeze(
     site, tmp_path, monkeypatch
 ):
     """Headed Chrome once dropped the first key of the first field (the username
     reached the site one character short, the site rejected it and the entry was
-    FROZEN). A field that does not hold what was typed must end the login as
-    ``needs_user`` with nothing submitted and the entry untouched."""
+    FROZEN). A key that raised no input at the field cannot be told from one the page
+    took elsewhere (T-24804), so the typing stops at the next key with a refusal (cause
+    ``form_unreadable``; it was ``needs_user`` at the read-back before the login asked
+    every key to be heard) with nothing submitted, the typed text cleared and the entry
+    untouched."""
     unlocked_vault({"work": _entry(site)})
     real = text_entry.press_key
     sent = []
@@ -646,10 +649,12 @@ async def test_a_dropped_key_is_needs_user_and_never_a_wrong_submit_or_a_freeze(
 
     monkeypatch.setattr(text_entry, "press_key", dropping_first)
     async with _browser(tmp_path) as iid:
-        result = await _run(iid)
-        assert result["outcome"] == "needs_user", result
-        assert "username" in result["detail"]
-        assert USER not in str(result) and RIGHT not in str(result)
+        with pytest.raises(
+            Exception, match="raised no input at the username field"
+        ) as e:
+            await _run(iid)
+        assert "nothing was submitted" in str(e.value)
+        assert USER not in str(e.value) and RIGHT not in str(e.value)
     assert site.posts == []
     assert not vault_store.entry("work").get("frozen")
     assert not login_seal.sealing(iid)

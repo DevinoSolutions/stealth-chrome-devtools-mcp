@@ -51,13 +51,18 @@ are told apart: ``{"form": false}`` (the field is in no form: a script submits t
   SAME page and gives it back (on ``keyup`` or ``input``) passed the focus check, and
   the characters landed in the allowed page's own document (measured: 15 of 18). A
   trusted edit that reached another element now stops the typing at once, after at most
-  one such character (:class:`KeyElsewhereError`). One path stays open there: the
-  instant between the read and the key (T-24787), and a page that stops the event
-  before the watch hears it, which is the allowed site's own script.
+  one such character (:class:`KeyElsewhereError`). The login asks for more than the text
+  tools do: every character must also raise a trusted ``beforeinput`` and ``input`` AT
+  the field (:class:`KeyUnseenError`), so a page that stops the events of the other
+  field ahead of the watch (a capturing listener on the same ``window``, registered
+  earlier) is refused at the first key whose edit nobody heard, instead of being
+  believed. One path stays open there: the instant between the read and the key
+  (T-24787).
 """
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from nodriver.core.connection import ProtocolException
@@ -134,6 +139,17 @@ class KeyElsewhereError(Exception):
     text away from it (T-24804). Not a read that failed, and not a field that left."""
 
 
+class KeyUnseenError(Exception):
+    """A typed key raised no trusted edit at the field (T-24804): the page cancelled it,
+    or stopped its events ahead of the watch, or took the text where no listener hears
+    it. The login cannot say where that key's text went, so it stops."""
+
+
+#: What the disposal of the watch may take, in all: it runs while a refusal or a
+#: cancellation is already on its way and must not hold it up.
+UNWATCH_SECONDS = 2.0
+
+
 async def _ask(field: Element | login_form.RemoteField, script: str) -> object:
     """``script`` (``"(field) => ..."``) run on ``field`` in its own isolated world: its
     value. A field that is gone, a frame with no world and a script that threw all
@@ -168,17 +184,31 @@ async def watch(field: Element | login_form.RemoteField) -> None:
         raise FormActionUnreadableError
 
 
-async def unwatch(field: Element | login_form.RemoteField) -> None:
-    """Dispose the watch; best effort, for a page that is gone has nothing to dispose
-    and the next arm replaces what is left."""
+async def _unwatch(field: Element | login_form.RemoteField) -> None:
+    """The disposal itself: bounded, and it never raises, so that what it runs beside (a
+    refusal, a cancellation) is the exception the caller sees."""
     try:
-        await _ask(field, element_focus.DISARM_JS)
-    except FormActionUnreadableError as error:
+        async with asyncio.timeout(UNWATCH_SECONDS):
+            await _ask(field, element_focus.DISARM_JS)
+    except Exception as error:  # noqa: BLE001  PERMANENT(a disposal that fails must not replace the refusal or cancellation it runs beside; logged)
         debug_logger.log_debug(
             "login_form_action",
             "unwatch",
-            f"key watch not disposed: {type(error.__cause__).__name__}",
+            f"key watch not disposed: {type(error.__cause__ or error).__name__}",
         )
+
+
+async def unwatch(field: Element | login_form.RemoteField) -> None:
+    """Dispose the watch; best effort, for a page that is gone has nothing to dispose
+    and the next arm replaces what is left. Called from a ``finally``, so it is bounded
+    (:data:`UNWATCH_SECONDS`), never raises, and runs to its end when the task is
+    cancelled: the cancellation is waited out for the bound and then re-raised."""
+    work = asyncio.ensure_future(_unwatch(field))
+    try:
+        await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.wait({work}, timeout=UNWATCH_SECONDS)
+        raise
 
 
 async def _read(field: Element | login_form.RemoteField) -> element_focus.Reading:
@@ -196,7 +226,9 @@ async def _read(field: Element | login_form.RemoteField) -> element_focus.Readin
     return answer
 
 
-async def holds_focus(field: Element | login_form.RemoteField) -> bool:
+async def holds_focus(
+    field: Element | login_form.RemoteField, *, after_key: bool = False
+) -> bool:
     """Whether ``field`` is the focused element of its own tree, read in its isolated
     world through the interface (:data:`element_focus.ASK_JS`, the question the text
     tools ask too): the one question asked before EVERY key the login types
@@ -205,19 +237,27 @@ async def holds_focus(field: Element | login_form.RemoteField) -> bool:
     (replaced or removed by the page), :class:`FormActionUnreadableError` as
     :func:`_read` does, and, for a field that holds the focus,
     :class:`KeyElsewhereError` when the watch says the previous key's text reached
-    another element."""
+    another element. ``after_key`` says a key was sent since the last read: a field that
+    holds the focus must then also have heard a trusted ``beforeinput`` and ``input``
+    (:class:`KeyUnseenError` when it did not)."""
     answer = await _read(field)
     if answer.held and answer.outside:
         raise KeyElsewhereError
+    if answer.held and after_key and not answer.whole:
+        raise KeyUnseenError
     return answer.held
 
 
 async def landed(field: Element | login_form.RemoteField) -> None:
-    """After the last key: raises :class:`KeyElsewhereError` when it (or an earlier one)
-    reached another element. Nothing is asked of the focus: what holds it after the last
-    key is :func:`login_frames.before_enter`'s question."""
-    if (await _read(field)).outside:
+    """After the last key (one was sent): raises :class:`KeyElsewhereError` when it (or
+    an earlier one) reached another element, and :class:`KeyUnseenError` when the field
+    did not hear both halves of an edit for it. Nothing is asked of the focus: what
+    holds it after the last key is :func:`login_frames.before_enter`'s question."""
+    answer = await _read(field)
+    if answer.outside:
         raise KeyElsewhereError
+    if not answer.whole:
+        raise KeyUnseenError
 
 
 async def clear(field: Element | login_form.RemoteField) -> bool:

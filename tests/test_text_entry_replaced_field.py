@@ -237,7 +237,7 @@ def _watch_calls(field):
     """``(armed, disposed)``: how many times the key watch was armed and disposed."""
     return (
         sum(
-            "kinds.forEach" in js and "addEventListener" in js
+            "heard.forEach" in js and "addEventListener" in js
             for js in field.apply_calls
         ),
         sum(

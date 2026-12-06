@@ -236,6 +236,45 @@ async def test_only_some_keys_moving_the_focus_away_is_not_true_either(
         await close(instance_id=iid)
 
 
+@pytest.mark.parametrize(
+    "cond", ["true", "e.key === 'h'"], ids=["every-key", "one-key"]
+)
+async def test_an_input_inside_an_editing_host_does_not_land_in_the_host(
+    fixture_app_server, tmp_empty_root, close, cond
+):
+    """T-24804 review. ``<div contenteditable>x<input id=tb></div>``: the input's
+    ``keydown`` stops its own propagation and takes the focus to the div, whose ``keyup``
+    gives it back. An ``input`` does not type into an editing host that contains it, so
+    the text in the div is the text of another element. On 9139be48 (measured) the watch
+    took the div for the field (``landed`` accepted ANY editing host around it): the
+    div held ``h`` and the field ``ello``, and ``type_text`` answered ``True`` (with
+    every key, the whole text in the div and the 'did not arrive' sentence). Now it
+    stops after that key."""
+    iid = await _page(
+        fixture_app_server,
+        html='<div id="ce" contenteditable>x<input id="tb"></div>',
+        js=(
+            "(() => { const tb = document.getElementById('tb'),"
+            " ce = document.getElementById('ce');"
+            f" tb.addEventListener('keydown', (e) => {{ if ({cond}) "
+            "{ e.stopPropagation(); ce.focus(); } });"
+            " ce.addEventListener('keyup', () => tb.focus()); return true; })()"
+        ),
+    )
+    try:
+        with pytest.raises(Exception, match="to another element than '#tb'") as c:
+            await _call("type_text", iid, "#tb", "hello")
+
+        assert "after 1 of 5" in str(c.value)
+        text = await eval_js(
+            iid, "document.getElementById('ce').firstChild.textContent"
+        )
+        assert len(text) <= 2, f"{text!r}: more than one key reached the element"
+        assert await _value(iid, "tb") == ""
+    finally:
+        await close(instance_id=iid)
+
+
 async def test_the_last_key_is_judged_too(fixture_app_server, tmp_empty_root, close):
     """Only the last key moves the focus away and back: the check after the last key
     reads the watch, so ``hello`` does not answer ``True`` with ``o`` elsewhere."""
@@ -386,6 +425,36 @@ async def test_known_limit_a_hidden_event_and_only_some_keys_moved_is_still_true
 
         assert await _value(iid, "other") == "h"
         assert await _value(iid, "tb") == "ello"
+    finally:
+        await close(instance_id=iid)
+
+
+async def test_known_limit_a_cancelled_last_key_put_elsewhere_by_script_is_true(
+    fixture_app_server, tmp_empty_root, close
+):
+    """KNOWN LIMIT, stated as it is (T-24804 review): on the LAST key the page cancels
+    ``beforeinput``, puts the character into another field by script and moves the focus
+    there. The field heard its ``beforeinput`` and raised no ``input``, the focus is
+    elsewhere, no trusted event reached another element: that is what a one-time-code box
+    that advances looks like (and an input mask that rewrites the last character), so
+    ``type_text`` answers ``True`` with ``o`` of ``hello`` in the other field. The sealed
+    login refuses the same page (no ``input`` at the field:
+    ``test_login_typing_host_check``)."""
+    iid = await _page(
+        fixture_app_server,
+        js=(
+            "(() => { const tb = document.getElementById('tb'),"
+            " other = document.getElementById('other');"
+            " tb.addEventListener('beforeinput', (e) => { if (e.data === 'o') {"
+            " e.preventDefault(); other.value += e.data; other.focus(); } });"
+            " return true; })()"
+        ),
+    )
+    try:
+        assert await _call("type_text", iid, "#tb", "hello") is True
+
+        assert await _value(iid, "other") == "o"
+        assert await _value(iid, "tb") == "hell"
     finally:
         await close(instance_id=iid)
 

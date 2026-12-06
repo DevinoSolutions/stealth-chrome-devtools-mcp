@@ -31,10 +31,12 @@ focus to another field and gives it back (T-24804) passes that check, and Chrome
 delivers the key's text to whatever holds the focus after ``keydown``: so the typing
 also arms a watch (:mod:`element_focus`) that counts the trusted input events that reach
 another element, read in the same script as the focus question, and one stops the typing
-after at most one character. One path stays open, named at :func:`type_checked`: a timer
-in the instant between the check and the key (T-24787). Nothing here re-reads the form's
-action per character; the check right before Enter reads it from the field's current
-document.
+after at most one character; the login also needs the field itself to hear one such
+event for every character, so a page that hides the other field's events from the
+watch is refused instead of believed. One path stays open, named at
+:func:`type_checked`: a timer in the instant between the check and the key (T-24787).
+Nothing here re-reads the form's action per character; the check right before Enter
+reads it from the field's current document.
 """
 
 from __future__ import annotations
@@ -264,11 +266,21 @@ _FOCUS_MOVED = (
 
 #: A trusted edit reached another element than the checked field (T-24804): the page
 #: took a key's text away from it while the key was delivered and gave the focus back
-#: before the check. Cause ``form_unreadable``; ``{typed}`` says how many keys were out.
+#: before the check. Cause ``form_unreadable``; ``{typed}`` is how many characters were
+#: out, or the last one, and never how many there were.
 _KEY_ELSEWHERE = (
     "the sign-in form could not be read to check where it sends what is typed: the "
     "page took a typed key to another element than the {kind} field (it moved the "
-    "focus while the key was delivered{typed}), so {did}; try again, or watch it"
+    "focus while the key was delivered, after {typed}), so {did}; try again, or "
+    "watch it"
+)
+#: A typed key raised no edit at the checked field (T-24804): the page cancelled it, or
+#: its events were stopped before the check could hear them, so where it went cannot be
+#: told. Cause ``form_unreadable``.
+_KEY_UNSEEN = (
+    "the sign-in form could not be read to check where it sends what is typed: a typed "
+    "key raised no input at the {kind} field, so where it went could not be told "
+    "(after {typed}), so {did}; try again, or watch it"
 )
 
 
@@ -422,6 +434,9 @@ def _refuse(kind: str, reason: str, did: str, detail: str = "") -> NoReturn:
     if reason == "elsewhere":
         login_trace.note(gate=f"{did}: the page took a typed key to another element")
         raise ToolError(_KEY_ELSEWHERE.format(kind=kind, did=did, typed=detail))
+    if reason == "unseen":
+        login_trace.note(gate=f"{did}: a typed key raised no input at the field")
+        raise ToolError(_KEY_UNSEEN.format(kind=kind, did=did, typed=detail))
     raise ToolError(_unreadable(did, detail or "the form's action could not be read"))
 
 
@@ -457,15 +472,23 @@ async def type_checked(
     field and the login ended ``needs_user`` / ``typing_failed``). Now it stops after at
     most one character, clears what was typed and ends as a refusal with the cause
     ``form_unreadable``, whose sentence says a typed key went to another element and how
-    many keys were out. A key that raises no input event is never a failure by itself.
+    many characters were out (never how many there are: the password's length is not in
+    any sentence, trace line or audit detail). The login also requires that EVERY key
+    raised one trusted edit at the field, in the same read: a key that raised none (a
+    ``keydown`` the page cancelled, events stopped ahead of the watch, text taken where
+    no listener hears it) ends the typing the same way, with its own sentence, since
+    nothing can say where that key's text went. That closes a page that hides the other
+    field's events from the watch; the text tools do not ask it (their keys without an
+    event are legitimate: Enter, a full field).
 
     **What this does not stop** (each is open and named):
 
     * a page that moves the focus in the instant between the check and the key (two
       messages to the browser; T-24787, the same limit as :func:`before_enter`'s);
-    * a page that stops the event before the watch hears it (a capturing listener on the
-      same ``window``, registered earlier, that calls ``stopImmediatePropagation``): it
-      is the allowed site's own script, which can read the field anyway;
+    * a page that moves the focus away and back and also makes the field's edit audible
+      to the watch while hiding the other field's (the field heard the key AND the other
+      field took it: one key raises one edit, so a page cannot do both for one key; a
+      key the page re-dispatches to the field itself carries ``isTrusted`` false);
     * a script of an allowed host, which can read the field anyway.
 
     The host is judged once, by :func:`type_gate`; typing does not read it again. The
@@ -482,30 +505,38 @@ async def type_checked(
             # a node that left the page cannot be focused: say which of the two it is
             await login_form_action.holds_focus(field)
             raise
-        if not await login_form_action.holds_focus(field):
+        if not await login_form_action.holds_focus(field, after_key=typed > 0):
             raise _FocusMovedError
         typed += 1
 
+    def out() -> str:
+        """How many characters were out, never how many there are."""
+        return "the last character" if typed == len(text) else f"{typed} typed"
+
+    reason = what = ""
     try:
-        await login_form_action.watch(field)
-        await text_entry.type_characters(tab, field, text, delay, before_key=before_key)
-        await login_form_action.landed(field)
-    except login_form_action.FieldGoneError:
-        reason, what = "gone", ""
-    except login_form_action.FormActionUnreadableError:
-        reason, what = (
-            "unreadable",
-            "the field could not be read while it was typed into",
-        )
-    except _FocusMovedError:
-        reason, what = "moved", ""
-    except login_form_action.KeyElsewhereError:
-        reason, what = "elsewhere", f", after {typed} of {len(text)} were typed"
-    else:
+        try:
+            await login_form_action.watch(field)
+            await text_entry.type_characters(
+                tab, field, text, delay, before_key=before_key
+            )
+            if typed:
+                await login_form_action.landed(field)
+        except login_form_action.FieldGoneError:
+            reason = "gone"
+        except login_form_action.FormActionUnreadableError:
+            reason = "unreadable"
+            what = "the field could not be read while it was typed into"
+        except _FocusMovedError:
+            reason = "moved"
+        except login_form_action.KeyElsewhereError:
+            reason, what = "elsewhere", out()
+        except login_form_action.KeyUnseenError:
+            reason, what = "unseen", out()
+    finally:
         await login_form_action.unwatch(field)
-        return
-    await login_form_action.unwatch(field)
-    await _stop(tab, field, kind, reason, what)
+    if reason:
+        await _stop(tab, field, kind, reason, what)
 
 
 async def holds(tab: Tab, field: Field, length: int, kind: str = "password") -> bool:

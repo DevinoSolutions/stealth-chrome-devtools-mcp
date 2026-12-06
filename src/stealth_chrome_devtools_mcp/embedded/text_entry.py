@@ -66,7 +66,8 @@ that moves the focus sends that key's text to the other element, and the next fo
 makes everything look fine). So a key is judged by what the PREVIOUS key left behind,
 and the last key by one more check after it (:meth:`Entry.after_keys`): a key whose
 handler moves the focus and leaves it there costs at most ONE key's text elsewhere,
-and then the call stops and says so.
+and then the call stops and says so (a page that hides the events from the watch is the
+limit named below).
 
 A key's text goes to whatever holds the focus AFTER ``keydown``, and the next check
 cannot see a focus that was moved away and given back in between (on ``keyup``, on
@@ -76,24 +77,29 @@ field's frame in the isolated world, and the read that is made before every key 
 after the last (:func:`element_focus.read`) says whether any trusted edit reached an
 element other than the field since the one before (T-24804). One that did stops the call
 at once (:meth:`Entry.elsewhere`): at most ONE key's text is elsewhere, and the sentence
-says which. The rule for keys that raise no event is that the absence of one is never a
-failure (Enter in an input, a key the page cancels on ``keydown``, a full or read-only
-field): only an event at another target is, and what no event can say is left to the
-focus question and to the read-back below. The watch is disposed when the call ends.
-Only while NOTHING has been sent is a departure answered by resolving the caller's own
-selector again (nothing is typed yet, so a retry cannot duplicate anything); the
-focus, the clear and the baseline are then done on the successor, and only on a
-successor that is a NEW node (the backend ids of every element the selector matched
-when the call began are recorded, and none of them is a successor: a field that was
-already on the page is not a re-mounted one) AND looks like the field it replaces
-(:func:`element_focus.fingerprint`: tag, ``type``, ``name``, ``id``). Once any key is
-out nothing is typed into anything re-resolved: the call stops and says how many keys
-went where. A page that replaces its field on every key therefore fails on its second
-key, with that sentence, instead of typing wherever its focus happens to be. The one
-re-resolve after the LAST key only reads: a framework re-mount that keeps the focus
+says which, unless the page hides the events from the watch. The rule for keys that
+raise no event is that the absence of one is never a failure (Enter in an input, a key
+the page cancels on ``keydown``, a full or read-only field): only an event at another
+target is, and what no event can say is left to the focus question and to the read-back
+below. Two pages are therefore not caught here, and both are named in the changelog: one
+that stops the events ahead of the watch (a capturing listener on the same ``window``,
+registered earlier), and, on the LAST key, one that cancels ``beforeinput``, puts the
+character elsewhere by script and moves the focus (nothing tells it from an input mask).
+The sealed login asks more of every key (``login_form_action``). The watch is disposed
+when the call ends. Only while NOTHING has been sent is a departure answered by
+resolving the caller's own selector again (nothing is typed yet, so a retry cannot
+duplicate anything); the focus, the clear and the baseline are then done on the
+successor, and only on a successor that is a NEW node (the backend ids of every element
+the selector matched when the call began are recorded, and none of them is a successor:
+a field that was already on the page is not a re-mounted one) AND looks like the field
+it replaces (:func:`element_focus.fingerprint`: tag, ``type``, ``name``, ``id``). Once
+any key is out nothing is typed into anything re-resolved: the call stops and says how
+many keys went where. A page that replaces its field on every key therefore fails on its
+second key, with that sentence, instead of typing wherever its focus happens to be. The
+one re-resolve after the LAST key only reads: a framework re-mount that keeps the focus
 (STEALTH-...-FQ) is read back through its successor, and only when that successor is a
-new node, holds the focus and holds exactly what the baseline plus the text makes.
-A successor that holds the focus and other content raises its own sentence
+new node, holds the focus and holds exactly what the baseline plus the text makes. A
+successor that holds the focus and other content raises its own sentence
 (:meth:`Entry.unconfirmed`), not the one that says the text may be in another field.
 
 The tab and the element both arrive as arguments; what this module imports besides
