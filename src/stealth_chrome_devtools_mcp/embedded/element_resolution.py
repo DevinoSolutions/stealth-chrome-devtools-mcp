@@ -455,25 +455,15 @@ async def read_current(
     element: Element,
     selector: str,
     read: Callable[[Element], Awaitable[_T]],
-    *,
-    focus: bool = False,
 ) -> tuple[Element, _T]:
     """``(element, answer)``: ``read`` of the element the page holds NOW.
 
     ``read`` goes to ``element`` first. When Chrome says that element has left
     (:func:`detached_element`) -- a framework re-mounted it, or input made the
     page navigate (STEALTH-…-FQ) -- ``selector`` is resolved again and ``read``
-    goes to its current match, which the caller carries on with. Only a READ (or
-    a focus, which changes nothing when repeated) may be passed: it is what gets
-    re-run, so nothing is ever sent to the page twice.
+    goes to its current match, which the caller carries on with. Only a READ may
+    be passed: it is what gets re-run, so nothing is ever sent to the page twice.
     No successor is a ``ToolError`` that says so.
-
-    ``focus`` is for a BASELINE read, taken before input is sent: the successor
-    is focused before it is read, because the input goes to the focused element
-    and a focus listener that rewrites the value must do so before the baseline,
-    or the rewrite is credited as the input. A read AFTER the input must leave
-    it unset, for the same reason: focusing there could rewrite the value it is
-    about to compare.
     """
     try:
         return element, await read(element)
@@ -489,8 +479,6 @@ async def read_current(
                 "could not be read again (what was already sent to it was not "
                 "repeated)"
             )
-        if focus:
-            await successor.focus()
         return successor, await read(successor)
 
     return await retry_detached(f"re-read {selector!r}", attempt, REFIND_SECONDS)

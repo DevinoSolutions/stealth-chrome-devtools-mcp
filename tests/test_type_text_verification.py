@@ -398,7 +398,9 @@ def _typed(tab):
 async def test_a_field_re_mounted_after_the_last_key_is_read_back_through_its_successor():
     """RED before the fix: the read-back went to the node the page had just
     replaced and the tool answered ``Failed to type text: Node with given id
-    does not belong to the document`` for text the page had taken."""
+    does not belong to the document`` for text the page had taken. Still so when
+    the successor looks like the field and holds the focus (T-24641): that is where
+    the last key's text went too."""
     field = _ReplacedField()
     tab = _RemountingTab(field, after=6, keep=True)  # 3 characters, down + up
 
@@ -406,7 +408,21 @@ async def test_a_field_re_mounted_after_the_last_key_is_read_back_through_its_su
 
     assert tab.successor.value == "abc"
     assert _typed(tab) == "abc"  # read again, never typed again
-    assert len(tab.select_calls) == 2
+
+
+async def test_a_field_re_mounted_by_the_last_key_without_the_focus_is_not_success():
+    """T-24641 (review of 3a97aca2, MEDIUM): the node the keys were sent to is gone
+    and the successor does not hold the focus, so the last key may have gone to the
+    element that does. The call says so and is never ``True``."""
+    field = _ReplacedField()
+    successor = FakeTextField(value="abc")  # as the page built it: unfocused
+    tab = _RemountingTab(field, after=6, keep=True, successor=successor)
+
+    with pytest.raises(ToolError, match=r"replaced by the page after 3 of 3"):
+        await DOMHandler.type_text(tab, SELECTOR, "abc", delay_ms=0)
+
+    assert _typed(tab) == "abc"  # never typed again
+    assert successor.value == "abc"
 
 
 async def test_a_field_that_left_with_no_successor_is_reported_and_not_retyped(
@@ -416,7 +432,7 @@ async def test_a_field_that_left_with_no_successor_is_reported_and_not_retyped(
     field = _ReplacedField()
     tab = _RemountingTab(field, after=6, keep=False)
 
-    with pytest.raises(ToolError, match=r"left the page.*not repeated"):
+    with pytest.raises(ToolError, match=r"replaced by the page after 3 of 3"):
         await DOMHandler.type_text(tab, SELECTOR, "abc", delay_ms=0)
 
     assert _typed(tab) == "abc"
@@ -450,6 +466,15 @@ async def test_paste_reads_back_through_the_re_mounted_field():
     assert tab.successor.value == "abc"
     inserts = [f for f in tab.cdp_frames if f.get("method") == "Input.insertText"]
     assert len(inserts) == 1
+
+
+async def test_paste_into_a_field_re_mounted_without_the_focus_is_not_success():
+    field = _ReplacedField()
+    successor = FakeTextField(value="abc")
+    tab = _RemountingTab(field, after=1, keep=True, successor=successor)
+
+    with pytest.raises(ToolError, match=r"replaced by the page after 1 of 1"):
+        await DOMHandler.paste_text(tab, SELECTOR, "abc")
 
 
 async def test_an_enter_is_not_sent_to_the_successor_of_a_replaced_field():
@@ -508,22 +533,23 @@ async def test_a_refused_paste_is_not_rescued_by_the_successor_s_focus_listener(
     successor = _FocusRewritingField(value=" 5 ", accepts=False)
     tab = _RemountingTab(field, after=1, keep=True, successor=successor)
 
-    with pytest.raises(ToolError, match="did not change"):
+    with pytest.raises(ToolError, match=r"replaced by the page after 1 of 1"):
         await DOMHandler.paste_text(tab, SELECTOR, "abc", clear_first=False)
 
-    assert successor.value == " 5 "  # never focused by the read-back
+    assert successor.value == " 5 "  # never focused by anything
 
 
-async def test_nothing_is_focused_after_the_last_line_is_verified():
-    """Codex review of f67752f4, MEDIUM: a successor found by the last read-back
-    was focused after the verdict, so its focus listener could rewrite the field
-    after the tool had reported success. Nothing follows the last line, so
-    nothing may be focused there."""
+async def test_the_successor_of_a_field_replaced_by_the_last_key_is_never_focused():
+    """Codex review of f67752f4, MEDIUM: a successor found after the last line was
+    focused after the verdict, so its focus listener could rewrite the field after
+    the tool had reported success. The call now stops at the departure, so nothing
+    is resolved to be focused, let alone focused."""
     field = _ReplacedField()
     successor = _FocusRewritingField(value=" abc ")
     tab = _RemountingTab(field, after=6, keep=True, successor=successor)
 
-    assert await DOMHandler.type_text(tab, SELECTOR, "abc", delay_ms=0) is True
+    with pytest.raises(ToolError, match=r"replaced by the page after 3 of 3"):
+        await DOMHandler.type_text(tab, SELECTOR, "abc", delay_ms=0)
 
     assert successor.value == " abc "
     assert successor.focused is False

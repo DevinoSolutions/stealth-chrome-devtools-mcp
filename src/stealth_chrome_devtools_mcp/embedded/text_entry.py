@@ -60,10 +60,21 @@ through the one ``before_key`` hook of :func:`type_characters` (the sealed login
 too). The question has two answers that are never mixed up: the field LEFT (replaced
 or removed), and it is there but another element holds the focus.
 
+The hook asks BEFORE it focuses, once a key is out: ``DOM.focus`` hands the focus back,
+so focusing first would hide that the last key's own handler had taken it (a ``keydown``
+that moves the focus sends that key's text to the other element, and the next focus
+makes everything look fine). So a key is judged by what the PREVIOUS key left behind,
+and the last key by one more check after it (:meth:`Entry.after_keys`): at most ONE
+key's text can reach another element in a call, and then the call stops and says so;
+it never answers ``True`` for a key that may have gone elsewhere.
+
 Only while NOTHING has been sent is a departure answered by resolving the caller's own
 selector again (nothing is typed yet, so a retry cannot duplicate anything); the
 focus, the clear and the baseline are then done on the successor, and only on a
-successor that passed the check. Once any key is out the field is never swapped for
+successor that passed the check AND looks like the field it replaces
+(:func:`element_focus.fingerprint`: tag, ``type``, ``name``, ``id``): the selector may
+now match a DIFFERENT element, and typing into that is not recovering. Once any key
+is out the field is never swapped for
 its successor: the call stops and says how many keys went where. A page that replaces
 its field on every key therefore fails on its second key, with that sentence, instead
 of typing wherever its focus happens to be.
@@ -207,32 +218,24 @@ async def type_characters(
     text: str,
     delay: float,
     *,
-    before_key: Callable[[Element], Awaitable[None]] | None = None,
+    before_key: Callable[[Element], Awaitable[None]],
 ) -> None:
     """Type *text* one character at a time, full key lifecycle per character.
 
-    The element is re-focused before each character, as the shipped path was:
-    a page that moves focus mid-typing (an autocomplete flyout, a re-render)
-    would otherwise send the rest of the string somewhere else.
-
-    That re-focus is ``element.focus()``, which runs in the PAGE's world: a page
-    that replaces ``focus`` on the field (measured, headless Chrome on Windows,
-    after the third character: ``field.focus = () => other.focus()``) sends every
-    character that follows to ``other``, and a field that is gone raises a
-    protocol error from it. *before_key* is for a caller that cannot accept
-    either (the sealed login, T-24632, and the text tools, T-24641: THE one hook,
-    :meth:`Entry.before_key` is the second): when given it is awaited with the
-    element before EACH character, INSTEAD of ``element.focus()``, so it must focus
-    the element itself, and what it raises stops the typing at once (nothing after
-    it is sent). It is the caller's own check, never the page's: this function
-    judges nothing about where the characters go. Left out, the behaviour is
-    unchanged.
+    *before_key* is awaited with the element before EACH character and is THE one
+    hook (the sealed login's, T-24632, and the text tools', T-24641:
+    :meth:`Entry.before_key`). It must focus the element itself and say whether the
+    element may take the key: the page's own ``element.focus()`` is not an answer,
+    because it runs in the PAGE's world, where a page that replaces ``focus`` on the
+    field (measured, headless Chrome on Windows, after the third character:
+    ``field.focus = () => other.focus()``) sends every character that follows to
+    ``other``, and a field that is gone raises a protocol error from it. What the
+    hook raises stops the typing at once (nothing after it is sent). It is the
+    caller's own check, never the page's: this function judges nothing about where
+    the characters go, and there is no way to call it without one.
     """
     for char in text:
-        if before_key is None:
-            await element.focus()
-        else:
-            await before_key(element)
+        await before_key(element)
         await press_key(
             tab, key=char, text=char, virtual_key_code=_virtual_key_code(char)
         )
@@ -401,6 +404,7 @@ class Entry:
         self.total = total
         self.unit = unit
         self.sent = 0
+        self.look: str | None = None
 
     def replaced(self) -> ToolError:
         """The sentence for a field the page replaced or removed. Counts and the
@@ -430,10 +434,11 @@ class Entry:
                 f"nothing was {self.verb}; no key or text was sent to any field."
             )
         return ToolError(
-            f"'{self.selector}' lost the focus after {self.sent} of {self.total} "
-            f"{self.unit} had been sent to it ({why}); the other "
-            f"{self.total - self.sent} were not sent and nothing was sent twice, "
-            "so the field holds only what those went in. Read it back before "
+            f"'{self.selector}' no longer held the focus after {self.sent} of "
+            f"{self.total} {self.unit} had been sent ({why}): number {self.sent} "
+            "may have reached another element, and the field holds the "
+            f"{self.sent - 1} before it. The other {self.total - self.sent} were "
+            "not sent and nothing was sent twice. Read the page back before "
             "typing again."
         )
 
@@ -452,12 +457,59 @@ class Entry:
                 raise self.replaced() from exc
             raise
 
+    async def focus_for_key(self, element: Element) -> None:
+        """Focus ``element`` for the next key. Once a key is out, ask whether the node
+        still holds the focus that key left it with BEFORE focusing it again: focusing
+        first would hand the focus back and hide that the key's own handler took it."""
+        if self.sent and not await element_focus.holds(element):
+            raise NotHeldError("another element holds the page's focus")
+        await take_focus(element)
+
     async def before_key(self, element: Element) -> None:
         """THE hook before every key (:func:`type_characters`' ``before_key``): focus
-        ``element`` natively and require that it holds the focus, then count the
-        key. Sent INSTEAD of ``element.focus()``."""
-        await take_focus(element)
+        ``element`` natively and require that it holds the focus
+        (:meth:`focus_for_key`), then count the key."""
+        await self.focus_for_key(element)
         self.sent += 1
+
+    async def after_keys(self, element: Element, *, may_leave: bool = False) -> None:
+        """Once more, after the keys of a step: ``element`` must still be connected and
+        hold the focus, or the last key may have gone elsewhere. ``may_leave`` is for an
+        Enter, which may submit and navigate the page away: a node that is gone is then
+        no failure (the next step, if any, finds it gone and stops).
+
+        A node that is gone is also no failure when the selector's CURRENT match looks
+        like it and holds the focus (:meth:`successor_holds`): a framework re-mount
+        that keeps the focus, which is where that key's text went too
+        (STEALTH-...-FQ). Anything else is the departure, worded by :meth:`guard`.
+        """
+        if not self.sent:
+            return
+        try:
+            held = await element_focus.holds(element)
+        except ProtocolException as exc:
+            if detached_element(exc) is None:
+                raise
+            if may_leave or await self.successor_holds():
+                return
+            raise
+        if not held:
+            raise NotHeldError("another element holds the page's focus")
+
+    async def successor_holds(self) -> bool:
+        """Whether the selector now names an element that looks like the field and holds
+        the focus. Reads only: nothing is sent to it, and it is not typed into."""
+        try:
+            successor = await resolve_element(
+                self.tab, self.selector, timeout=REFIND_SECONDS
+            )
+            return bool(
+                successor
+                and await element_focus.fingerprint(successor) == self.look
+                and await element_focus.holds(successor)
+            )
+        except ProtocolException:
+            return False
 
     async def read(self, element: Element) -> str:
         """What ``element`` holds, asked only of a node that is still in a document: a
@@ -476,6 +528,17 @@ class Entry:
             debug_logger.log_debug("dom_handler", self.tool, str(exc))
             await take_focus(element)
             await clear_via_keyboard(self.tab)
+
+    async def same_field(self, element: Element) -> None:
+        """Remember what the first field looks like, and refuse a successor that looks
+        like something else: re-resolving the selector may find a different element
+        (the next of several matches), and that is not the field that was meant. A
+        successor of the same tag, ``type``, ``name`` and ``id`` is accepted."""
+        look = await element_focus.fingerprint(element)
+        if self.look is None:
+            self.look = look
+        elif look != self.look:
+            raise self.replaced()
 
     async def first(
         self,
@@ -507,6 +570,7 @@ class Entry:
                     "field."
                 )
             async with self.guard():
+                await self.same_field(element)
                 await take_focus(element)
                 await asyncio.sleep(_SETTLE_S)
                 if clear_first:
@@ -567,12 +631,14 @@ async def type_lines(  # noqa: PLR0913  PERMANENT(function interface)
             if kind == "enter":
                 await entry.before_key(held)
                 await press_enter(tab, shift=shift_enter)
+                await entry.after_keys(held, may_leave=True)
                 return ""
             # focused first, so that a focus handler that rewrites the value does so
             # before the baseline and is not credited as the input
-            await take_focus(held)
+            await entry.focus_for_key(held)
             before = await entry.read(held)
             await type_characters(tab, held, line, delay, before_key=entry.before_key)
+            await entry.after_keys(held)
             return before
 
         return act
@@ -621,6 +687,7 @@ async def paste(
         before = await entry.read(held)
         await entry.before_key(held)
         await tab.send(cdp.input_.insert_text(text))
+        await entry.after_keys(held)
         return before
 
     current, before = await entry.first(act, clear_first=clear_first)

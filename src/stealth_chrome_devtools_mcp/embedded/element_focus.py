@@ -20,9 +20,15 @@ will hear it. Two things answer it, and each is spelled once, here, for the seal
 
 ``ASK_IN_HOST_JS`` also counts the editing host: a node inside a ``contenteditable``
 element is typed into through the host, which is what holds the focus (``DOM.focus``
-of such a child answers "Element is not focusable" and the host keeps it). The login
-asks the strict form, where a field that is not itself the focused element is not
-held, whatever contains it.
+of such a child answers "Element is not focusable" and the host keeps it), but only
+while the caret (the selection's anchor) is inside that node: with the caret in a
+sibling, the keys would land there, so the node is not held. The login asks the strict
+form, where a field that is not itself the focused element is not held, whatever
+contains it.
+
+:func:`fingerprint` is what a successor is compared with (see ``text_entry.Entry``): a
+page that replaces the field before the first key may have left a DIFFERENT element
+matching the caller's selector, and only one that looks like the field is typed into.
 
 This module is the home rather than ``element_resolution`` (next to
 :func:`element_resolution.require_connected`, which it uses for its vocabulary) because
@@ -55,6 +61,8 @@ _HELD = (
     + click_target.CONNECTIVITY_JS
     + """
 const connected = connectivity(field) === "__YES__";
+const caret = (node) => native(Selection, 'anchorNode').call(
+    native(Document, 'getSelection').call(native(Node, 'ownerDocument').call(node)));
 let held = false;
 if (connected) {
     const root = native(Node, 'getRootNode').call(field);
@@ -62,7 +70,8 @@ if (connected) {
     const active = native(kind, 'activeElement').call(root);
     held = active === field || (__HOST__ && active !== null
         && native(HTMLElement, 'isContentEditable').call(field)
-        && native(Node, 'contains').call(active, field));
+        && native(Node, 'contains').call(active, field)
+        && native(Node, 'contains').call(field, caret(field)));
 }"""
 ).replace("__YES__", click_target.CONNECTED_YES)
 
@@ -77,6 +86,32 @@ ASK_JS = (
     + f"return connected ? held : '{GONE}'; }}"
 )
 ASK_IN_HOST_JS = ASK_JS.replace(HELD_JS, _HELD.replace("__HOST__", "true"))
+
+
+#: ``(field) => string``: tag, ``type``, ``name`` and ``id`` of ``field``, through the
+#: interface (:mod:`page_natives`), so a page cannot answer for it.
+FINGERPRINT_JS = (
+    "(field) => {"
+    + page_natives.NATIVE_JS
+    + """
+const get = (name) => native(Element, 'getAttribute').call(field, name);
+return [native(Element, 'tagName').call(field), get('type'), get('name'),
+    get('id')].join('\\u0001');
+}"""
+)
+
+
+async def fingerprint(element: Element) -> str:
+    """What ``element`` looks like to the caller's selector: tag, ``type``, ``name``,
+    ``id``. Read from a node that may already have left its document (the attributes
+    stay readable), so it is never a connectivity answer."""
+    answer = await page_natives.run(element, FINGERPRINT_JS)
+    if not isinstance(answer, str):
+        raise page_natives.ReadError(
+            "the page could not describe the element: it answered with "
+            f"{type(answer).__name__}"
+        )
+    return answer
 
 
 async def focus(element: Element) -> None:
