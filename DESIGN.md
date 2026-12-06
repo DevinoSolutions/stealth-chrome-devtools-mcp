@@ -591,7 +591,10 @@ File logging exists on both fronts, all under `logging_setup.resolve_log_dir()`
   the child gets stdout **and** stderr, so F-303's property is the same;
 - `proxy-<pid>.log` — one per stdio proxy (`configure_logging("proxy")`), which also
   attaches its handler to the ROOT logger (T-24809): a dependency's WARNING and above
-  lands here and not on `logging.lastResort`'s stderr, whose pipe a client may not drain.
+  lands here and not on `logging.lastResort`'s stderr, whose pipe a client may not drain;
+  `reader_gone.quiet_stderr()` (the proxy's first act) turns `lastResort` and
+  `logging.raiseExceptions` off for that process, so a log directory or file that cannot
+  be used loses the records instead of writing them to stderr.
 
 Every MCP request is stamped with a **correlation id** at the one chokepoint every
 tool passes through: `tool_registry.ToolRegistry.section_tool` wraps each tool with
