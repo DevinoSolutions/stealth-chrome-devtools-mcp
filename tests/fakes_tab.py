@@ -182,6 +182,7 @@ class FakeTab:
         self.get_calls: list[str] = []
         self.move_calls: list[str] = []
         self.select_calls: list[str] = []
+        self.select_all_calls: list[str] = []
         self.cdp_frames: list[dict[str, Any]] = []
         self.handlers: list[tuple[Any, Any]] = []
         self._lifecycle = lifecycle
@@ -531,6 +532,12 @@ class FakeTab:
         """
         self.select_calls.append(selector)
         return self._select_result
+
+    async def query_selector_all(self, selector: str, *args: Any, **kwargs: Any) -> Any:
+        """``Tab.query_selector_all``: every match, here the one configured result (or
+        none). Counted apart from :meth:`query_selector` (``select_calls``)."""
+        self.select_all_calls.append(selector)
+        return [] if self._select_result is None else [self._select_result]
 
     def add_handler(self, event_type: Any, handler: Any) -> None:
         """The nodriver CDP-event subscription seam (``Fetch.RequestPaused``, …).

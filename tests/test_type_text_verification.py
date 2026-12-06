@@ -408,6 +408,10 @@ async def test_a_field_re_mounted_after_the_last_key_is_read_back_through_its_su
 
     assert tab.successor.value == "abc"
     assert _typed(tab) == "abc"  # read again, never typed again
+    # the caller's resolution, and the one read-only look at its successor; the
+    # elements the selector matched when the call began are asked apart
+    assert tab.select_calls == [SELECTOR, SELECTOR]
+    assert tab.select_all_calls == [SELECTOR]
 
 
 async def test_a_field_re_mounted_by_the_last_key_without_the_focus_is_not_success():

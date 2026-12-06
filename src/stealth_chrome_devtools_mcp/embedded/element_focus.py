@@ -114,6 +114,48 @@ async def fingerprint(element: Element) -> str:
     return answer
 
 
+#: ``(any node) => bool``: nothing but the page itself holds the focus (the focused
+#: element of its document is none, the body or the root element), through the
+#: interface. Asked of a node that is still in the document, after the field left.
+IDLE_JS = (
+    "(node) => {"
+    + page_natives.NATIVE_JS
+    + """
+const doc = native(Node, 'ownerDocument').call(node);
+const active = native(Document, 'activeElement').call(doc);
+return active === null || active === native(Document, 'body').call(doc)
+    || active === native(Document, 'documentElement').call(doc);
+}"""
+)
+
+#: ``(field) => bool``: whether ``field`` is editable content (inside an editing host).
+EDITABLE_JS = (
+    "(field) => {"
+    + page_natives.NATIVE_JS
+    + "\nreturn native(HTMLElement, 'isContentEditable').call(field); }"
+)
+
+
+async def idle(element: Element) -> bool:
+    """Whether the page's focus is on nothing in particular (:data:`IDLE_JS`), asked
+    through ``element``, a node that is in the document."""
+    answer = await page_natives.run(element, IDLE_JS)
+    if not isinstance(answer, bool):
+        raise page_natives.ReadError(
+            "the page could not say whether anything holds the focus: it answered "
+            f"with {type(answer).__name__}"
+        )
+    return answer
+
+
+async def editable(element: Element) -> bool:
+    """Whether ``element`` is editable content; ``False`` when it cannot be asked."""
+    try:
+        return await page_natives.run(element, EDITABLE_JS) is True
+    except page_natives.ReadError:
+        return False
+
+
 async def focus(element: Element) -> None:
     """``DOM.focus`` of ``element``: the browser's command, which no script of the page
     can replace. A node that left raises Chrome's own reply (``ProtocolException``),
