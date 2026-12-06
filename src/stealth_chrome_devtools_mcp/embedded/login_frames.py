@@ -54,6 +54,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_form_action,
     login_trace,
     page_natives,
+    secret_clock,
     text_entry,
     vault_site,
     vault_store,
@@ -448,6 +449,7 @@ async def _stop(
     _refuse(kind, reason, _did(kind, await _clear(tab, field, kind)), detail)
 
 
+@secret_clock.untimed
 async def type_checked(
     tab: Tab, field: Field, text: str, delay: float, kind: str = "password"
 ) -> None:
@@ -480,6 +482,10 @@ async def type_checked(
     nothing can say where that key's text went. That closes a page that hides the other
     field's events from the watch; the text tools do not ask it (their keys without an
     event are legitimate: Enter, a full field).
+
+    **Its time is not shown (T-25002).** Typing takes time in proportion to the text
+    (about 46 ms a character), which a caller could read as the secret's length from any
+    two step times either side of it, so this runs on a stopped :mod:`secret_clock`.
 
     **What this does not stop** (each is open and named):
 
