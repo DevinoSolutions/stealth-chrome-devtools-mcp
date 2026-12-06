@@ -40,6 +40,7 @@ from e2e_helpers import (
 from stealth_chrome_devtools_mcp.embedded import (
     browser_health,
     chrome_log,
+    process_exit,
     tool_runtime,
 )
 from stealth_chrome_devtools_mcp.embedded.tool_sections import browser_management
@@ -80,6 +81,26 @@ async def _until_exited(pid: int, budget: float = 30.0) -> None:
     while psutil.pid_exists(pid):
         assert asyncio.get_running_loop().time() < deadline, f"{pid} is still running"
         await asyncio.sleep(0.25)
+
+
+async def _until_noticed(browser, budget: float = 30.0) -> None:
+    """Wait until the BACKEND's own reading of *browser* says it is dead.
+
+    ``_until_exited`` waits for the operating system. ``list_instances`` discards a
+    browser by ``process_exit.browser_is_alive``, which on POSIX reads the asyncio
+    process's ``returncode``, and a loop callback sets that AFTER the pid is gone
+    (macOS, Python 3.12: ``ThreadedChildWatcher`` reaps in a thread and hands the
+    exit to the loop; Linux reaps on the loop, Windows polls). A ``check_once``
+    right behind ``pid_exists`` == False can then still see a live browser, probe
+    it, find it discarded at its second look and relaunch a round LATER with no
+    "exited unexpectedly" line: the 2.1.75 macOS gate, run 2 (inferred from its
+    log; reproduced here by modelling that lag, not observed on Windows)."""
+    deadline = asyncio.get_running_loop().time() + budget
+    while process_exit.browser_is_alive(browser):
+        assert asyncio.get_running_loop().time() < deadline, (
+            "the backend still reads the killed browser as running"
+        )
+        await asyncio.sleep(0.05)
 
 
 async def test_a_named_session_is_healed_under_the_same_instance_id(
@@ -172,12 +193,14 @@ async def test_a_shared_session_that_exits_is_relaunched_under_the_same_id(
         first_log = Path(spawned["spawn_diagnostics"]["chrome_log"])
         assert _CHROME_LOG_NAME.fullmatch(first_log.name), first_log.name
         assert first_log.stat().st_size > 0, "Chrome wrote it, not just us"
-        old_pid = (await _browser_of(instance_id))._process_pid
+        old_browser = await _browser_of(instance_id)
+        old_pid = old_browser._process_pid
         assert isinstance(old_pid, int) and psutil.pid_exists(old_pid)
 
         # the browser dies on its own: nobody asked close_instance
         psutil.Process(old_pid).kill()
         await _until_exited(old_pid)
+        await _until_noticed(old_browser)  # what check_once reads, not just the OS
 
         health = browser_health.BrowserHealth(
             manager,
