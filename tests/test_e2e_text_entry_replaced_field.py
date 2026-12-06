@@ -983,3 +983,103 @@ async def test_known_limit_t24804_one_key_moved_away_and_back_can_still_return_t
         assert await _value(iid, "tb") == "ello"
     finally:
         await get_fn("close_instance")(instance_id=iid)
+
+
+# ---------------------------------------------------------------------------
+# Round 3 (review of 19403301): a single-page-app submit is a success, not a failure;
+# a mask that re-mounts on the last key gets its own sentence.
+# RED on 19403301 measured as above (a ``git archive`` export, PYTHONPATH on its src).
+# ---------------------------------------------------------------------------
+
+_SPA_SUBMIT = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<form id="fm"><input id="q" name="q"></form>');
+  window.__submits = 0;
+  document.getElementById('fm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    window.__submits += 1;
+    document.getElementById('fm').remove();
+    __FOCUS__
+  });
+  return true;
+})()"""
+
+_FOCUS_HEADING = (
+    "const h = document.createElement('h1'); h.tabIndex = -1; h.id = 'res';"
+    " h.textContent = 'Results'; document.body.appendChild(h); h.focus();"
+)
+_FOCUS_LINK = (
+    "const a = document.createElement('a'); a.href = '#r'; a.id = 'res';"
+    " a.textContent = 'first result'; document.body.appendChild(a); a.focus();"
+)
+
+
+@pytest.mark.parametrize(
+    "focus", [_FOCUS_HEADING, _FOCUS_LINK, ""], ids=["heading", "link", "body"]
+)
+async def test_a_submit_that_removes_the_form_and_focuses_a_non_editor_is_a_success(
+    fixture_app_server, tmp_empty_root, focus
+):
+    """Round 3, item 1. RED on 19403301, measured for the heading and the link: the
+    call raised "replaced by the page after 6 of 6 ... may have reached another field"
+    after ONE submit, which a caller then retries. After an Enter a field that left is
+    a submit whenever what holds the focus does not take typed text (a heading, a link,
+    the body), not only when nothing does."""
+    iid = await _raw_page(fixture_app_server, _SPA_SUBMIT.replace("__FOCUS__", focus))
+    try:
+        assert (
+            await get_fn("type_text")(
+                instance_id=iid,
+                selector="#q",
+                text="query\n",
+                delay_ms=0,
+                parse_newlines=True,
+            )
+            is True
+        )
+        assert await eval_js(iid, "window.__submits") == 1
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+_MASK_REMOUNT = """(() => {
+  document.body.insertAdjacentHTML('beforeend', '<div id="w"><input id="ph"></div>');
+  const fmt = (v) => {
+    const d = v.replace(/\\D/g, '');
+    return d.length > 3 ? '(' + d.slice(0, 3) + ') ' + d.slice(3) : d;
+  };
+  const arm = (el) => el.addEventListener('input', () => {
+    el.value = fmt(el.value);
+    if (el.value.replace(/\\D/g, '').length === 5) {
+      const clone = el.cloneNode(true);
+      clone.value = el.value;
+      el.replaceWith(clone);
+      clone.focus();
+      arm(clone);
+    }
+  });
+  arm(document.getElementById('ph'));
+  return true;
+})()"""
+
+
+async def test_a_mask_that_re_mounts_the_field_on_the_last_key_has_its_own_sentence(
+    fixture_app_server, tmp_empty_root
+):
+    """Round 3, item 2. The successor holds the focus and holds ``(514) 55``, which is
+    not baseline plus text: it fails safe, but the sentence no longer claims the text
+    may be in another field (it is not): the page replaced the field on the last key and
+    its content could not be confirmed as the typed text. KNOWN LIMIT: a legitimate
+    mask that re-mounts on the last key is refused."""
+    iid = await _raw_page(fixture_app_server, _MASK_REMOUNT)
+    try:
+        with pytest.raises(
+            Exception,
+            match=r"replaced by the page after 5 of 5.*could not be confirmed",
+        ) as c:
+            await _call("type_text", iid, "#ph", "51455")
+
+        assert "another field" not in str(c.value)
+        assert await _value(iid, "ph") == "(514) 55"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
