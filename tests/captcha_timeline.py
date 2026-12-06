@@ -82,7 +82,12 @@ def charged_ms(click_ms: float, held_ms: float) -> float:
 
 
 def assert_one_quick_retry(
-    pressed: list[float], *, quick_s: float, retry_after_s: float, slack_s: float = 0.1
+    pressed: list[float],
+    *,
+    quick_s: float,
+    retry_after_s: float,
+    max_clicks: int,
+    slack_s: float = 0.1,
 ) -> None:
     """What a dropped first click may be followed by (T-24920).
 
@@ -93,8 +98,10 @@ def assert_one_quick_retry(
     Counting clicks instead (``len(pressed) == 2``) held the monitor to a
     verdict from Google inside ``RETRY_AFTER`` as well: a macOS publish runner's
     came 6.6 s after the retry, the unsolved widget was clicked again at 6.63 s as
-    designed, and the node failed on a third click that was not a quick one."""
+    designed, and the node failed on a third click that was not a quick one.
+    ``max_clicks`` is the monitor's ``MAX_ATTEMPTS``: no widget is clicked more."""
     assert len(pressed) >= 2, f"the dropped click was never retried: {pressed}"
+    assert len(pressed) <= max_clicks, f"more than {max_clicks} clicks: {pressed}"
     gaps = [later - earlier for earlier, later in itertools.pairwise(pressed)]
     assert gaps[0] < quick_s, f"the retry came {gaps[0]:.3f} s after the drop"
     quick = [gap for gap in gaps[1:] if gap < retry_after_s - slack_s]
