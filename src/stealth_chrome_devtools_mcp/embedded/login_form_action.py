@@ -57,10 +57,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from nodriver import cdp
 from nodriver.core.connection import ProtocolException
 
-from stealth_chrome_devtools_mcp.embedded import click_target, login_form, page_natives
+from stealth_chrome_devtools_mcp.embedded import (
+    click_target,
+    element_focus,
+    login_form,
+    page_natives,
+)
 
 if TYPE_CHECKING:
     from nodriver.core.element import Element
@@ -77,42 +81,19 @@ _ACTION_JS = """const form = (target) => {
 #: ``(field) => answer``, sent to the field's own world: the shared library, then ask.
 _SCRIPT = "(field) => {" + login_form.LIB_JS + _ACTION_JS + "return form(field); }"
 
-#: Whether ``field`` is the focused element of its own tree (its document, or the shadow
-#: root it is in): Enter and every key go to it. Asked of the interface. ``connected``
-#: is told apart from ``held``: a field the page replaced or removed is not one that
-#: lost the focus.
-_HELD_JS = (
-    "\n"
-    + click_target.CONNECTIVITY_JS
-    + """
-const connected = connectivity(field) === "__YES__";
-const root = native(Node, 'getRootNode').call(field);
-const kind = native(Node, 'nodeType').call(root) === 11 ? ShadowRoot : Document;
-const held = connected && native(kind, 'activeElement').call(root) === field;"""
-).replace("__YES__", click_target.CONNECTED_YES)
-
 #: The same, and then, in the same script (after the read, so what ran in between
-#: counts), whether ``field`` holds the focus (:data:`_HELD_JS`).
+#: counts), whether ``field`` holds the focus (:data:`element_focus.HELD_JS`, the one
+#: spelling of that question, shared with the text tools).
 _FOCUS_JS = (
     "(field) => {"
     + login_form.LIB_JS
     + _ACTION_JS
     + """
 const answer = form(field);"""
-    + _HELD_JS
+    + element_focus.HELD_JS
     + """
 answer.focused = held;
 return answer; }"""
-)
-
-#: ``(field) => held``, or ``"gone"`` for a field that is no longer in a document (never
-#: ``null``: a script that threw reads as ``null`` for a field of another process): the
-#: question that is asked before every key.
-_ONLY_FOCUS_JS = (
-    "(field) => {"
-    + page_natives.NATIVE_JS
-    + _HELD_JS
-    + "return connected ? held : 'gone'; }"
 )
 
 #: ``(field) => bool``: the field's value emptied through the interface's own setter
@@ -166,21 +147,22 @@ async def focus(field: Element | login_form.RemoteField) -> None:
         if isinstance(field, login_form.RemoteField):
             await field.focus()
         else:
-            await field.tab.send(cdp.dom.focus(backend_node_id=field.backend_node_id))
+            await element_focus.focus(field)
     except (page_natives.ReadError, ProtocolException) as error:
         raise FormActionUnreadableError from error
 
 
 async def holds_focus(field: Element | login_form.RemoteField) -> bool:
     """Whether ``field`` is the focused element of its own tree, read in its isolated
-    world through the interface (:data:`_HELD_JS`): the one question asked before EVERY
-    key the login types (:func:`login_frames.type_checked`), so it reads nothing else
-    (not the form's action). Raises :class:`FieldGoneError` for a field that is no
+    world through the interface (:data:`element_focus.ASK_JS`, the question the text
+    tools ask too): the one question asked before EVERY key the login types
+    (:func:`login_frames.type_checked`), so it reads nothing else (not the form's
+    action). Raises :class:`FieldGoneError` for a field that is no
     longer connected (replaced or removed by the page), and
     :class:`FormActionUnreadableError` for a field whose document is gone, a frame with
     no world and an answer that is not a boolean: never "focused"."""
-    answer = await _ask(field, _ONLY_FOCUS_JS)
-    if answer == "gone":
+    answer = await _ask(field, element_focus.ASK_JS)
+    if answer == element_focus.GONE:
         raise FieldGoneError
     if not isinstance(answer, bool):
         raise FormActionUnreadableError

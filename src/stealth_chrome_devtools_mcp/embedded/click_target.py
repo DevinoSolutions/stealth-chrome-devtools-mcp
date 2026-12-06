@@ -134,9 +134,9 @@ DISABLED = "disabled"
 
 #: THE page-side read of "is this node still in a document" (T-10284), and its
 #: ONE vocabulary: every script that asks (:data:`AIM_JS`, :data:`SYNTHETIC_JS`,
-#: :data:`CONNECTED_JS`, ``element_resolution``'s visibility script) is built from
-#: :data:`CONNECTIVITY_JS`, nothing else in the package reads ``isConnected``,
-#: and :func:`connectivity` is the one reader of the answer on this side.
+#: :data:`CONNECTED_JS`, and those of ``element_resolution`` (visibility),
+#: ``element_focus`` (held focus), ``login_form_action`` (clear)) is built from
+#: :data:`CONNECTIVITY_JS`, the one ``isConnected``; :func:`connectivity` reads it.
 #:
 #: The answer is one of two TOKENS, never a boolean: ``yes`` or ``no``, and only
 #: ``no`` is a departure. These scripts run in an ISOLATED WORLD

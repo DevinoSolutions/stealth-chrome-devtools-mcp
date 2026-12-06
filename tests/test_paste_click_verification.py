@@ -158,7 +158,8 @@ async def test_paste_read_back_that_cannot_be_read_raises():
         ``Element.apply`` hands back when the script THREW."""
 
         async def apply(self, js_function, *args, **kwargs):
-            await super().apply(js_function, *args, **kwargs)
+            answer = await super().apply(js_function, *args, **kwargs)
+            return None if "JSON.stringify" in js_function else answer
 
     tab = FakeTab(select_result=_Mute())
     with pytest.raises(ToolError) as caught:

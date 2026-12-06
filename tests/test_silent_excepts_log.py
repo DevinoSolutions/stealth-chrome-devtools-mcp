@@ -19,6 +19,21 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from fakes import FakeTab, FakeTextField
+
+
+class _ClearFails(FakeTextField):
+    """A text field whose programmatic clear (``elem.value = ''``) throws."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__()
+        self._message = message
+
+    async def apply(self, js_function, *args, **kwargs):
+        if "elem.value = ''" in js_function:
+            raise RuntimeError(self._message)
+        return await super().apply(js_function, *args, **kwargs)
+
 
 @pytest.fixture()
 def captured_backend_records():
@@ -213,16 +228,14 @@ class TestDomHandlerSilentExcepts:
     ):
         from stealth_chrome_devtools_mcp.embedded.dom_handler import DOMHandler
 
-        element = MagicMock()
-        element.focus = AsyncMock()
-        element.apply = AsyncMock(side_effect=RuntimeError("clear-fail"))
-        tab = _single_shot_tab()
-        tab.query_selector = AsyncMock(return_value=element)
         # F-873: the keyboard clear is now the ONE CDP select-all+Delete
         # (text_entry.clear_via_keyboard), shared with paste_text, instead of
         # two WebDriver private-use codepoints down element.send_keys that CDP
         # never understood. The fallback therefore goes through the tab.
-        tab.send = AsyncMock()
+        # T-24641: the field is a ``FakeTextField`` (it answers the focus and the
+        # connectivity reads every key is now gated on); only its clear fails.
+        element = _ClearFails("clear-fail")
+        tab = FakeTab(select_result=element)
 
         result = await DOMHandler.type_text(tab, "#input", "", delay_ms=0)
 
@@ -238,22 +251,11 @@ class TestDomHandlerSilentExcepts:
     ):
         from stealth_chrome_devtools_mcp.embedded.dom_handler import DOMHandler
 
-        element = MagicMock()
-        element.focus = AsyncMock()
         # F-876: only the CLEAR fails. The read-back is a separate apply on the
         # same element and must still answer, or the tool would raise for an
         # unreadable field before it ever reached the clear fallback this pins.
-        reads = iter(["", "hello"])
-
-        async def _apply(js_function, *args, **kwargs):
-            if "elem.value = ''" in js_function:
-                raise RuntimeError("paste-clear-fail")
-            return json.dumps({"editable": False, "text": next(reads)})
-
-        element.apply = _apply
-        tab = _single_shot_tab()
-        tab.query_selector = AsyncMock(return_value=element)
-        tab.send = AsyncMock()
+        element = _ClearFails("paste-clear-fail")
+        tab = FakeTab(select_result=element)
 
         result = await DOMHandler.paste_text(tab, "#input", "hello")
 

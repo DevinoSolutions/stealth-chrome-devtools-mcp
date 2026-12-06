@@ -1,0 +1,500 @@
+"""T-24641 in a REAL Chrome: the page replaces, or takes the focus from, the field a
+text tool resolved.
+
+``type_text`` and ``paste_text`` resolve a field, focus it and send keys, and a key
+goes to whatever holds the page's focus. A framework re-render
+(``el.replaceWith(el.cloneNode(true))``) leaves the node the tool holds in no
+document, where it keeps answering reads and ``focus()`` on it does nothing, so
+before the fix, measured on Chrome 152 (headless), with the page replacing ``#tb`` as
+the tool focused it:
+
+* another field focused afterwards: the text went into THAT field and the tool said
+  the control "may be read-only or disabled";
+* the successor focused: the text landed in it on top of the text it already carried
+  and the tool still reported failure;
+* nothing focused: nothing was typed, same report.
+
+The page triggers the replacement itself, deterministically: a ``focus`` listener on
+``#tb`` (the replacement lands between the tool's resolution and its first key), an
+``input`` listener (after two keys, or after every key), a ``keydown`` listener. Every
+tool call is the product's own code over the real CDP connection; the one seam is the
+list of selectors the tools resolve, which only observes.
+
+The contract these pin (the review of the first attempt, 91e29435, is the list):
+
+* before ANY key, a departure is answered by resolving the caller's own selector
+  again, and only a successor that holds the focus is cleared or typed into;
+* before EVERY key the held node is focused natively (``DOM.focus``) and asked whether
+  it holds the focus: text never lands in another field, and "the page replaced it"
+  and "another element took the focus" are different sentences;
+* once any key is out, the field is never swapped for its successor: the call stops
+  and says how many keys went where, a later line or an Enter included.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from e2e_helpers import (
+    eval_js,
+    get_fn,
+    integration_pytestmark,
+    navigate_and_settle,
+    sandbox_kwargs,
+    warmup_once,
+)
+from stealth_chrome_devtools_mcp.embedded import dom_handler, element_resolution
+
+pytestmark = integration_pytestmark()
+
+SHAPES = ["other", "successor", "nothing"]
+
+#: ``__ARM__`` is the line that decides WHEN the page replaces ``#tb``.
+_PAGE_JS = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<input id="tb" value="old"><input id="other" value="keep-me">');
+  const other = document.getElementById('other');
+  window.__log = [];
+  document.addEventListener('input',
+    e => window.__log.push(e.target.id + '=' + e.target.value), true);
+  const replace = (el) => {
+    const clone = el.cloneNode(true);
+    el.replaceWith(clone);
+    if ('__SHAPE__' === 'other') other.focus();
+    if ('__SHAPE__' === 'successor') clone.focus();
+    if ('__SHAPE__' === 'nothing' && document.activeElement) {
+      document.activeElement.blur();
+    }
+    return clone;
+  };
+  __ARM__
+  return true;
+})()"""
+
+#: Replace ``#tb`` the first time it takes the focus: before the first key.
+_ON_FIRST_FOCUS = """
+  let hits = 0;
+  const tb = document.getElementById('tb');
+  tb.addEventListener('focus', () => { hits += 1; if (hits === 1) replace(tb); });
+"""
+
+#: Replace it on EVERY focus, the successor included: a page that never settles.
+_ON_EVERY_FOCUS = """
+  const arm = (el) => el.addEventListener('focus', () => arm(replace(el)));
+  arm(document.getElementById('tb'));
+"""
+
+#: Replace it once two characters have gone in: after the first key, mid-line.
+_AFTER_TWO_KEYS = """
+  const tb = document.getElementById('tb');
+  tb.addEventListener('input', () => { if (tb.value.length === 2) replace(tb); });
+"""
+
+#: Replace it on the first key's ``keydown``: that key is in flight when it happens.
+_ON_KEYDOWN = """
+  const tb = document.getElementById('tb');
+  tb.addEventListener('keydown', () => replace(tb), {once: true});
+"""
+
+#: Replace it after EVERY key (a controlled input that re-mounts on each render).
+_ON_EVERY_INPUT = """
+  const arm = (el) => el.addEventListener('input', () => arm(replace(el)));
+  arm(document.getElementById('tb'));
+"""
+
+#: Replace it when Enter goes in: the last key the old field hears.
+_ON_ENTER = """
+  const tb = document.getElementById('tb');
+  tb.addEventListener('keydown', (e) => { if (e.key === 'Enter') replace(tb); });
+"""
+
+#: Replace it for a successor that no longer matches ``#tb`` at all.
+_RENAMED = """
+  const tb = document.getElementById('tb');
+  tb.addEventListener('focus', () => {
+    const clone = tb.cloneNode(true);
+    clone.id = 'renamed';
+    tb.replaceWith(clone);
+  });
+"""
+
+#: The page's own ``focus`` method sends the focus elsewhere (T-24632's shape).
+_FOCUS_METHOD_REPLACED = """
+  const tb = document.getElementById('tb');
+  tb.focus = () => other.focus();
+"""
+
+#: A focus listener that hands the focus to the other field: nothing replaced.
+_HANDS_FOCUS_AWAY = """
+  document.getElementById('tb').addEventListener('focus', () => other.focus());
+"""
+
+#: ``#tb`` is replaced on its first focus, and the successor hands the focus away.
+_SUCCESSOR_HANDS_FOCUS_AWAY = """
+  const tb = document.getElementById('tb');
+  tb.addEventListener('focus', () => {
+    const clone = tb.cloneNode(true);
+    clone.addEventListener('focus', () => other.focus());
+    tb.replaceWith(clone);
+    other.focus();
+  });
+"""
+
+
+@pytest.fixture(autouse=True)
+async def _warmup():
+    await warmup_once()
+    yield
+
+
+@pytest.fixture
+def resolutions(monkeypatch):
+    """Every selector the tools resolved, in order (observing only)."""
+    real = element_resolution.resolve_element
+    log: list[str] = []
+
+    async def resolve(tab, selector, *args, **kwargs):
+        log.append(selector)
+        return await real(tab, selector, *args, **kwargs)
+
+    monkeypatch.setattr(dom_handler, "resolve_element", resolve)
+    monkeypatch.setattr(element_resolution, "resolve_element", resolve)
+    # the module the typing path re-resolves through
+    from stealth_chrome_devtools_mcp.embedded import text_entry
+
+    monkeypatch.setattr(text_entry, "resolve_element", resolve, raising=False)
+    return log
+
+
+async def _page(base: str, arm: str = "", shape: str = "other") -> str:
+    iid = (await get_fn("spawn_browser")(headless=True, **sandbox_kwargs()))[
+        "instance_id"
+    ]
+    await navigate_and_settle(iid, f"{base}/interactions.html")
+    assert (
+        await eval_js(iid, _PAGE_JS.replace("__ARM__", arm).replace("__SHAPE__", shape))
+        is True
+    )
+    return iid
+
+
+async def _value(iid: str, element_id: str) -> str:
+    return await eval_js(iid, f"document.getElementById({element_id!r}).value")
+
+
+async def _call(tool: str, iid: str, selector: str, text: str, **extra):
+    kwargs = {"delay_ms": 0} if tool == "type_text" else {}
+    return await get_fn(tool)(
+        instance_id=iid, selector=selector, text=text, **kwargs, **extra
+    )
+
+
+async def _ids_that_heard_input(iid: str) -> set[str]:
+    log = await eval_js(iid, "window.__log.map(e => e.split('=')[0])")
+    return set(log)
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+@pytest.mark.parametrize("shape", SHAPES)
+async def test_a_field_replaced_before_the_first_key_is_typed_on_its_successor(
+    fixture_app_server, tmp_empty_root, resolutions, tool, shape
+):
+    """The three shapes of the task. RED on 253b15b7, measured: ``other`` answers
+    ``hellokeep-me`` (``other``), the successor ``helloold`` (``successor``), nothing is
+    typed (``nothing``), and the tool raises "did not change ... may be read-only or
+    disabled" for all three. Now the tool re-resolves ONCE, clears and types the
+    successor, and no other field is touched."""
+    iid = await _page(fixture_app_server, _ON_FIRST_FOCUS, shape)
+    try:
+        assert await _call(tool, iid, "#tb", "hello") is True
+
+        assert await _value(iid, "tb") == "hello"
+        assert await _value(iid, "other") == "keep-me"
+        assert await _ids_that_heard_input(iid) == {"tb"}
+        assert resolutions == ["#tb", "#tb"], "resolved once, re-resolved once"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_an_ordinary_field_still_types_correctly(
+    fixture_app_server, tmp_empty_root, resolutions, tool
+):
+    iid = await _page(fixture_app_server)
+    try:
+        assert await _call(tool, iid, "#tb", "hello") is True
+
+        assert await _value(iid, "tb") == "hello"
+        assert await _value(iid, "other") == "keep-me"
+        assert resolutions == ["#tb"], "an ordinary field is resolved once"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_a_page_that_replaces_the_fields_focus_method_cannot_steer_the_text(
+    fixture_app_server, tmp_empty_root, tool
+):
+    """Review item 1: the focus is the browser's (``DOM.focus``), never the page's
+    ``tb.focus()``. RED on 253b15b7, measured: the page's method sent the focus (and
+    every key) to ``other``."""
+    iid = await _page(fixture_app_server, _FOCUS_METHOD_REPLACED)
+    try:
+        assert await _call(tool, iid, "#tb", "hello") is True
+
+        assert await _value(iid, "tb") == "hello"
+        assert await _value(iid, "other") == "keep-me"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_a_field_that_hands_the_focus_away_gets_nothing_and_says_so(
+    fixture_app_server, tmp_empty_root, tool
+):
+    """Review item 1: the field is still there and does not hold the focus (its
+    own listener gave it away). RED on 253b15b7: the text went into ``other`` and
+    the sentence blamed a read-only or disabled control."""
+    iid = await _page(fixture_app_server, _HANDS_FOCUS_AWAY)
+    try:
+        with pytest.raises(Exception, match="did not take the page's focus") as c:
+            await _call(tool, iid, "#tb", "hello")
+
+        message = str(c.value)
+        assert "nothing was" in message and "no key or text was sent" in message
+        assert "read-only" not in message and "disabled" not in message
+        assert await _value(iid, "other") == "keep-me"
+        assert await _value(iid, "tb") == "old", "not even cleared"
+        assert await eval_js(iid, "window.__log") == []
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_a_successor_that_hands_the_focus_away_is_not_cleared_or_typed(
+    fixture_app_server, tmp_empty_root, resolutions, tool
+):
+    """Review item 6: the re-resolved field is cleared only after it was verified to
+    hold the focus, and nothing else is cleared. The successor here takes the focus
+    away from itself, so the tool stops: ``other`` is untouched and neither field
+    heard an input event."""
+    iid = await _page(fixture_app_server, _SUCCESSOR_HANDS_FOCUS_AWAY)
+    try:
+        with pytest.raises(Exception, match="did not take the page's focus"):
+            await _call(tool, iid, "#tb", "hello")
+
+        assert await _value(iid, "other") == "keep-me"
+        assert await _value(iid, "tb") == "old", "the successor was not cleared"
+        assert await eval_js(iid, "window.__log") == []
+        assert resolutions == ["#tb", "#tb"]
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+async def test_a_field_replaced_after_some_keys_is_never_typed_again(
+    fixture_app_server, tmp_empty_root, resolutions, shape
+):
+    """The page replaces ``#tb`` after the second of five keys. RED on 253b15b7,
+    measured: the other three keys went wherever the page had put the focus
+    (``other`` became ``llokeep-me``, the successor ``llohe``, nothing for
+    ``nothing``) and the tool answered ``True`` for all three. Now no key is sent
+    after the replacement, nothing is re-typed, and the error says how many went out."""
+    iid = await _page(fixture_app_server, _AFTER_TWO_KEYS, shape)
+    try:
+        with pytest.raises(Exception, match="replaced by the page after 2 of 5") as c:
+            await _call("type_text", iid, "#tb", "hello")
+
+        message = str(c.value)
+        assert "the other 3 were not sent and nothing was sent twice" in message
+        assert "read-only" not in message and "disabled" not in message
+        assert "hello" not in message, "the text must not be echoed"
+        assert await _value(iid, "other") == "keep-me"
+        assert await _value(iid, "tb") == "he", "the successor holds what it carried"
+        log = await eval_js(iid, "window.__log")
+        assert log == ["tb=h", "tb=he"], f"keys after the replacement: {log}"
+        assert resolutions == ["#tb"], "never re-resolved once a key was out"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_a_page_that_replaces_the_field_on_keydown_says_what_happened(
+    fixture_app_server, tmp_empty_root, resolutions
+):
+    """Review item 3. The replacement happens while the FIRST key is in flight, so
+    that one key goes to the element the page focuses (nothing can stop that key:
+    Chrome delivers its text to whatever holds the focus after ``keydown``). RED on
+    253b15b7: ``other`` got ``h`` and the tool blamed a read-only or disabled control.
+    Now the next key is not sent, the sentence says the page replaced the field and
+    that the last key may have reached another field."""
+    iid = await _page(fixture_app_server, _ON_KEYDOWN, "other")
+    try:
+        with pytest.raises(Exception, match="replaced by the page after 1 of 5") as c:
+            await _call("type_text", iid, "#tb", "hello")
+
+        message = str(c.value)
+        assert "may have reached another field" in message
+        assert "read-only" not in message and "disabled" not in message
+        landed = await _value(iid, "other")
+        assert "keep-me" in landed and len(landed) <= len("keep-me") + 1, landed
+        assert await _value(iid, "tb") == ""
+        assert len(await eval_js(iid, "window.__log")) <= 1, "one key at most"
+        assert resolutions == ["#tb"]
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_a_later_line_is_never_typed_into_the_successor_of_a_replaced_field(
+    fixture_app_server, tmp_empty_root, resolutions
+):
+    """Review item 4. The page replaces the field when Enter goes in. RED on
+    253b15b7, measured: the second line was typed at the START of the successor
+    (``cdold``) and the tool answered ``True``. Now the tool stops after the Enter."""
+    iid = await _page(fixture_app_server, _ON_ENTER, "successor")
+    try:
+        with pytest.raises(Exception, match="replaced by the page after 3 of 5") as c:
+            await get_fn("type_text")(
+                instance_id=iid,
+                selector="#tb",
+                text="ab\ncd",
+                delay_ms=0,
+                parse_newlines=True,
+            )
+
+        assert "the other 2 were not sent" in str(c.value)
+        assert await _value(iid, "tb") == "ab", "the successor holds what it carried"
+        assert await _value(iid, "other") == "keep-me"
+        log = await eval_js(iid, "window.__log")
+        assert log == ["tb=a", "tb=ab"], f"keys after the replacement: {log}"
+        assert resolutions == ["#tb"]
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_a_page_that_replaces_the_field_on_every_key_fails_with_a_sentence(
+    fixture_app_server, tmp_empty_root, resolutions
+):
+    """Review item 5, decided: a page that replaces its field after EVERY key (a
+    controlled input that re-mounts on each render) used to be typed into by
+    accident (each key went to the successor the page focused) and now FAILS on the
+    second key, with the sentence for a replaced field, rather than typing wherever
+    the focus happens to be. One key is all the field heard."""
+    iid = await _page(fixture_app_server, _ON_EVERY_INPUT, "successor")
+    try:
+        with pytest.raises(Exception, match="replaced by the page after 1 of 5") as c:
+            await _call("type_text", iid, "#tb", "hello")
+
+        message = str(c.value)
+        assert "the other 4 were not sent and nothing was sent twice" in message
+        assert "read-only" not in message and "disabled" not in message
+        assert await _value(iid, "tb") == "h"
+        assert await _value(iid, "other") == "keep-me"
+        assert await eval_js(iid, "window.__log") == ["tb=h"]
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_a_page_that_replaces_the_field_every_time_is_bounded_and_types_nothing(
+    fixture_app_server, tmp_empty_root, resolutions, tool
+):
+    iid = await _page(fixture_app_server, _ON_EVERY_FOCUS, "other")
+    try:
+        with pytest.raises(Exception, match="before anything was") as c:
+            await _call(tool, iid, "#tb", "hello")
+
+        message = str(c.value)
+        assert "no key or text was sent to any field" in message
+        assert "read-only" not in message and "disabled" not in message
+        assert await _value(iid, "other") == "keep-me"
+        assert await eval_js(iid, "window.__log") == []
+        # the first resolution plus ``_MAX_RESOLVES`` (3) re-resolutions, less the
+        # attempt that used the held element
+        assert len(resolutions) == element_resolution._MAX_RESOLVES, resolutions
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_a_field_whose_successor_no_longer_matches_is_refused_not_typed_blind(
+    fixture_app_server, tmp_empty_root, resolutions, tool, monkeypatch
+):
+    """The selector cannot be resolved to the field the page holds now, so the
+    tool has nothing it may type into: it raises, and no field is touched."""
+    monkeypatch.setattr(element_resolution, "REFIND_SECONDS", 0.2)
+    monkeypatch.setattr(
+        "stealth_chrome_devtools_mcp.embedded.text_entry.REFIND_SECONDS", 0.2
+    )
+    iid = await _page(fixture_app_server, _RENAMED, "other")
+    try:
+        with pytest.raises(Exception, match="nothing matches it now") as c:
+            await _call(tool, iid, "#tb", "hello")
+
+        assert "no key or text was sent" in str(c.value)
+        assert await _value(iid, "other") == "keep-me"
+        assert await _value(iid, "renamed") == "old"
+        assert await eval_js(iid, "window.__log") == []
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_a_child_of_the_focused_editing_host_is_typed_into_through_the_host(
+    fixture_app_server, tmp_empty_root
+):
+    """Focus on a ``contenteditable`` is held by the HOST: ``DOM.focus`` of a child
+    answers "Element is not focusable", and the host keeps the focus. That is not a
+    lost focus. The host itself is focused and typed into as any field."""
+    iid = await _page(fixture_app_server)
+    try:
+        assert await eval_js(
+            iid,
+            """(() => { document.body.insertAdjacentHTML('beforeend',
+              '<div id="host" contenteditable="true"><p id="child">hi</p></div>');
+              const host = document.getElementById('host');
+              const child = document.getElementById('child');
+              host.focus();
+              getSelection().collapse(child.firstChild, 2);
+              return true; })()""",
+        )
+
+        assert await get_fn("type_text")(
+            instance_id=iid, selector="#child", text="!", delay_ms=0, clear_first=False
+        )
+        assert await eval_js(iid, "document.getElementById('child').textContent") == (
+            "hi!"
+        )
+
+        assert await get_fn("type_text")(
+            instance_id=iid, selector="#host", text="yo", delay_ms=0, clear_first=False
+        )
+        assert "yo" in await eval_js(iid, "document.getElementById('host').textContent")
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_a_disabled_field_is_named_as_one_chrome_will_not_focus(
+    fixture_app_server, tmp_empty_root, tool
+):
+    """A control Chrome refuses to focus (``DOM.focus``: "Element is not focusable")
+    is now named by that, with the disabled hint the old verdict carried, and nothing
+    is sent: the tool used to send every key to whatever held the focus and then say
+    the text "did not change"."""
+    iid = await _page(fixture_app_server)
+    try:
+        assert await eval_js(
+            iid,
+            """(() => { document.body.insertAdjacentHTML('beforeend',
+              '<input id="off" disabled value="x">'); return true; })()""",
+        )
+
+        with pytest.raises(Exception, match="Element is not focusable") as c:
+            await _call(tool, iid, "#off", "hello")
+
+        message = str(c.value)
+        assert "did not take the page's focus" in message and "disabled" in message
+        assert await _value(iid, "other") == "keep-me"
+        assert await _value(iid, "off") == "x"
+        assert await eval_js(iid, "window.__log") == []
+    finally:
+        await get_fn("close_instance")(instance_id=iid)

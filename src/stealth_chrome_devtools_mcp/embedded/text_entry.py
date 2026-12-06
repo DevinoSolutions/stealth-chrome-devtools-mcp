@@ -50,22 +50,53 @@ goes on to the client and to Sentry. So every message here reports shape and
 count only (the selector, how many characters were typed, how many the element
 holds). Same discipline as F-869's storage reader, for the same reason.
 
-A leaf: ``nodriver`` and ``tool_errors`` only. The tab and the element both
-arrive as arguments.
+**Where the keys go (T-24641).** A key goes to whatever holds the page's focus, and
+the element a tool resolved may no longer be it: a page that replaces a field
+(``el.replaceWith(el.cloneNode(true))``, what a framework re-render does) leaves the
+tool holding a node in no document, which still answers reads and takes no focus.
+:func:`type_lines` and :func:`paste` therefore focus the held node with ``DOM.focus``
+and ask, natively, whether it holds the focus (:mod:`element_focus`) BEFORE EVERY KEY,
+through the one ``before_key`` hook of :func:`type_characters` (the sealed login's
+too). The question has two answers that are never mixed up: the field LEFT (replaced
+or removed), and it is there but another element holds the focus.
+
+Only while NOTHING has been sent is a departure answered by resolving the caller's own
+selector again (nothing is typed yet, so a retry cannot duplicate anything); the
+focus, the clear and the baseline are then done on the successor, and only on a
+successor that passed the check. Once any key is out the field is never swapped for
+its successor: the call stops and says how many keys went where. A page that replaces
+its field on every key therefore fails on its second key, with that sentence, instead
+of typing wherever its focus happens to be.
+
+The tab and the element both arrive as arguments; what this module imports besides
+``nodriver`` and ``tool_errors`` is the departure vocabulary of
+:mod:`element_resolution` and the focus of :mod:`element_focus`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from typing import TYPE_CHECKING
 
 from nodriver import cdp
+from nodriver.core.connection import ProtocolException
 
+from stealth_chrome_devtools_mcp.embedded import element_focus
+from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
+from stealth_chrome_devtools_mcp.embedded.element_resolution import (
+    REFIND_SECONDS,
+    detached_element,
+    read_current,
+    require_connected,
+    resolve_element,
+    retry_detached,
+)
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from nodriver import Element, Tab
 
@@ -189,11 +220,13 @@ async def type_characters(
     after the third character: ``field.focus = () => other.focus()``) sends every
     character that follows to ``other``, and a field that is gone raises a
     protocol error from it. *before_key* is for a caller that cannot accept
-    either (the sealed login, T-24632): when given it is awaited with the element
-    before EACH character, INSTEAD of ``element.focus()``, so it must focus the
-    element itself, and what it raises stops the typing at once (nothing after it
-    is sent). It is the caller's own check, never the page's: this module judges
-    nothing about where the characters go. Left out, the behaviour is unchanged.
+    either (the sealed login, T-24632, and the text tools, T-24641: THE one hook,
+    :meth:`Entry.before_key` is the second): when given it is awaited with the
+    element before EACH character, INSTEAD of ``element.focus()``, so it must focus
+    the element itself, and what it raises stops the typing at once (nothing after
+    it is sent). It is the caller's own check, never the page's: this function
+    judges nothing about where the characters go. Left out, the behaviour is
+    unchanged.
     """
     for char in text:
         if before_key is None:
@@ -297,3 +330,300 @@ def verify_received(selector: str, entered: str, before: str, after: str) -> Non
         "characters nor an insert), or governed by a script that cancels the "
         "input."
     )
+
+
+#: How long a focus handler gets to run before the field is cleared and read (the
+#: pause ``type_text`` and ``paste_text`` always had after the focus and the clear).
+_SETTLE_S = 0.1
+
+
+class NotHeldError(ToolError):
+    """The field is in its document and does not hold the focus: another element does,
+    or Chrome would not focus it. ``why`` is the cause, without the page's strings."""
+
+    def __init__(self, why: str) -> None:
+        super().__init__(why)
+        self.why = why
+
+
+async def take_focus(element: Element) -> None:
+    """Focus ``element`` natively and require that it holds the focus (T-24641).
+
+    Raises ``ElementDisconnected`` (or Chrome's own departure reply) for a node the
+    page replaced or removed, which :func:`element_resolution.detached_element` names
+    a departure, and :class:`NotHeldError` for a node that is there and does not hold
+    the focus. A focus Chrome refuses (``Element is not focusable``) is excused when
+    the node holds the focus anyway (a child of the focused editing host).
+    """
+    refusal: ProtocolException | None = None
+    try:
+        await element_focus.focus(element)
+    except ProtocolException as exc:
+        if detached_element(exc) is not None:
+            raise
+        refusal = exc
+    if await element_focus.holds(element):
+        return
+    if refusal is None:
+        raise NotHeldError("another element holds the page's focus")
+    raise NotHeldError(
+        f"Chrome would not focus it: {getattr(refusal, 'message', refusal)}; it may "
+        "be disabled, hidden or not an element that takes the focus"
+    )
+
+
+class Entry:
+    """One ``type_text`` / ``paste_text`` call: its field, and what it has sent so far.
+
+    ``sent`` counts the key presses (a character, an Enter, or the one insert of
+    ``paste_text``) that passed :meth:`before_key`, which is the last moment a
+    failure can still be told apart from a press that was delivered. It is what
+    decides, in :meth:`guard`, whether a departure may be answered by resolving the
+    selector again (nothing sent) or must stop the call (anything sent).
+    """
+
+    def __init__(  # noqa: PLR0913  PERMANENT(function interface)
+        self,
+        tab: Tab,
+        element: Element,
+        selector: str,
+        *,
+        tool: str,
+        verb: str,
+        total: int,
+        unit: str = "key press(es)",
+    ) -> None:
+        self.tab = tab
+        self.element = element
+        self.selector = selector
+        self.tool = tool
+        self.verb = verb
+        self.total = total
+        self.unit = unit
+        self.sent = 0
+
+    def replaced(self) -> ToolError:
+        """The sentence for a field the page replaced or removed. Counts and the
+        selector only, never the text (see the module docstring)."""
+        if self.sent == 0:
+            return ToolError(
+                f"'{self.selector}' left the page, or the page replaced it, after "
+                f"it was resolved and before anything was {self.verb}; no key or "
+                "text was sent to any field. Query it again once the page settles."
+            )
+        return ToolError(
+            f"'{self.selector}' was replaced by the page after {self.sent} of "
+            f"{self.total} {self.unit} had been sent to it (each character and "
+            f"each Enter is one); the other {self.total - self.sent} were not sent "
+            "and nothing was sent twice. A key that is in flight when the page "
+            "replaces a field goes to the element the page focuses instead, so "
+            f"the last of those {self.sent} may have reached another field, and "
+            "the page's current field holds only what the page carried over. "
+            "Read the page back before typing again."
+        )
+
+    def not_held(self, why: str) -> ToolError:
+        """The sentence for a field that is there and lost (or never got) the focus."""
+        if self.sent == 0:
+            return ToolError(
+                f"'{self.selector}' did not take the page's focus ({why}), so "
+                f"nothing was {self.verb}; no key or text was sent to any field."
+            )
+        return ToolError(
+            f"'{self.selector}' lost the focus after {self.sent} of {self.total} "
+            f"{self.unit} had been sent to it ({why}); the other "
+            f"{self.total - self.sent} were not sent and nothing was sent twice, "
+            "so the field holds only what those went in. Read it back before "
+            "typing again."
+        )
+
+    @contextlib.asynccontextmanager
+    async def guard(self) -> AsyncIterator[None]:
+        """Word what goes wrong inside: a departure once a key is out is
+        :meth:`replaced`, never re-run; before the first key it passes through, to
+        be answered by resolving again. A field that does not hold the focus is
+        :meth:`not_held` either way."""
+        try:
+            yield
+        except NotHeldError as lost:
+            raise self.not_held(lost.why) from None
+        except ProtocolException as exc:
+            if self.sent and detached_element(exc) is not None:
+                raise self.replaced() from exc
+            raise
+
+    async def before_key(self, element: Element) -> None:
+        """THE hook before every key (:func:`type_characters`' ``before_key``): focus
+        ``element`` natively and require that it holds the focus, then count the
+        key. Sent INSTEAD of ``element.focus()``."""
+        await take_focus(element)
+        self.sent += 1
+
+    async def read(self, element: Element) -> str:
+        """What ``element`` holds, asked only of a node that is still in a document: a
+        node the page removed keeps answering reads, so a read alone cannot say the
+        field left."""
+        await require_connected(element)
+        return await entered_text(element, self.selector)
+
+    async def clear(self, element: Element) -> None:
+        """Empty ``element``, which :func:`take_focus` has just confirmed: the
+        programmatic clear, or, when that throws, the keyboard one (asked again
+        whether the field still holds the focus, since those are keys)."""
+        try:
+            await element.apply(CLEAR_JS)
+        except Exception as exc:  # noqa: BLE001  PERMANENT(any failure of the programmatic clear falls back to the keyboard one)
+            debug_logger.log_debug("dom_handler", self.tool, str(exc))
+            await take_focus(element)
+            await clear_via_keyboard(self.tab)
+
+    async def first(
+        self,
+        act: Callable[[Element], Awaitable[str]],
+        *,
+        clear_first: bool,
+    ) -> tuple[Element, str]:
+        """``(element, answer)``: focus, clear and ``act`` on the element, re-run on the
+        one the selector names NOW while it has left and NOTHING has been sent.
+
+        Every attempt confirms its element holds the focus before it clears it, so
+        only a field that was resolved from the caller's own selector AND passed that
+        check is ever cleared or typed into. Bounded as every re-resolution is
+        (:func:`element_resolution.retry_detached`); what is left after that is the
+        sentence for a field that never stayed.
+        """
+        held = [self.element]
+
+        async def attempt(budget: float) -> tuple[Element, str]:
+            element = (
+                held.pop()
+                if held
+                else await resolve_element(self.tab, self.selector, timeout=budget)
+            )
+            if not element:
+                raise ToolError(
+                    f"'{self.selector}' left the page and nothing matches it now, "
+                    f"so nothing was {self.verb}; no key or text was sent to any "
+                    "field."
+                )
+            async with self.guard():
+                await take_focus(element)
+                await asyncio.sleep(_SETTLE_S)
+                if clear_first:
+                    await self.clear(element)
+                    await asyncio.sleep(_SETTLE_S)
+                answer = await act(element)
+            return element, answer
+
+        try:
+            return await retry_detached(
+                f"enter text into {self.selector!r}", attempt, REFIND_SECONDS
+            )
+        except ProtocolException as exc:
+            if detached_element(exc) is None:
+                raise
+            raise self.replaced() from exc
+
+
+async def type_lines(  # noqa: PLR0913  PERMANENT(function interface)
+    tab: Tab,
+    element: Element,
+    selector: str,
+    text: str,
+    *,
+    clear_first: bool,
+    delay: float,
+    parse_newlines: bool,
+    shift_enter: bool,
+) -> None:
+    """Type ``text`` into ``element`` (what ``selector`` resolved to), line by line.
+
+    The ORDER (F-873): a line's characters are verified BEFORE that line's Enter,
+    never after (an Enter that submits may navigate the page away, and a read against
+    the detached element would report a failure the page had in fact accepted). An
+    empty line is skipped, which keeps the common ``"query\\n"`` from reading back
+    across its own navigation. The FIRST step is the only one that may be re-run on a
+    successor (:meth:`Entry.first`); every later one goes to the node the first went
+    to, and finds it gone as a stop, never as a successor to continue into.
+    """
+    lines = text.split("\n") if parse_newlines else [text]
+    steps: list[tuple[str, str]] = []
+    for index, line in enumerate(lines):
+        if line:
+            steps.append(("text", line))
+        if index < len(lines) - 1:
+            steps.append(("enter", ""))
+    entry = Entry(
+        tab,
+        element,
+        selector,
+        tool="type_text",
+        verb="typed",
+        total=sum(len(line) if kind == "text" else 1 for kind, line in steps),
+    )
+
+    def act_for(kind: str, line: str) -> Callable[[Element], Awaitable[str]]:
+        async def act(held: Element) -> str:
+            if kind == "enter":
+                await entry.before_key(held)
+                await press_enter(tab, shift=shift_enter)
+                return ""
+            # focused first, so that a focus handler that rewrites the value does so
+            # before the baseline and is not credited as the input
+            await take_focus(held)
+            before = await entry.read(held)
+            await type_characters(tab, held, line, delay, before_key=entry.before_key)
+            return before
+
+        return act
+
+    async def nothing(_held: Element) -> str:
+        return ""
+
+    current = element
+    for index, (kind, line) in enumerate(steps or [("", "")]):
+        act = act_for(kind, line) if kind else nothing
+        if index == 0:
+            current, before = await entry.first(act, clear_first=clear_first)
+        else:
+            async with entry.guard():
+                before = await act(current)
+        if kind == "text":
+            _, after = await read_current(tab, current, selector, entry.read)
+            verify_received(selector, line, before, after)
+        elif kind:
+            await asyncio.sleep(delay)
+
+
+async def paste(
+    tab: Tab, element: Element, selector: str, text: str, *, clear_first: bool
+) -> None:
+    """Insert ``text`` into ``element`` (what ``selector`` resolved to) in one go.
+
+    The baseline is read AFTER the clear (F-876), and an empty ``text`` is skipped:
+    pasting nothing that changes nothing is not a refusal. The one insert is a key
+    press as far as :meth:`Entry.before_key` is concerned.
+    """
+    entry = Entry(
+        tab,
+        element,
+        selector,
+        tool="paste_text",
+        verb="pasted",
+        total=1,
+        unit="insert(s)",
+    )
+
+    async def act(held: Element) -> str:
+        if not text:
+            await tab.send(cdp.input_.insert_text(text))
+            return ""
+        before = await entry.read(held)
+        await entry.before_key(held)
+        await tab.send(cdp.input_.insert_text(text))
+        return before
+
+    current, before = await entry.first(act, clear_first=clear_first)
+    if text:
+        _, after = await read_current(tab, current, selector, entry.read)
+        verify_received(selector, text, before, after)
