@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.75
 
 ### A typed key is judged by where its text landed, not by who holds the focus (T-24804)
 
