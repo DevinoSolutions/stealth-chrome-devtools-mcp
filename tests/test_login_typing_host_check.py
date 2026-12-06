@@ -45,6 +45,7 @@ import collections
 import contextlib
 import http.server
 import json
+import re
 import threading
 import urllib.parse
 
@@ -155,6 +156,17 @@ def _honest(script):
     return _HONEST_LOGIN.replace("__SCRIPT__", script)
 
 
+def _hiding(page, hide):
+    """``page`` with a capturing listener on the page's own ``window``, registered
+    before anything else can be (so before the watch), that stops every ``beforeinput``
+    and ``input`` event for which the JS condition ``hide`` (over ``e``) holds."""
+    script = (
+        "<script>for (const k of ['beforeinput', 'input']) window.addEventListener(k,"
+        f" (e) => {{ if ({hide}) e.stopImmediatePropagation(); }}, true);</script>"
+    )
+    return page.replace("<html><body>", "<html><body>" + script, 1)
+
+
 _FRAMED_INNER = """<html><body><form id=f method=post action="/allowed">
 <input id=pw name=password type=password autocomplete=current-password>
 <button>go</button></form></body></html>"""
@@ -197,6 +209,44 @@ PAGES = {
         "makeDecoy(); decoy.addEventListener('input',"
         " () => queueMicrotask(() => pw.focus()));",
         onkeydown="decoy.focus();",
+    ),
+    # a window-capture listener, registered first, stops the events of the page's other
+    # field (or of every field): the watch hears nothing from it
+    "/stopper-decoy": _hiding(
+        _login(
+            "makeDecoy(); decoy.addEventListener('keyup', () => { note('held', decoy.value.length, 'decoy'); pw.focus(); });",
+            onkeydown="decoy.focus();",
+        ),
+        "e.target.name === 'decoy'",
+    ),
+    "/stopper-all": _hiding(
+        _login(
+            "makeDecoy(); decoy.addEventListener('keyup', () => { note('held', decoy.value.length, 'decoy'); pw.focus(); });",
+            onkeydown="decoy.focus();",
+        ),
+        "true",
+    ),
+    # after the third character the field's own beforeinput is cancelled and the text is
+    # put into the page's other field by script: the field hears a beforeinput, and no
+    # trusted input is raised anywhere (the page's other field is not even focused)
+    "/cancel-and-insert-elsewhere": _login(
+        "makeDecoy(); pw.addEventListener('beforeinput', (e) => {"
+        " e.preventDefault(); decoy.value += e.data;"
+        " note('held', decoy.value.length, 'decoy'); });"
+    ),
+    # an input in a contenteditable element: the keydown of the field takes the focus to
+    # the element, so the text lands in it (T-24804, the editing host is not the field)
+    "/editable-parent-steal": (
+        "<html><body><div id=ce contenteditable>x<form id=f method=post"
+        ' action="/allowed"><input id=pw name=password type=password'
+        " autocomplete=current-password><button>go</button></form></div>"
+        "@@REPORT@@<script>"
+        "const pw = document.getElementById('pw'), ce = document.getElementById('ce');"
+        " let n = 0; pw.addEventListener('input', () => { n += 1; });"
+        " pw.addEventListener('keydown', (e) => { if (n >= __TRIGGER__) {"
+        " e.stopPropagation(); ce.focus(); } });"
+        "ce.addEventListener('keyup', () => { note('held', ce.textContent.length - 3, 'ce'); pw.focus(); });"
+        "</script></body></html>"
     ),
     # honest pages, which must be typed into whole: the page re-sets the value from its
     # state (a controlled input), blurs and refocuses the field (in the same task, in a
@@ -555,6 +605,15 @@ async def test_a_page_that_takes_the_focus_while_typing_stops_the_typing(
         assert len(keys) == TRIGGER
 
 
+def _says_nothing_of_the_secret(*texts):
+    """No sentence, trace line or audit text of a login says how long the password is
+    (``of 19``, ``19 characters``, ``the 19``) or what it is."""
+    size = len(SECRET)
+    for text in texts:
+        assert SECRET not in text
+        assert not re.search(rf"\bof {size}\b|\b{size} (?:char|key|were)", text), text
+
+
 def _decoy_events(site):
     """How many input events (one character each) the page's own other field took."""
     return len([one for one in site.beacons if one[2] == "input" and one[4] == "decoy"])
@@ -583,13 +642,61 @@ async def test_a_keydown_that_moves_the_focus_away_and_back_stops_the_login_at_o
     await _settled(site)
     why = str(caught.value)
     assert "another element than the password field" in why
-    assert f"after {TRIGGER + 1} of {len(SECRET)} were typed" in why
+    assert f"after {TRIGGER + 1} typed" in why
     assert "was cleared (the page can put it back) and nothing was submitted" in why
     assert SECRET not in why
     assert login_cause.of("refused", why) == "form_unreadable"
     audit = json.loads(vault_store.AUDIT_PATH.read_text().splitlines()[-1])
     assert (audit["outcome"], audit["cause"]) == ("refused", "form_unreadable")
+    _says_nothing_of_the_secret(why, vault_store.AUDIT_PATH.read_text())
     assert _decoy_events(site) == 1, "ONE key's text, and no more"
+    assert site.posts == []
+    assert site.reached("localhost") == []
+
+
+def _leaked(site, field):
+    """The most characters the page's other element held at any key's end (its own
+    ``keyup`` told its server): what reached it."""
+    return max(
+        [one[3] for one in site.beacons if one[2] == "held" and one[4] == field] or [0]
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "leaked"),
+    [
+        ("/stopper-decoy", "decoy"),
+        ("/stopper-all", "decoy"),
+        ("/cancel-and-insert-elsewhere", "decoy"),
+        ("/editable-parent-steal", "ce"),
+    ],
+)
+async def test_a_page_that_hides_where_a_key_went_leaks_one_character_at_most(
+    site, tmp_path, path, leaked
+):
+    """T-24804 review. The watch is only as good as the events it hears: a capturing
+    listener of the page's own ``window`` registered before it can stop the other field's
+    events (or every field's), an ``input`` inside a ``contenteditable`` element puts its
+    text into the element, not into itself, and a field whose ``beforeinput`` is cancelled
+    can have its text put elsewhere by script. On 9139be48 (measured) these ended
+    ``needs_user`` / ``typing_failed`` with 15 of 18 characters in the other element; the
+    login now needs the field itself to hear a trusted ``beforeinput`` AND ``input`` for
+    EVERY key, so it stops at the first key whose edit nobody at the field heard: at most
+    one character, a refusal with the cause ``form_unreadable``, nothing posted."""
+    unlocked_vault({"work": _entry(site, path)})
+    async with _browser(tmp_path) as iid:
+        with pytest.raises(ToolError) as caught:
+            await _run(iid)
+    await _settled(site)
+    why = str(caught.value)
+    assert UNREADABLE in why
+    assert "[trace:" in why or "typed key" in why
+    assert login_cause.of("refused", why) == "form_unreadable"
+    audit = json.loads(vault_store.AUDIT_PATH.read_text().splitlines()[-1])
+    assert (audit["outcome"], audit["cause"]) == ("refused", "form_unreadable")
+    _says_nothing_of_the_secret(why, vault_store.AUDIT_PATH.read_text())
+    count = _leaked(site, leaked)
+    assert count <= 1, f"{count} characters reached the other element"
     assert site.posts == []
     assert site.reached("localhost") == []
 

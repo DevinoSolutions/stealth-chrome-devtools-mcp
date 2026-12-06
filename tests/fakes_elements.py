@@ -427,7 +427,7 @@ class FakeTextField(AppliesOverCdp):
             return self.page_idle
         if "'activeElement'" in js_function:
             return "gone" if self.disconnected else self.watch_reading(js_function)
-        if "kinds.forEach" in js_function and "addEventListener" in js_function:
+        if "heard.forEach" in js_function and "addEventListener" in js_function:
             return True  # element_focus.ARM_JS: the key watch is armed
         if "watch.dispose()" in js_function:
             return True  # element_focus.DISARM_JS
@@ -450,7 +450,12 @@ class FakeTextField(AppliesOverCdp):
         node holds the focus, and the key watch's counts of trusted input events that
         reached another element (``outside``) and this one (``inside``) since the last
         read that cleared them (T-24804). Both are set by a test; none by default."""
-        reading = {"held": self.focused, "outside": self.outside, "inside": self.inside}
+        reading = {
+            "held": self.focused,
+            "outside": self.outside,
+            "inside": self.inside,
+            "whole": bool(self.inside),
+        }
         if "if (true && watch" in js_function:  # the draining form of the read
             self.outside = self.inside = 0
         return reading

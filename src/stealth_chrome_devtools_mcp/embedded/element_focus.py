@@ -18,13 +18,13 @@ will hear it. Two things answer it, and each is spelled once, here, for the seal
   gave the focus to something else" are two answers, never one: a replaced field is
   not one that lost the focus, and the two get different sentences.
 
-``ASK_IN_HOST_JS`` also counts the editing host: a node inside a ``contenteditable``
-element is typed into through the host, which is what holds the focus (``DOM.focus``
-of such a child answers "Element is not focusable" and the host keeps it), but only
-while the caret (the selection's anchor) is inside that node: with the caret in a
-sibling, the keys would land there, so the node is not held. The login asks the strict
-form, where a field that is not itself the focused element is not held, whatever
-contains it.
+``ASK_IN_HOST_JS`` also counts the editing host: a node that is itself editable content
+(not an ``input`` or a ``textarea``) inside a ``contenteditable`` element is typed into
+through the host, which is what holds the focus (``DOM.focus`` of such a child answers
+"Element is not focusable" and the host keeps it), but only while the caret (the
+selection's anchor) is inside that node: with the caret in a sibling, the keys would
+land there, so the node is not held. The login asks the strict form, where a field
+that is not itself the focused element is not held, whatever contains it.
 
 **Where a key's text went (T-24804).** Holding the focus BEFORE a key says nothing about
 where the key's text lands: Chrome delivers it to whatever holds the focus AFTER
@@ -35,7 +35,10 @@ typing arms a WATCH (:data:`ARM_JS`) before the first key: a capturing ``beforei
 cannot reach it, replace what it calls, or see it), that counts the TRUSTED events (the
 ones Chrome raised for a key, never one a script dispatched) whose real target
 (``composedPath()[0]``) is not the field: the field, the host of the closed shadow root
-the field is in, or the editing host it is typed into are the field. The count is read
+the field is in, or, for a field that is itself editable content (not an ``input`` or a
+``textarea``, whose text only ever lands in itself), the editing host it is typed into
+are the field. An ``input`` inside a ``contenteditable`` element is not typed into
+through that element: an edit at the element is another target. The count is read
 in the same script as the held-focus question (:data:`ASK_JS`, :data:`ASK_IN_HOST_JS`),
 which also clears it, so the question asked before every key costs no extra round trip
 and says what the PREVIOUS key did. The rule for keys that raise no event is one line:
@@ -45,7 +48,11 @@ the held-focus question and the read-back after the keys judge, as before. What 
 cannot see is a page that stops the event before the watch hears it (a capturing
 listener on the same ``window``, registered earlier, that calls
 ``stopImmediatePropagation``): that page is the field's own site, which can read the
-field anyway.
+field anyway. The text tools keep that limit. The sealed login does not: it needs
+``Reading.whole`` for every key (the field itself heard a ``beforeinput`` AND an
+``input``), so a key whose events nobody at the field heard is a refusal, not a pass; a
+page that stops EVERY event gets refused at the second key, which is the price (such a
+page also never runs its own input handlers).
 
 :func:`fingerprint` is what a successor is compared with (see ``text_entry.Entry``): a
 page that replaces the field before the first key may have left a DIFFERENT element
@@ -90,6 +97,7 @@ if (connected) {
     const kind = native(Node, 'nodeType').call(root) === 11 ? ShadowRoot : Document;
     const active = native(kind, 'activeElement').call(root);
     held = active === field || (__HOST__ && active !== null
+        && !['INPUT', 'TEXTAREA'].includes(native(Element, 'tagName').call(field))
         && native(HTMLElement, 'isContentEditable').call(field)
         && native(Node, 'contains').call(active, field)
         && native(Node, 'contains').call(field, caret(field)));
@@ -125,26 +133,28 @@ for (let n = field, r = getRootNode.call(n); shadow(r, 'host') !== null;
     if (shadow(r, 'mode') === 'closed') closedHosts.push(shadow(r, 'host'));
     n = shadow(r, 'host');
 }
+const typed = ['INPUT', 'TEXTAREA'].includes(native(Element, 'tagName').call(field));
 const landed = (at) => {
     if (at === field || closedHosts.includes(at)) return true;
+    if (typed) return false;
     try {
         return native(HTMLElement, 'isContentEditable').call(at)
             && native(Node, 'contains').call(at, field);
     } catch (error) { return false; }
 };
-const kinds = ['beforeinput', 'input'];
-const watch = {outside: 0, seen: 0};
-const hear = (e) => {
+const watch = {outside: 0, seen: 0, before: 0, after: 0};
+const hear = (kind) => (e) => {
     if (!e.isTrusted) return;
     const path = native(Event, 'composedPath').call(e);
     watch.seen += 1;
     if (!landed(path.length ? path[0] : native(Event, 'target').call(e))) {
         watch.outside += 1;
-    }
+    } else if (kind === 'input') { watch.after += 1; } else { watch.before += 1; }
 };
-kinds.forEach((kind) => window.addEventListener(kind, hear, true));
+const heard = ['beforeinput', 'input'].map((kind) => [kind, hear(kind)]);
+heard.forEach(([kind, one]) => window.addEventListener(kind, one, true));
 watch.dispose = () => {
-    kinds.forEach((kind) => window.removeEventListener(kind, hear, true));
+    heard.forEach(([kind, one]) => window.removeEventListener(kind, one, true));
     delete window[key];
 };
 Object.defineProperty(window, key,
@@ -168,7 +178,10 @@ _WATCH_READ = (
 const watch = window[Symbol.for('__KEY__')];
 const outside = watch === undefined ? 0 : watch.outside;
 const inside = watch === undefined ? 0 : watch.seen - watch.outside;
-if (__DRAIN__ && watch !== undefined) { watch.outside = 0; watch.seen = 0; }"""
+const whole = watch !== undefined && watch.before > 0 && watch.after > 0;
+if (__DRAIN__ && watch !== undefined) {
+    watch.outside = 0; watch.seen = 0; watch.before = 0; watch.after = 0;
+}"""
 ).replace("__KEY__", WATCH_KEY)
 
 
@@ -180,7 +193,7 @@ def _ask(*, host: bool, drain: bool) -> str:
         + page_natives.NATIVE_JS
         + _HELD.replace("__HOST__", "true" if host else "false")
         + _WATCH_READ.replace("__DRAIN__", "true" if drain else "false")
-        + f"return connected ? {{held, outside, inside}} : '{GONE}'; }}"
+        + f"return connected ? {{held, outside, inside, whole}} : '{GONE}'; }}"
     )
 
 
@@ -194,11 +207,14 @@ ASK_IN_HOST_PEEK_JS = _ask(host=True, drain=False)
 class Reading(NamedTuple):
     """The answer to :data:`ASK_JS`: whether the node holds the focus, and how many
     trusted input events reached another element (``outside``) and the field
-    (``inside``) since the last drained read."""
+    (``inside``) since the last drained read, and whether the field heard BOTH a
+    ``beforeinput`` and an ``input`` (``whole``: the two halves of one edit, each at the
+    field; the login asks it of every key)."""
 
     held: bool
     outside: int
     inside: int
+    whole: bool
 
 
 def reading(answer: object) -> Reading | None:
@@ -210,12 +226,14 @@ def reading(answer: object) -> Reading | None:
     if isinstance(answer, dict):
         held = answer.get("held")
         outside, inside = answer.get("outside"), answer.get("inside")
+        whole = answer.get("whole")
         if (
             isinstance(held, bool)
             and isinstance(outside, int)
             and isinstance(inside, int)
+            and isinstance(whole, bool)
         ):
-            return Reading(held, outside, inside)
+            return Reading(held, outside, inside, whole)
     raise page_natives.ReadError(
         "the page could not say whether the element holds the focus: it answered "
         f"with {type(answer).__name__}"
