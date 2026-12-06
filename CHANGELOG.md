@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.1.75
+## Unreleased
 
 ### The step times of a sealed login no longer tell how long its username and password are (T-25002)
 
@@ -13,6 +13,8 @@ Now:
 - **Pinned** in `tests/test_login_trace_timing.py` (no browser: the typing is stubbed to cost 46 ms a character on a clock the test advances, 6 against 40 characters, no wall-clock tolerance, and the pins fail when the clock is left running) and in a real Chrome in `tests/test_login_flow.py`.
 
 What is left, and not hidden: a caller that times the whole `login` call from outside still sees the typing in it (in the real-Chrome run above the typing alone took about 0.3 s for 6 characters and about 1.9 s for 40). The backend log's `tool login start` and `tool login end (N ms)` lines, and the error-report breadcrumbs they become, give the whole call's duration too: the same limit, since each log line has a millisecond timestamp. Only padding the call could stop either, and no padding was added. The keys are still sent at the same pace (a 30 ms delay between them), so a page script that times its own key events still sees the length, which a page on an allowed host can read from the field anyway.
+
+## 2.1.75
 
 ### A typed key is judged by where its text landed, not by who holds the focus (T-24804)
 
