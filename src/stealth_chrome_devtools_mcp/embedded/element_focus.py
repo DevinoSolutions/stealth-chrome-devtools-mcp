@@ -114,17 +114,28 @@ async def fingerprint(element: Element) -> str:
     return answer
 
 
-#: ``(any node) => bool``: nothing but the page itself holds the focus (the focused
-#: element of its document is none, the body or the root element), through the
-#: interface. Asked of a node that is still in the document, after the field left.
-IDLE_JS = (
+#: ``(any node) => bool``: nothing that takes typed text holds the focus: the focused
+#: element of the document (followed into open shadow roots) is none, or is not an
+#: input, textarea, select, frame or editing host. A heading or a link that a submit
+#: focused is not one; the body is not one. Through the interface; asked of a node
+#: that is still in the document, after the field left.
+NO_EDITOR_JS = (
     "(node) => {"
     + page_natives.NATIVE_JS
     + """
 const doc = native(Node, 'ownerDocument').call(node);
-const active = native(Document, 'activeElement').call(doc);
-return active === null || active === native(Document, 'body').call(doc)
-    || active === native(Document, 'documentElement').call(doc);
+let active = native(Document, 'activeElement').call(doc);
+const editors = ['INPUT', 'TEXTAREA', 'SELECT', 'IFRAME', 'FRAME', 'OBJECT', 'EMBED'];
+while (active !== null) {
+    const inner = native(Element, 'shadowRoot').call(active);
+    const next = inner === null ? null
+        : native(ShadowRoot, 'activeElement').call(inner);
+    if (next === null) break;
+    active = next;
+}
+return active === null
+    || !(editors.includes(native(Element, 'tagName').call(active))
+        || native(HTMLElement, 'isContentEditable').call(active));
 }"""
 )
 
@@ -136,13 +147,13 @@ EDITABLE_JS = (
 )
 
 
-async def idle(element: Element) -> bool:
-    """Whether the page's focus is on nothing in particular (:data:`IDLE_JS`), asked
-    through ``element``, a node that is in the document."""
-    answer = await page_natives.run(element, IDLE_JS)
+async def no_editor_focused(element: Element) -> bool:
+    """Whether nothing that takes typed text holds the page's focus
+    (:data:`NO_EDITOR_JS`), asked through ``element``, a node in the document."""
+    answer = await page_natives.run(element, NO_EDITOR_JS)
     if not isinstance(answer, bool):
         raise page_natives.ReadError(
-            "the page could not say whether anything holds the focus: it answered "
+            "the page could not say what holds the focus: it answered "
             f"with {type(answer).__name__}"
         )
     return answer

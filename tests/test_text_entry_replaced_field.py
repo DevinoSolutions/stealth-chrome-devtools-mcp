@@ -389,3 +389,18 @@ async def test_a_caret_in_another_part_of_the_editor_is_named():
     tab = FakeTab(select_result=_Child())
     with pytest.raises(ToolError, match="the caret is in another part of the editor"):
         await DOMHandler.type_text(tab, SELECTOR, "X", delay_ms=0, clear_first=False)
+
+
+async def test_a_successor_with_other_content_gets_the_unconfirmed_sentence():
+    """Round 3, item 2: a successor that holds the focus and other content is neither
+    ``replaced`` (nothing says the text went elsewhere) nor a success."""
+    old = _Field([], value="")
+    successor = _Field([], value="(514) 55")
+    successor.focused = True
+    tab = _SuccessorPage(old, successor, after=10)
+
+    with pytest.raises(ToolError, match="could not be confirmed") as c:
+        await DOMHandler.type_text(tab, SELECTOR, "51455", delay_ms=0)
+
+    assert "another" not in str(c.value)
+    assert "51455" not in str(c.value)

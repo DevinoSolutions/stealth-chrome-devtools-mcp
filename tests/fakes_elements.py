@@ -420,7 +420,7 @@ class FakeTextField(AppliesOverCdp):
         connectivity = self._connectivity_answer(js_function)
         if connectivity is not None:
             return connectivity
-        if "'documentElement'" in js_function:
+        if "const editors" in js_function:
             return self.page_idle
         if "'activeElement'" in js_function:
             return "gone" if self.disconnected else self.focused

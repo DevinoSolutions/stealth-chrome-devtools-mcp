@@ -88,6 +88,8 @@ key, with that sentence, instead of typing wherever its focus happens to be. The
 re-resolve after the LAST key only reads: a framework re-mount that keeps the focus
 (STEALTH-...-FQ) is read back through its successor, and only when that successor is a
 new node, holds the focus and holds exactly what the baseline plus the text makes.
+A successor that holds the focus and other content raises its own sentence
+(:meth:`Entry.unconfirmed`), not the one that says the text may be in another field.
 
 The tab and the element both arrive as arguments; what this module imports besides
 ``nodriver`` and ``tool_errors`` is the departure vocabulary of
@@ -443,6 +445,18 @@ class Entry:
             "Read the page back before typing again."
         )
 
+    def unconfirmed(self) -> ToolError:
+        """The sentence for a field the page replaced on the last key whose successor
+        holds the focus but not exactly what was typed: counts only, never the text."""
+        return ToolError(
+            f"'{self.selector}' was replaced by the page after {self.sent} of "
+            f"{self.total} {self.unit} had been sent to it, on the last one, and the "
+            "field that replaced it holds the focus but its content could not be "
+            "confirmed as the text that was sent (the page may format what is typed, "
+            "or may have dropped a key). Nothing more was sent. Read the field back "
+            "before typing again."
+        )
+
     def not_held(self, why: str) -> ToolError:
         """The sentence for a field that is there and lost (or never got) the focus."""
         if self.sent == 0:
@@ -499,9 +513,10 @@ class Entry:
         new node that looks like the field and holds the focus
         (:meth:`find_successor`): a framework re-mount that keeps the focus, which is
         where that key's text went too (STEALTH-...-FQ). After an Enter it is also none
-        when the page holds the focus on nothing in particular (the page navigated, or
-        the submit took the form away). Anything else is the departure, worded by
-        :meth:`guard`.
+        when nothing that takes typed text holds the focus (:meth:`no_editor_focused`:
+        the page navigated, or the submit took the form away and focused a heading, a
+        link or the body). A field that left and another input, textarea or editing
+        host that holds the focus is the departure, worded by :meth:`guard`.
         """
         if not self.sent:
             return
@@ -511,7 +526,9 @@ class Entry:
             if detached_element(exc) is None:
                 raise
             self.successor = await self.find_successor()
-            if self.successor is None and not (may_leave and await self.page_idle()):
+            if self.successor is None and not (
+                may_leave and await self.no_editor_focused()
+            ):
                 raise
             return
         if not held:
@@ -536,20 +553,20 @@ class Entry:
             pass
         return None
 
-    async def page_idle(self) -> bool:
-        """Whether the page's focus is on nothing in particular, or the page is going
-        away: what an Enter that submitted leaves behind."""
+    async def no_editor_focused(self) -> bool:
+        """Whether nothing that takes typed text holds the page's focus, or the page is
+        going away: what an Enter that submitted leaves behind."""
         try:
             body = await resolve_element(self.tab, "body", timeout=0)
-            return body is None or await element_focus.idle(body)
+            return body is None or await element_focus.no_editor_focused(body)
         except ProtocolException:
             return True
 
     async def read_back(self, element: Element, before: str, entered: str) -> str:
         """What the field holds after the keys of a step. A field the last key replaced
         is read through the successor :meth:`after_keys` accepted, and only if that
-        holds exactly ``before + entered``: anything else means the text did not all
-        go where the tool looked, which is the replaced sentence, never a success."""
+        holds exactly ``before + entered``: anything else is :meth:`unconfirmed` (a mask
+        may have formatted it, a key may have been dropped), never a success."""
         try:
             return await self.read(element)
         except ProtocolException as exc:
@@ -560,7 +577,7 @@ class Entry:
                 raise self.replaced() from exc
             after = await self.read(successor)
             if after != before + entered:
-                raise self.replaced() from exc
+                raise self.unconfirmed() from exc
             return after
 
     async def read(self, element: Element) -> str:
