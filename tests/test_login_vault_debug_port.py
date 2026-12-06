@@ -21,6 +21,9 @@ import pytest
 import test_login_flow as flow
 from e2e_helpers import eval_js, get_fn
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as runtime
+from stealth_chrome_devtools_mcp.embedded.script_evaluation import (
+    NAVIGATED_UNDER_SCRIPT,
+)
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 from vault_helpers import unlocked_vault
 
@@ -85,6 +88,38 @@ async def _on_agent_page(iid, site):
     await get_fn("navigate")(instance_id=iid, url=site.url("/home"))
 
 
+async def _read(iid, expression, tab_id=None, seconds=10.0):
+    """A pure read of the page, waiting out the navigation the guard is making.
+
+    The guard blanks a page that reached the DevTools port some time after the
+    page asked (a request, then a refusal, then ``Page.navigate`` from the
+    guard's own connection), and a read that lands inside that window is answered
+    "the page navigated" (:data:`NAVIGATED_UNDER_SCRIPT`): measured, 1 run in 30
+    after a fixed 1.5 s sleep (T-24920). A read has no effect to repeat, so it is
+    asked again until the page has settled; any other error is the test's."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while True:
+        try:
+            if tab_id is None:
+                return await eval_js(iid, expression)
+            return await eval_js_on(iid, tab_id, expression)
+        except ToolError as err:
+            if NAVIGATED_UNDER_SCRIPT not in str(err) or loop.time() > deadline:
+                raise
+            await asyncio.sleep(0.1)
+
+
+async def _wait_blanked(iid, seconds=10.0):
+    """Until the page the guard was sent after is ``about:blank``: where it sends
+    a page that reached the endpoint (``debug_port_guard._leave_endpoint``)."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while (href := await _read(iid, "location.href")) != "about:blank":
+        assert loop.time() < deadline, f"the page was never blanked: {href}"
+        await asyncio.sleep(0.1)
+
+
 async def test_the_tools_refuse_to_load_the_endpoint(site, tmp_path):
     async with _browser(tmp_path) as iid:
         port = await _debug_port(iid)
@@ -114,23 +149,27 @@ async def test_a_page_cannot_load_the_endpoint_by_itself(site, tmp_path):
         assert fetched == "BLOCKED"
         # a navigation the page starts itself
         await eval_js(iid, f"setTimeout(() => {{ location.href = '{endpoint}'; }}, 0)")
-        await asyncio.sleep(1.5)
-        assert await eval_js(iid, "location.protocol") != "http:" or port not in str(
-            await eval_js(iid, "location.href")
+        await _wait_blanked(iid)
+        assert await _read(iid, "location.protocol") != "http:" or port not in str(
+            await _read(iid, "location.href")
         )
         assert "webSocketDebuggerUrl" not in str(
-            await eval_js(iid, "document.documentElement.outerHTML")
+            await _read(iid, "document.documentElement.outerHTML")
         )
-        # an iframe and a popup
+        # an iframe and a popup. Started from a timer, like the navigation above:
+        # the guard blanks the page that holds the blocked frame, and a script
+        # that does both inline is still inside ``window.open`` (which waits on
+        # the browser) when that lands, so its own result is lost to "the page
+        # navigated" in 5 of 30 runs (T-24920; the 2.1.74 macOS publish gate).
         await _on_agent_page(iid, site)
         await eval_js(
             iid,
-            f"(() => {{ const f = document.createElement('iframe'); f.id = 'dbg'; "
-            f"f.src = '{endpoint}'; document.body.appendChild(f); "
-            f"window.open('{endpoint}'); return 1; }})()",
+            f"setTimeout(() => {{ const f = document.createElement('iframe'); "
+            f"f.id = 'dbg'; f.src = '{endpoint}'; document.body.appendChild(f); "
+            f"window.open('{endpoint}'); }}, 0)",
         )
-        await asyncio.sleep(1.5)
-        frame = await eval_js(
+        await _wait_blanked(iid)
+        frame = await _read(
             iid,
             "(() => { try { return document.getElementById('dbg').contentDocument"
             ".documentElement.outerHTML; } catch (e) { return 'OPAQUE'; } })()",
@@ -138,8 +177,8 @@ async def test_a_page_cannot_load_the_endpoint_by_itself(site, tmp_path):
         assert "webSocketDebuggerUrl" not in str(frame)
         for tab in await get_fn("list_tabs")(instance_id=iid):
             if port in str(tab.get("url", "")):
-                body = await eval_js_on(
-                    iid, tab["tab_id"], "document.documentElement.outerHTML"
+                body = await _read(
+                    iid, "document.documentElement.outerHTML", tab["tab_id"]
                 )
                 assert "webSocketDebuggerUrl" not in str(body), tab
 

@@ -19,6 +19,7 @@ does more work) is charged in full.
 
 from __future__ import annotations
 
+import itertools
 import time
 from dataclasses import dataclass, field
 
@@ -78,3 +79,26 @@ class Timeline:
 def charged_ms(click_ms: float, held_ms: float) -> float:
     """What the budget holds: the click's delay without the page's hold."""
     return max(0.0, click_ms - held_ms)
+
+
+def assert_one_quick_retry(
+    pressed: list[float], *, quick_s: float, retry_after_s: float, slack_s: float = 0.1
+) -> None:
+    """What a dropped first click may be followed by (T-24920).
+
+    ``pressed`` is when the monitor decided each click (``time.monotonic()``),
+    the first of which the test dropped. The second must come within ``quick_s``
+    (the dropped-click check), and it is the ONLY quick one: every later click is
+    the retry timer's, which waits ``retry_after_s`` from the click before it.
+    Counting clicks instead (``len(pressed) == 2``) held the monitor to a
+    verdict from Google inside ``RETRY_AFTER`` as well: a macOS publish runner's
+    came 6.6 s after the retry, the unsolved widget was clicked again at 6.63 s as
+    designed, and the node failed on a third click that was not a quick one."""
+    assert len(pressed) >= 2, f"the dropped click was never retried: {pressed}"
+    gaps = [later - earlier for earlier, later in itertools.pairwise(pressed)]
+    assert gaps[0] < quick_s, f"the retry came {gaps[0]:.3f} s after the drop"
+    quick = [gap for gap in gaps[1:] if gap < retry_after_s - slack_s]
+    assert not quick, (
+        f"clicked again {quick} s after a click; after the one quick retry only the "
+        f"retry timer ({retry_after_s} s) may click: {pressed}"
+    )

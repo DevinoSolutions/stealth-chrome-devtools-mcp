@@ -48,7 +48,13 @@ from datetime import datetime
 
 import pytest
 
-from captcha_timeline import STALL_WARN_MS, Timeline, charged_ms, now_ms
+from captcha_timeline import (
+    STALL_WARN_MS,
+    Timeline,
+    assert_one_quick_retry,
+    charged_ms,
+    now_ms,
+)
 from e2e_helpers import (
     eval_js,
     get_fn,
@@ -430,5 +436,9 @@ async def test_a_dropped_click_is_clicked_again_at_once(
         assert await _wait_for_token(iid, field)
         gap = pressed[1] - pressed[0]
         record_property(f"captcha_{kind}_dropped_retry_ms", round(gap * 1000))
-        assert len(pressed) == 2, pressed
-        assert gap < 1.5, gap  # DROPPED_AFTER is 0.5 s, RETRY_AFTER 6 s
+        # DROPPED_AFTER is 0.5 s, RETRY_AFTER 6 s. Not ``len(pressed) == 2``: a
+        # provider that takes over RETRY_AFTER to answer is clicked again by the
+        # retry timer, which is not what this node is about (T-24920).
+        assert_one_quick_retry(
+            pressed, quick_s=1.5, retry_after_s=captcha_clicker.RETRY_AFTER[kind]
+        )
