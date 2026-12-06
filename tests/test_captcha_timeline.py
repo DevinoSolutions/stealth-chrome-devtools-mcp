@@ -98,23 +98,36 @@ def test_a_dropped_click_retried_once_and_then_by_the_timer_is_accepted():
     """The gate's third click came 6.63 s after the second: the retry timer's,
     not a quick one. ``len(pressed) == 2`` failed it."""
     assert len(GATE_PRESSES) == 3
-    assert_one_quick_retry(GATE_PRESSES, quick_s=1.5, retry_after_s=6.0)
+    assert_one_quick_retry(GATE_PRESSES, quick_s=1.5, retry_after_s=6.0, max_clicks=5)
 
 
 def test_two_presses_are_accepted():
-    assert_one_quick_retry([10.0, 10.52], quick_s=1.5, retry_after_s=6.0)
+    assert_one_quick_retry([10.0, 10.52], quick_s=1.5, retry_after_s=6.0, max_clicks=5)
 
 
 def test_a_second_quick_click_is_still_refused():
     """What the old count guarded: the dropped-click check turning into a burst."""
     with pytest.raises(AssertionError, match="retry timer"):
-        assert_one_quick_retry([0.0, 0.5, 1.0], quick_s=1.5, retry_after_s=6.0)
+        assert_one_quick_retry(
+            [0.0, 0.5, 1.0], quick_s=1.5, retry_after_s=6.0, max_clicks=5
+        )
     with pytest.raises(AssertionError, match="retry timer"):
-        assert_one_quick_retry([0.0, 0.0005, 0.007], quick_s=1.5, retry_after_s=6.0)
+        assert_one_quick_retry(
+            [0.0, 0.0005, 0.007], quick_s=1.5, retry_after_s=6.0, max_clicks=5
+        )
 
 
 def test_a_click_that_is_never_retried_or_retried_late_is_refused():
     with pytest.raises(AssertionError, match="never retried"):
-        assert_one_quick_retry([0.0], quick_s=1.5, retry_after_s=6.0)
+        assert_one_quick_retry([0.0], quick_s=1.5, retry_after_s=6.0, max_clicks=5)
     with pytest.raises(AssertionError, match="after the drop"):
-        assert_one_quick_retry([0.0, 6.0], quick_s=1.5, retry_after_s=6.0)
+        assert_one_quick_retry([0.0, 6.0], quick_s=1.5, retry_after_s=6.0, max_clicks=5)
+
+
+def test_no_more_clicks_than_the_cap_are_accepted():
+    cap = [0.0, 0.5, 7.0, 13.5, 20.0]
+    assert_one_quick_retry(cap, quick_s=1.5, retry_after_s=6.0, max_clicks=5)
+    with pytest.raises(AssertionError, match="more than 5 clicks"):
+        assert_one_quick_retry(
+            [*cap, 26.5], quick_s=1.5, retry_after_s=6.0, max_clicks=5
+        )

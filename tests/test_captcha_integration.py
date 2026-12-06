@@ -440,5 +440,8 @@ async def test_a_dropped_click_is_clicked_again_at_once(
         # provider that takes over RETRY_AFTER to answer is clicked again by the
         # retry timer, which is not what this node is about (T-24920).
         assert_one_quick_retry(
-            pressed, quick_s=1.5, retry_after_s=captcha_clicker.RETRY_AFTER[kind]
+            pressed,
+            quick_s=1.5,
+            retry_after_s=captcha_clicker.RETRY_AFTER[kind],
+            max_clicks=captcha_clicker.MAX_ATTEMPTS,
         )

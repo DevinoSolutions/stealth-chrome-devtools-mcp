@@ -1291,7 +1291,12 @@ class TestCheckboxState:
         await scans(tab, 2)  # the busy mark is seen
         tab.frames[0]["checkbox"] = "idle"  # the mark ended, no verdict yet
         await until(lambda: len(decided) == 3)
-        assert_one_quick_retry(decided, quick_s=0.4, retry_after_s=0.5)
+        assert_one_quick_retry(
+            decided,
+            quick_s=0.4,
+            retry_after_s=0.5,
+            max_clicks=captcha_clicker.MAX_ATTEMPTS,
+        )
 
     @pytest.mark.parametrize("state", ["busy", "absent", "checked"])
     async def test_nothing_is_clicked_until_the_checkbox_is_idle(self, monitor, state):

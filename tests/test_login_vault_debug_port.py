@@ -116,6 +116,10 @@ async def _wait_blanked(iid, seconds=10.0):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + seconds
     while (href := await _read(iid, "location.href")) != "about:blank":
+        # nothing of the endpoint loads while the guard is still blanking it
+        assert "webSocketDebuggerUrl" not in str(
+            await _read(iid, "document.documentElement.outerHTML")
+        )
         assert loop.time() < deadline, f"the page was never blanked: {href}"
         await asyncio.sleep(0.1)
 
