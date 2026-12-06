@@ -58,7 +58,6 @@ from typing import TYPE_CHECKING
 from stealth_chrome_devtools_mcp.embedded import (
     payload_log_sites,
     secret_registry,
-    tool_call_log,
     tool_failure,
 )
 from stealth_chrome_devtools_mcp.settings import get_settings
@@ -727,15 +726,18 @@ def with_correlation_id(func: Callable[..., object]) -> Callable[..., object]:
         @functools.wraps(func)
         async def async_wrapper(*args: object, **kwargs: object) -> object:
             token = correlation_id_var.set(new_correlation_id())
+            start = time.monotonic()
+            _tool_call_logger.info("tool %s start", tool_name)
             try:
-                with tool_call_log.timed(_tool_call_logger, tool_name):
-                    return await func(*args, **kwargs)
+                return await func(*args, **kwargs)
             except Exception as error:
                 # Record and re-raise, unchanged (F-835). Only Exception:
                 # CancelledError is a shutdown signal, not a tool failure.
                 tool_failure.record(tool_name, error)
                 raise
             finally:
+                elapsed_ms = (time.monotonic() - start) * 1000
+                _tool_call_logger.info("tool %s end (%.1fms)", tool_name, elapsed_ms)
                 correlation_id_var.reset(token)
 
         return async_wrapper
@@ -743,13 +745,16 @@ def with_correlation_id(func: Callable[..., object]) -> Callable[..., object]:
     @functools.wraps(func)
     def sync_wrapper(*args: object, **kwargs: object) -> object:
         token = correlation_id_var.set(new_correlation_id())
+        start = time.monotonic()
+        _tool_call_logger.info("tool %s start", tool_name)
         try:
-            with tool_call_log.timed(_tool_call_logger, tool_name):
-                return func(*args, **kwargs)
+            return func(*args, **kwargs)
         except Exception as error:
             tool_failure.record(tool_name, error)  # F-835, as above
             raise
         finally:
+            elapsed_ms = (time.monotonic() - start) * 1000
+            _tool_call_logger.info("tool %s end (%.1fms)", tool_name, elapsed_ms)
             correlation_id_var.reset(token)
 
     return sync_wrapper

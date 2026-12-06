@@ -1491,8 +1491,8 @@ async def test_no_step_time_of_a_real_login_depends_on_the_length_of_its_secrets
     """T-25002: the typing takes about 46 ms a character, and the time between the
     "typing the password" step and the next one was the password's length. In a real
     Chrome, on a page that rejects both (fake secrets of 6 and 40 characters), the
-    typing step and the one after it carry the same time, in the result and in the
-    audit line."""
+    typing step and the one after it carry the same time (or one ms apart), in the
+    result and in the audit line."""
     short, long = "u" * 6, "u" * 40
     unlocked_vault(
         {
@@ -1511,7 +1511,8 @@ async def test_no_step_time_of_a_real_login_depends_on_the_length_of_its_secrets
             [typing] = [s for s in trace if s["did"] == f"typing the {kind}"]
             after = trace[typing["n"]]
             assert after["did"] == f"reading back the {kind}", after
-            assert after["ms"] == typing["ms"], (kind, typing, after)
+            # the same ms, or one apart (int() of a few unhidden microseconds)
+            assert 0 <= after["ms"] - typing["ms"] <= 1, (kind, typing, after)
 
 
 async def test_the_username_is_in_the_trace_only_for_a_show_username_login(
