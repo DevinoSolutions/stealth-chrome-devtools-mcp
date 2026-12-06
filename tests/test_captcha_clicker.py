@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from nodriver.core.connection import ProtocolException
 
+from captcha_timeline import assert_one_quick_retry
 from fakes import FakeBrowser, FakeBrowserManager, FakeTab, fake_instance
 from stealth_chrome_devtools_mcp.embedded import captcha_clicker, page_natives, tab_open
 from stealth_chrome_devtools_mcp.embedded.captcha_clicker import (
@@ -1263,6 +1264,34 @@ class TestCheckboxState:
         await until(lambda: len(monitor.status("i1")["clicks"]) == 2)
         first, second = decided[:2]
         assert second - first >= 0.39
+
+    async def test_a_dropped_click_and_a_slow_verdict_is_one_quick_retry_then_the_timer(
+        self, monitor, monkeypatch
+    ):
+        """T-24920 (macOS publish gate, 2.1.74): the first click dropped, the
+        retry taken, and Google's verdict later than ``RETRY_AFTER`` (the busy
+        mark ends well before a slow verdict): the widget is clicked a THIRD time,
+        by the retry timer, ``RETRY_AFTER`` after the second and not a moment
+        sooner. The integration node counted two clicks and failed on that third
+        one, which is the monitor doing what it is for."""
+        monkeypatch.setattr(captcha_clicker, "DROPPED_AFTER", 0.05)
+        monkeypatch.setitem(RETRY_AFTER, "recaptcha-v2", 0.5)
+        decided: list[float] = []
+        real_press = captcha_clicker.press
+
+        async def press(*args):
+            decided.append(time.monotonic())
+            if len(decided) > 1:  # the first is dropped: nothing is sent
+                await real_press(*args)
+
+        monkeypatch.setattr(captcha_clicker, "press", press)
+        tab = TakesTheClick(frame("recaptcha-v2", checkbox="idle"))
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: len(decided) == 2)
+        await scans(tab, 2)  # the busy mark is seen
+        tab.frames[0]["checkbox"] = "idle"  # the mark ended, no verdict yet
+        await until(lambda: len(decided) == 3)
+        assert_one_quick_retry(decided, quick_s=0.4, retry_after_s=0.5)
 
     @pytest.mark.parametrize("state", ["busy", "absent", "checked"])
     async def test_nothing_is_clicked_until_the_checkbox_is_idle(self, monitor, state):
