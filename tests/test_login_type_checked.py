@@ -113,7 +113,7 @@ def cleared(monkeypatch):
     return state
 
 
-def _script(monkeypatch, *, focus=None, held=None):
+def _script(monkeypatch, *, focus=None, held=None, landed=None):
     async def focus_it(field):
         if focus is not None:
             await focus(field)
@@ -121,8 +121,19 @@ def _script(monkeypatch, *, focus=None, held=None):
     async def holds_focus(field):
         return True if held is None else await held(field)
 
+    async def land(field):
+        if landed is not None:
+            await landed(field)
+
+    async def nothing(field):
+        return None
+
     monkeypatch.setattr(login_form_action, "focus", focus_it)
     monkeypatch.setattr(login_form_action, "holds_focus", holds_focus)
+    # the key watch (T-24804): armed before the first key, read after the last
+    monkeypatch.setattr(login_form_action, "watch", nothing)
+    monkeypatch.setattr(login_form_action, "landed", land)
+    monkeypatch.setattr(login_form_action, "unwatch", nothing)
 
 
 def _both(field, kind):
@@ -173,6 +184,42 @@ async def test_a_field_that_lost_the_focus_stops_the_typing(monkeypatch, cleared
     assert SECRET not in why
     assert login_cause.of("refused", why) == "form_unreadable"
     assert cleared.done == _both(field, "password")
+
+
+@pytest.mark.parametrize("on", ["a key", "the last key"])
+@pytest.mark.parametrize("kind", ["password", "username"])
+async def test_a_key_whose_text_went_to_another_element_stops_the_typing(
+    monkeypatch, cleared, kind, on
+):
+    """T-24804: the field held the focus at every check, and the watch says a trusted
+    edit reached another element. Typing stops before the next key (after the last one
+    the read after it says so), what was typed is cleared, and the refusal is the
+    unreadable form (``form_unreadable``) that says how many keys were out and that a
+    typed key went to another element, never the text."""
+    tab, field = FakeTab(), FakeField()
+
+    async def held(_field):
+        if on == "a key" and tab.pressed() == 2:
+            raise login_form_action.KeyElsewhereError
+        return True
+
+    async def landed(_field):
+        raise login_form_action.KeyElsewhereError
+
+    _script(monkeypatch, held=held, landed=landed if on == "the last key" else None)
+    with pytest.raises(ToolError) as caught:
+        await login_frames.type_checked(tab, field, SECRET, 0, kind)
+    why = str(caught.value)
+    expected = 2 if on == "a key" else len(SECRET)
+    assert tab.pressed() == expected
+    assert f"another element than the {kind} field" in why
+    assert f"after {expected} of {len(SECRET)} were typed" in why
+    assert f"what had been typed of the {kind} was cleared" in why
+    assert "nothing was submitted" in why
+    assert SECRET not in why
+    assert "moved the focus off" not in why
+    assert login_cause.of("refused", why) == "form_unreadable"
+    assert cleared.done == _both(field, kind)
 
 
 @pytest.mark.parametrize("focus_fails", [True, False])

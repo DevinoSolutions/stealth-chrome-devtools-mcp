@@ -45,12 +45,15 @@ are told apart: ``{"form": false}`` (the field is in no form: a script submits t
   (:func:`holds_focus` after :func:`focus`, T-24632): a page that replaced the field's
   ``focus`` method, or took the focus when it was given back, sent the characters after
   the third to a field of another host's frame or of its own page (measured), and now
-  gets none. Two paths stay open there: the instant between the read and the key
-  (T-24787), and a ``keydown`` handler on the field that moves the focus to another
-  field of the SAME page (T-24804: Chrome delivers the key's text to whatever holds the
-  focus after ``keydown``, and the next ``DOM.focus`` gives it back; the characters
-  stay in the allowed page's own document, and a move into an iframe of another host
-  received none, measured).
+  gets none. It is also asked where the PREVIOUS key's text went (T-24804, the watch of
+  :mod:`element_focus`): Chrome delivers a key's text to whatever holds the focus after
+  ``keydown``, so a ``keydown`` handler that moves the focus to another field of the
+  SAME page and gives it back (on ``keyup`` or ``input``) passed the focus check, and
+  the characters landed in the allowed page's own document (measured: 15 of 18). A
+  trusted edit that reached another element now stops the typing at once, after at most
+  one such character (:class:`KeyElsewhereError`). One path stays open there: the
+  instant between the read and the key (T-24787), and a page that stops the event
+  before the watch hears it, which is the allowed site's own script.
 """
 
 from __future__ import annotations
@@ -65,6 +68,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_form,
     page_natives,
 )
+from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 
 if TYPE_CHECKING:
     from nodriver.core.element import Element
@@ -125,6 +129,11 @@ class FieldGoneError(FormActionUnreadableError):
     one: its own sentence, the same cause."""
 
 
+class KeyElsewhereError(Exception):
+    """A trusted edit reached another element than the field: the page took a key's
+    text away from it (T-24804). Not a read that failed, and not a field that left."""
+
+
 async def _ask(field: Element | login_form.RemoteField, script: str) -> object:
     """``script`` (``"(field) => ..."``) run on ``field`` in its own isolated world: its
     value. A field that is gone, a frame with no world and a script that threw all
@@ -152,21 +161,63 @@ async def focus(field: Element | login_form.RemoteField) -> None:
         raise FormActionUnreadableError from error
 
 
+async def watch(field: Element | login_form.RemoteField) -> None:
+    """Arm the key watch (:data:`element_focus.ARM_JS`) in ``field``'s own world, before
+    the first key. Raises :class:`FormActionUnreadableError` as a read does."""
+    if await _ask(field, element_focus.ARM_JS) is not True:
+        raise FormActionUnreadableError
+
+
+async def unwatch(field: Element | login_form.RemoteField) -> None:
+    """Dispose the watch; best effort, for a page that is gone has nothing to dispose
+    and the next arm replaces what is left."""
+    try:
+        await _ask(field, element_focus.DISARM_JS)
+    except FormActionUnreadableError as error:
+        debug_logger.log_debug(
+            "login_form_action",
+            "unwatch",
+            f"key watch not disposed: {type(error.__cause__).__name__}",
+        )
+
+
+async def _read(field: Element | login_form.RemoteField) -> element_focus.Reading:
+    """:data:`element_focus.ASK_JS` of ``field``: whether it holds the focus, and the
+    watch's count of edits that reached another element since the last read. Raises
+    :class:`FieldGoneError` for a field that is no longer connected, and
+    :class:`FormActionUnreadableError` for a document that is gone, a frame with no
+    world and an answer that is neither: never "focused"."""
+    try:
+        answer = element_focus.reading(await _ask(field, element_focus.ASK_JS))
+    except page_natives.ReadError as error:
+        raise FormActionUnreadableError from error
+    if answer is None:
+        raise FieldGoneError
+    return answer
+
+
 async def holds_focus(field: Element | login_form.RemoteField) -> bool:
     """Whether ``field`` is the focused element of its own tree, read in its isolated
     world through the interface (:data:`element_focus.ASK_JS`, the question the text
     tools ask too): the one question asked before EVERY key the login types
     (:func:`login_frames.type_checked`), so it reads nothing else (not the form's
-    action). Raises :class:`FieldGoneError` for a field that is no
-    longer connected (replaced or removed by the page), and
-    :class:`FormActionUnreadableError` for a field whose document is gone, a frame with
-    no world and an answer that is not a boolean: never "focused"."""
-    answer = await _ask(field, element_focus.ASK_JS)
-    if answer == element_focus.GONE:
-        raise FieldGoneError
-    if not isinstance(answer, bool):
-        raise FormActionUnreadableError
-    return answer
+    action). Raises :class:`FieldGoneError` for a field that is no longer connected
+    (replaced or removed by the page), :class:`FormActionUnreadableError` as
+    :func:`_read` does, and, for a field that holds the focus,
+    :class:`KeyElsewhereError` when the watch says the previous key's text reached
+    another element."""
+    answer = await _read(field)
+    if answer.held and answer.outside:
+        raise KeyElsewhereError
+    return answer.held
+
+
+async def landed(field: Element | login_form.RemoteField) -> None:
+    """After the last key: raises :class:`KeyElsewhereError` when it (or an earlier one)
+    reached another element. Nothing is asked of the focus: what holds it after the last
+    key is :func:`login_frames.before_enter`'s question."""
+    if (await _read(field)).outside:
+        raise KeyElsewhereError
 
 
 async def clear(field: Element | login_form.RemoteField) -> bool:

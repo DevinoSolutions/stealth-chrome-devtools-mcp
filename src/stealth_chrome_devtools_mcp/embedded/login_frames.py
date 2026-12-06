@@ -26,11 +26,15 @@ that replaces the field's own ``focus`` method, or takes the focus when it is gi
 back, would otherwise get the rest of the secret (measured: 15 of 18 characters reached
 a field of another host's frame, or of the page itself). A field the page left (the
 page, or its frame, navigated, or it replaced the field) is the same refusal, so a raw
-protocol error never ends a login as ``error``. Two paths stay open and are named at
-:func:`type_checked`: a timer in the instant between the check and the key (T-24787)
-and a ``keydown`` handler that moves the focus within the page (T-24804). Nothing here
-re-reads the form's action per character; the check right before Enter reads it from the
-field's current document.
+protocol error never ends a login as ``error``. A ``keydown`` handler that moves the
+focus to another field and gives it back (T-24804) passes that check, and Chrome
+delivers the key's text to whatever holds the focus after ``keydown``: so the typing
+also arms a watch (:mod:`element_focus`) that counts the trusted input events that reach
+another element, read in the same script as the focus question, and one stops the typing
+after at most one character. One path stays open, named at :func:`type_checked`: a timer
+in the instant between the check and the key (T-24787). Nothing here re-reads the form's
+action per character; the check right before Enter reads it from the field's current
+document.
 """
 
 from __future__ import annotations
@@ -258,6 +262,16 @@ _FOCUS_MOVED = (
 )
 
 
+#: A trusted edit reached another element than the checked field (T-24804): the page
+#: took a key's text away from it while the key was delivered and gave the focus back
+#: before the check. Cause ``form_unreadable``; ``{typed}`` says how many keys were out.
+_KEY_ELSEWHERE = (
+    "the sign-in form could not be read to check where it sends what is typed: the "
+    "page took a typed key to another element than the {kind} field (it moved the "
+    "focus while the key was delivered{typed}), so {did}; try again, or watch it"
+)
+
+
 def _unreadable(did: str, what: str = "the form's action could not be read") -> str:
     """The refusal for an action that cannot be read (never taken for "no form"):
     a sentence of its own, ``did`` saying what was and was not done."""
@@ -405,6 +419,9 @@ def _refuse(kind: str, reason: str, did: str, detail: str = "") -> NoReturn:
     if reason == "gone":
         login_trace.note(gate=f"{did}: the page replaced or removed the field")
         raise ToolError(_FIELD_GONE.format(kind=kind, did=did))
+    if reason == "elsewhere":
+        login_trace.note(gate=f"{did}: the page took a typed key to another element")
+        raise ToolError(_KEY_ELSEWHERE.format(kind=kind, did=did, typed=detail))
     raise ToolError(_unreadable(did, detail or "the form's action could not be read"))
 
 
@@ -430,25 +447,35 @@ async def type_checked(
     that took the focus away. What was typed is cleared (:func:`_clear`) and the refusal
     says so only when that is confirmed (:func:`_did`).
 
+    **Where each key's text went (T-24804).** The same read also says whether a trusted
+    edit reached another element than ``field`` since the one before
+    (:func:`login_form_action.watch`, armed before the first key and read once more
+    after the last): Chrome delivers a key's text to whatever holds the focus after
+    ``keydown``, so a handler that moves the focus to another field of the page and
+    gives it back on ``keyup`` passed every focus check (measured on the base, headless
+    Chrome on Windows, 3 of 3 runs: 15 of 18 characters landed in the page's own other
+    field and the login ended ``needs_user`` / ``typing_failed``). Now it stops after at
+    most one character, clears what was typed and ends as a refusal with the cause
+    ``form_unreadable``, whose sentence says a typed key went to another element and how
+    many keys were out. A key that raises no input event is never a failure by itself.
+
     **What this does not stop** (each is open and named):
 
     * a page that moves the focus in the instant between the check and the key (two
       messages to the browser; T-24787, the same limit as :func:`before_enter`'s);
-    * a ``keydown`` handler on the field that moves the focus to another field of the
-      SAME page (T-24804): Chrome delivers the key's text to whatever holds the focus
-      after ``keydown``, and the next ``DOM.focus`` gives it back, so every check
-      passes. Measured, headless Chrome on Windows, 3 of 3 runs: 15 of 18 characters
-      landed in the page's own other field and the login ended ``needs_user`` /
-      ``typing_failed``. Those characters stay in the allowed page's own document; a
-      handler that moved the focus into an iframe of another host got none (3 of 3
-      runs);
+    * a page that stops the event before the watch hears it (a capturing listener on the
+      same ``window``, registered earlier, that calls ``stopImmediatePropagation``): it
+      is the allowed site's own script, which can read the field anyway;
     * a script of an allowed host, which can read the field anyway.
 
     The host is judged once, by :func:`type_gate`; typing does not read it again. The
     check right before Enter (:func:`before_enter`) reads the form from the field's
     current document."""
 
+    typed = 0
+
     async def before_key(_field: object) -> None:
+        nonlocal typed
         try:
             await login_form_action.focus(field)
         except login_form_action.FormActionUnreadableError:
@@ -457,9 +484,12 @@ async def type_checked(
             raise
         if not await login_form_action.holds_focus(field):
             raise _FocusMovedError
+        typed += 1
 
     try:
+        await login_form_action.watch(field)
         await text_entry.type_characters(tab, field, text, delay, before_key=before_key)
+        await login_form_action.landed(field)
     except login_form_action.FieldGoneError:
         reason, what = "gone", ""
     except login_form_action.FormActionUnreadableError:
@@ -469,8 +499,12 @@ async def type_checked(
         )
     except _FocusMovedError:
         reason, what = "moved", ""
+    except login_form_action.KeyElsewhereError:
+        reason, what = "elsewhere", f", after {typed} of {len(text)} were typed"
     else:
+        await login_form_action.unwatch(field)
         return
+    await login_form_action.unwatch(field)
     await _stop(tab, field, kind, reason, what)
 
 

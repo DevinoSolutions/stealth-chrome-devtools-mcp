@@ -931,59 +931,9 @@ async def test_an_enter_that_replaces_the_field_and_focuses_another_is_not_a_sub
         await get_fn("close_instance")(instance_id=iid)
 
 
-_STEAL_AND_RESTORE = """(() => {
-  document.body.insertAdjacentHTML('beforeend',
-    '<input id="tb" value="old"><input id="other" value="">');
-  const tb = document.getElementById('tb');
-  const other = document.getElementById('other');
-  tb.addEventListener('keydown', (e) => { if (__COND__) other.focus(); });
-  other.addEventListener('keyup', () => tb.focus());
-  return true;
-})()"""
-
-
-async def test_known_limit_t24804_every_key_moved_away_and_back_is_not_detected_but_not_true(
-    fixture_app_server, tmp_empty_root
-):
-    """KNOWN LIMIT (T-24804, open): a page that moves the focus away on ``keydown`` and
-    back on ``keyup`` is not detected by the per-key checks (each one finds the field
-    focused), and every key's text goes to the other element. Measured: when EVERY key
-    does it the field is unchanged, so the final verification raises, and the sentence
-    no longer blames a read-only or disabled control without evidence: it says the
-    text did not arrive in the field and may have gone elsewhere. This test documents
-    that; when T-24804 detects it earlier, the sentence it pins will change."""
-    iid = await _raw_page(
-        fixture_app_server, _STEAL_AND_RESTORE.replace("__COND__", "true")
-    )
-    try:
-        with pytest.raises(Exception, match="may have gone to another element") as c:
-            await _call("type_text", iid, "#tb", "hello")
-
-        assert "did not arrive in the field" in str(c.value)
-        assert await _value(iid, "other") == "hello", "the text went elsewhere"
-        assert await _value(iid, "tb") == ""
-    finally:
-        await get_fn("close_instance")(instance_id=iid)
-
-
-async def test_known_limit_t24804_one_key_moved_away_and_back_can_still_return_true(
-    fixture_app_server, tmp_empty_root
-):
-    """KNOWN LIMIT (T-24804, open), stated as it is: when only SOME keys do it the
-    field's value changes (by the others), the verification passes, and the call
-    returns ``True`` although one key's text is in the other field. Documented, not
-    endorsed: it is the one case this change does not close."""
-    iid = await _raw_page(
-        fixture_app_server, _STEAL_AND_RESTORE.replace("__COND__", "e.key === 'h'")
-    )
-    try:
-        assert await _call("type_text", iid, "#tb", "hello") is True
-
-        assert await _value(iid, "other") == "h"
-        assert await _value(iid, "tb") == "ello"
-    finally:
-        await get_fn("close_instance")(instance_id=iid)
-
+# T-24804: a page that moves the focus away on ``keydown`` and back later is pinned in
+# ``tests/test_e2e_key_target.py`` (the two known-limit tests that stood here stated
+# that the text went elsewhere and the call could answer True; both now raise).
 
 # ---------------------------------------------------------------------------
 # Round 3 (review of 19403301): a single-page-app submit is a success, not a failure;
