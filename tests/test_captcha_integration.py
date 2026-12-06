@@ -393,7 +393,14 @@ async def test_the_monitor_clicks_the_widget_fast(
             and counted is before_pass[1]
         ):
             first = before_pass[0]
-            first_ms = max(0.0, _epoch_ms(first) - ready)
+            # ``click_ms`` is clamped at 0, so a first click sent BEFORE the mark
+            # (Turnstile still on "Verifying...") would fit any budget; it must not
+            # be excused as the provider's loss: it is the monitor clicking too early.
+            assert _epoch_ms(first) >= ready, (
+                f"{kind}: the first click came {ready - _epoch_ms(first):.0f} ms "
+                f"BEFORE the checkbox was ready, so its loss is the monitor's: {clicks}"
+            )
+            first_ms = _epoch_ms(first) - ready
             first_held = timeline.held_ms(ready, _epoch_ms(first))
             assert charged_ms(first_ms, first_held) <= CLICK_BUDGET_S * 1000, (
                 f"{kind}: the first click came {first_ms:.0f} ms after the "
