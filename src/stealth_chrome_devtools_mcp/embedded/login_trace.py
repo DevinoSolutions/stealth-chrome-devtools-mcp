@@ -82,6 +82,8 @@ class _Trace:
         self.show_username = False
         #: The commands the PRODUCT built for this login (:func:`own`).
         self.commands: list[str] = []
+        #: The clock this login installed (:mod:`secret_clock`), to release at its end.
+        self.clock = secret_clock.install()
 
 
 _CURRENT: contextvars.ContextVar[_Trace | None] = contextvars.ContextVar(
@@ -147,6 +149,8 @@ def end(token: contextvars.Token[_Trace | None]) -> list[Step]:
     if trace in _RUNNING:
         _RUNNING.remove(trace)
     _CURRENT.reset(token)
+    if trace is not None:
+        secret_clock.release(trace.clock)
     return steps
 
 

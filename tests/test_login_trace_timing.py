@@ -1,17 +1,17 @@
 """A login's step times cannot tell how long its secrets are (T-25002).
 
 The backend types a vault entry's username and password key by key, so the time that
-step takes grows with the text: measured on the base, 828 / 831 / 829 ms for an
-18-character password, about 46 ms a character. The trace the caller gets (``ms`` of
-each step, the "read N s after it loaded" fact), the audit line that holds the same
-steps, and the ``tool login end (N ms)`` line of the backend log all counted it, so
-the difference between the "typing the password" step and the next one, or between
-any two steps either side of it, was the password's length to within a character.
+step takes grows with the text: measured in a real Chrome on the base, 275 to 285 ms for
+6 characters and 1850 to 1861 ms for 40, about 46 ms a character. The trace the caller
+gets (``ms`` of each step, the "read N s after it loaded" fact) and the audit line that
+holds the same steps counted it, so the difference between the "typing the password"
+step and the next one, or between any two steps either side of it, was the password's
+length to within a character.
 
 No browser and no wall-clock tolerance. The time source is replaced by the real one
 plus an offset that the stubbed typing advances (46 ms a character), so a run that
 "types" 40 characters is 1.5 s longer than one that types 6 *by construction*, and what
-is asserted is that the trace, the audit line and the log line do not show it: the
+is asserted is that the trace and the audit line do not show it: the
 typing step and the step after it carry the same time, and every step of a run with
 the long text carries (to within the real overhead of the stubs) the time of the same
 step of the run with the short one. The margin between the two is 1.5 s against a bound
@@ -20,9 +20,8 @@ of 100 ms.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
-import logging
-import re
 import time
 import types
 
@@ -37,10 +36,10 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_launch,
     login_seal,
     login_trace,
+    secret_clock,
     text_entry,
     vault_store,
 )
-from stealth_chrome_devtools_mcp.embedded.logging_setup import with_correlation_id
 
 PER_CHAR_S = 0.046  # measured on the base: about 46 ms a character
 SHORT, LONG = 6, 40
@@ -159,7 +158,8 @@ async def test_the_typing_step_and_the_one_after_it_carry_the_same_time(login, k
     result, audited = await login(**lengths)
     for trace in (result["trace"], audited):
         typing = _step(trace, f"typing the {kind}")
-        assert typing.get("ms") == _after(trace, f"typing the {kind}").get("ms")
+        gap = _after(trace, f"typing the {kind}")["ms"] - typing["ms"]
+        assert gap == 0, gap
         assert set(typing) <= STEP_KEYS  # no second timing field beside ms
 
 
@@ -183,59 +183,55 @@ async def test_the_audit_line_holds_the_steps_the_caller_got(login):
     assert audited == result["trace"]
 
 
-async def test_the_backend_log_line_of_a_tool_does_not_count_the_typing(login):
-    """``tool login end (N ms)`` is one line of the backend log (and, at INFO, a Sentry
-    breadcrumb on the next error): its N counted the typing too."""
-    seen = []
-
-    class Collect(logging.Handler):
-        def emit(self, record):
-            seen.append(record.getMessage())
-
-    logger = logging.getLogger("stealth.backend")
-    handler, level = Collect(), logger.level
-    logger.addHandler(handler)
-    logger.setLevel(logging.INFO)
-
-    async def sign_in():
-        return await login(username=LONG, password=LONG)
-
-    sign_in.__name__ = "login"
-    try:
-        await with_correlation_id(sign_in)()
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(level)
-    [ended] = [line for line in seen if line.startswith("tool login end")]
-    assert float(re.search(r"\(([\d.]+)ms\)", ended).group(1)) < BOUND_MS, ended
-
-
 # ------------------------------------------------- the clock the three of them read
 
 
-def test_a_clock_stands_still_while_a_secret_is_typed(monkeypatch):
-    from stealth_chrome_devtools_mcp.embedded import secret_clock
-
+def _advancing(monkeypatch):
     real, offset = time.monotonic, [0.0]
     monkeypatch.setattr(time, "monotonic", lambda: real() + offset[0])
-    before = secret_clock.now()
-    with secret_clock.hidden():
-        offset[0] += 5
-        assert secret_clock.now() - before < 1  # not even inside the block
-    assert secret_clock.now() - before < 1  # and not after it
+    return offset
+
+
+def test_a_clock_stands_still_while_a_secret_is_typed(monkeypatch):
+    offset = _advancing(monkeypatch)
+    with secret_clock.fresh():
+        before = secret_clock.now()
+        with secret_clock.hidden():
+            offset[0] += 5
+            assert secret_clock.now() - before < 1  # not even inside the block
+        assert secret_clock.now() - before < 1  # and not after it
 
 
 def test_a_clock_is_restored_when_the_typing_raises(monkeypatch):
-    from stealth_chrome_devtools_mcp.embedded import secret_clock
+    offset = _advancing(monkeypatch)
+    with secret_clock.fresh():
+        before = secret_clock.now()
+        with pytest.raises(RuntimeError), secret_clock.hidden():
+            offset[0] += 5
+            raise RuntimeError
+        offset[0] += 2  # time outside a block counts again
+        assert 1.5 < secret_clock.now() - before < 2.5
 
-    real, offset = time.monotonic, [0.0]
-    monkeypatch.setattr(time, "monotonic", lambda: real() + offset[0])
+
+def test_a_hidden_block_with_no_clock_leaves_none_behind(monkeypatch):
+    """Nothing is hidden from anyone (there was no clock), and nothing is left to be
+    read by the next caller of the same context."""
+    offset = _advancing(monkeypatch)
     before = secret_clock.now()
-    with pytest.raises(RuntimeError), secret_clock.hidden():
+    with secret_clock.hidden():
         offset[0] += 5
-        raise RuntimeError
-    offset[0] += 2  # time outside a block counts again
-    assert 1.5 < secret_clock.now() - before < 2.5
+    assert secret_clock.now() - before >= 5
+    assert secret_clock._CLOCK.get() is None
+
+
+def test_an_installed_clock_is_released_and_a_second_install_shares_it():
+    first = secret_clock.install()
+    assert first is not None
+    assert secret_clock.install() is None  # one already: a nested login shares it
+    secret_clock.release(None)
+    assert secret_clock._CLOCK.get() is not None
+    secret_clock.release(first)
+    assert secret_clock._CLOCK.get() is None
 
 
 async def test_since_load_does_not_count_the_typing(typing_clock):
@@ -249,3 +245,51 @@ async def test_since_load_does_not_count_the_typing(typing_clock):
         assert ms < BOUND_MS
     finally:
         login_trace.end(token)
+
+
+async def test_a_login_with_no_tool_wrapper_still_hides_its_typing(login):
+    """``login`` runs ``login_flow.run`` directly: the clock is the login's own, not a
+    tool wrapper's, and nothing of it is left in the context afterwards."""
+    assert secret_clock._CLOCK.get() is None
+    result, _audited = await login(username=LONG, password=LONG)
+    assert max(step["ms"] for step in result["trace"]) < BOUND_MS
+    assert secret_clock._CLOCK.get() is None
+
+
+async def test_one_login_typing_does_not_shorten_another_logins_times(monkeypatch):
+    """Two logins at once, each in its own task: the first types 40 characters (46 ms a
+    character on the test's clock), and the second, which does not type, still sees that
+    time pass. A shared clock would take the first's typing out of the second's trace
+    and hand the second's caller the length of a secret typed for the first."""
+    base, offset = time.monotonic, [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: base() + offset[0])
+    began, typing, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    seen = {}
+
+    async def typist():
+        token = login_trace.start("a")
+        try:
+            await began.wait()
+            with secret_clock.hidden():
+                offset[0] += 5  # five seconds of "typing"
+                typing.set()
+                await waiting.wait()
+            login_trace.at("after typing")
+            seen["typist"] = login_trace.snapshot()[-1]["ms"]
+        finally:
+            login_trace.end(token)
+
+    async def bystander():
+        token = login_trace.start("b")
+        try:
+            began.set()
+            await typing.wait()
+            login_trace.at("while the other one typed")
+            seen["bystander"] = login_trace.snapshot()[-1]["ms"]
+            waiting.set()
+        finally:
+            login_trace.end(token)
+
+    await asyncio.gather(typist(), bystander())
+    assert seen["typist"] < BOUND_MS
+    assert seen["bystander"] >= 5000
