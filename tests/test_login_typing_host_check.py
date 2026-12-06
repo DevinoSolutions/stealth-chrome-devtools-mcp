@@ -403,6 +403,12 @@ def _typed_keys(monkeypatch, after=None):
     return keys
 
 
+async def _page_world_focus(field):
+    """The control's hook: the page's own ``element.focus()``, which the page can
+    replace (what ``type_text`` did before T-24641)."""
+    await field.focus()
+
+
 async def _field_value_length(tab, selector="#pw"):
     return await tab.evaluate(f"document.querySelector('{selector}').value.length")
 
@@ -418,7 +424,9 @@ async def test_a_page_that_replaces_focus_does_not_take_the_rest_of_the_secret(
     and nothing reached the other host or the page's other field."""
     async with _tab_on(site, path, tmp_path) as tab:
         field, _frame = await login_form.find_field(tab, "password")
-        await text_entry.type_characters(tab, field, SECRET, 0)
+        await text_entry.type_characters(
+            tab, field, SECRET, 0, before_key=_page_world_focus
+        )
         await asyncio.sleep(0.3)
         stolen = await _field_value_length(tab)
         assert stolen == TRIGGER, "the control page no longer steals the characters"

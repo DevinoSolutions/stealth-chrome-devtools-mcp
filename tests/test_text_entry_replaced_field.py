@@ -99,8 +99,12 @@ async def test_every_key_is_preceded_by_the_native_focus_and_the_held_read():
     assert await DOMHandler.type_text(tab, SELECTOR, "abc", delay_ms=0) is True
 
     assert field.value == "abc"
-    # one "key" per key EVENT, and a character is a keyDown and a keyUp
-    assert events[-12:] == ["focus", "held", "key", "key"] * 3, events
+    # one "key" per key EVENT, and a character is a keyDown and a keyUp. From the
+    # second key on the node is asked BEFORE it is focused again (what the last key
+    # left behind), and once more after the last key.
+    first = ["focus", "held", "key", "key"]
+    later = ["held", "focus", "held", "key", "key"]
+    assert events[-len(first + later * 2) - 1 :] == first + later * 2 + ["held"], events
     # and never through the page's own ``focus()``
     assert not any("focus()" in js for js in field.apply_calls)
 
@@ -260,3 +264,44 @@ async def test_a_paste_into_a_field_replaced_before_the_insert_goes_to_its_succe
     assert old.value == "old"
     inserts = [f for f in tab.cdp_frames if f.get("method") == "Input.insertText"]
     assert len(inserts) == 1
+
+
+def test_there_is_no_second_way_to_focus_a_field_before_a_key():
+    """Convention 4 (review of 3a97aca2): ``type_characters`` cannot be called without
+    a hook, and ``read_current`` no longer carries a page-world ``focus`` of its own."""
+    from stealth_chrome_devtools_mcp.embedded import element_resolution
+
+    parameters = inspect.signature(text_entry.type_characters).parameters
+    assert parameters["before_key"].default is inspect.Parameter.empty
+    assert "focus" not in inspect.signature(element_resolution.read_current).parameters
+
+
+async def test_a_successor_that_looks_different_is_refused_and_one_that_looks_the_same_is_not():
+    old = _Field([], value="old")
+    other = _Field([], value="2")
+    other.look = "INPUT\x01text\x01\x01two"
+    same = _Field([], value="old")
+    for successor, typed in ((other, False), (same, True)):
+        old.disconnected = False
+        old.focused = False
+        old.value = "old"
+        tab = _Page(old)
+        real_focus = old.dom_focus
+
+        def focus_then_replace(real=real_focus, tab=tab, successor=successor):
+            real()
+            old.disconnected = True
+            tab._select_result = successor
+
+        old.dom_focus = focus_then_replace
+        if typed:
+            assert await DOMHandler.type_text(tab, SELECTOR, "abc", delay_ms=0) is True
+            assert successor.value == "abc"
+        else:
+            with pytest.raises(
+                ToolError, match="left the page, or the page replaced it"
+            ):
+                await DOMHandler.type_text(tab, SELECTOR, "abc", delay_ms=0)
+            assert successor.value == "2"
+            assert _typed(tab) == ""
+        old.dom_focus = real_focus

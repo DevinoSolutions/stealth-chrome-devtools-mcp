@@ -498,3 +498,288 @@ async def test_a_disabled_field_is_named_as_one_chrome_will_not_focus(
         assert await eval_js(iid, "window.__log") == []
     finally:
         await get_fn("close_instance")(instance_id=iid)
+
+
+# ---------------------------------------------------------------------------
+# Review of 3a97aca2: the key that moved the focus, the last key, a different
+# element behind the selector, and a caret that is not in the field.
+#
+# RED on 3a97aca2 was measured by running this file against a ``git archive`` export
+# of that commit (PYTHONPATH pointing at the export's ``src``); each test says what it
+# answered there.
+# ---------------------------------------------------------------------------
+
+
+async def _raw_page(base: str, js: str) -> str:
+    iid = (await get_fn("spawn_browser")(headless=True, **sandbox_kwargs()))[
+        "instance_id"
+    ]
+    await navigate_and_settle(iid, f"{base}/interactions.html")
+    assert await eval_js(iid, js) is True
+    return iid
+
+
+def _stole_at_most_one_key(other: str, kept: str = "keep-me") -> bool:
+    """``other`` is ``kept`` with at most ONE character put into it."""
+    return len(other) - len(kept) <= 1 and other.endswith(kept)
+
+
+_KEYDOWN_STEALS = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<input id="tb" value="old"><input id="other" value="keep-me">');
+  const tb = document.getElementById('tb');
+  const other = document.getElementById('other');
+  tb.addEventListener('keydown', (e) => { if ('__KEY__' === '*' || e.key === '__KEY__') other.focus(); });
+  return true;
+})()"""
+
+
+@pytest.mark.parametrize("key", ["*", "h", "o"])
+async def test_a_keydown_that_moves_the_focus_costs_one_key_and_stops_the_call(
+    fixture_app_server, tmp_empty_root, key
+):
+    """Review item 1 (HIGH), repros A (every keydown) and B (the first key ``h``, the
+    last key ``o``). RED on 3a97aca2, measured: the hook focused the field BEFORE it
+    asked, so the focus the last key's handler took was handed back and hidden. A:
+    ``other`` held ``s3cret`` and the sentence blamed a read-only or disabled control;
+    B (``h``): ``True``, ``other == "hkeep-me"``, ``tb == "ello"``; B (``o``): ``True``,
+    ``other == "okeep-me"``. Now at most ONE key's text is elsewhere, the call raises
+    and the sentence says which key may have gone astray."""
+    iid = await _raw_page(fixture_app_server, _KEYDOWN_STEALS.replace("__KEY__", key))
+    try:
+        text = "s3cret" if key == "*" else "hello"
+        with pytest.raises(Exception) as c:
+            await _call("type_text", iid, "#tb", text)
+
+        message = str(c.value)
+        assert "no longer held the focus" in message, message
+        assert "may have reached another element" in message
+        assert "read-only" not in message
+        assert text not in message
+        other = await _value(iid, "other")
+        assert _stole_at_most_one_key(other), other
+        assert len(other) == len("keep-me") + 1, "the one key that moved the focus"
+        if key == "*":
+            assert await _value(iid, "tb") == ""
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+_ENTER_STEALS = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<textarea id="tb"></textarea><textarea id="other"></textarea>');
+  const tb = document.getElementById('tb');
+  const other = document.getElementById('other');
+  tb.addEventListener('keydown', (e) => { if (e.key === 'Enter') other.focus(); });
+  return true;
+})()"""
+
+
+async def test_an_enter_that_moves_the_focus_stops_the_call_before_the_next_line(
+    fixture_app_server, tmp_empty_root
+):
+    """Review item 1, repro C. RED on 3a97aca2, measured: ``True`` with
+    ``other == "\\n"`` (the Enter went to the other field and the next line was typed
+    on top of the refocused one). Now the Enter is the one key elsewhere, the call
+    raises and the second line is never typed."""
+    iid = await _raw_page(fixture_app_server, _ENTER_STEALS)
+    try:
+        with pytest.raises(Exception, match="may have reached another element"):
+            await get_fn("type_text")(
+                instance_id=iid,
+                selector="#tb",
+                text="ab\ncd",
+                delay_ms=0,
+                parse_newlines=True,
+            )
+
+        assert await _value(iid, "tb") == "ab"
+        assert await _value(iid, "other") == "\n"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+_LAST_KEY_REPLACES = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<input id="tb" value="old"><input id="other" value="keep-me">');
+  const tb = document.getElementById('tb');
+  const other = document.getElementById('other');
+  tb.addEventListener('keydown', (e) => {
+    if (e.key === 'o') {
+      const clone = tb.cloneNode(true);
+      clone.value = tb.value;
+      tb.replaceWith(clone);
+      other.focus();
+    }
+  });
+  return true;
+})()"""
+
+
+async def test_a_field_replaced_by_the_last_key_is_never_reported_as_success(
+    fixture_app_server, tmp_empty_root, resolutions
+):
+    """Review item 2 (MEDIUM). RED on 3a97aca2, measured: ``True`` with
+    ``other == "okeep-me"``, because nothing asked after the last key. Now the held
+    node must still be connected and hold the focus after the last key, and the call
+    raises with the "replaced by the page after 5 of 5" sentence."""
+    iid = await _raw_page(fixture_app_server, _LAST_KEY_REPLACES)
+    try:
+        with pytest.raises(Exception, match=r"replaced by the page after 5 of 5"):
+            await _call("type_text", iid, "#tb", "hello")
+
+        assert _stole_at_most_one_key(await _value(iid, "other"))
+        # the one extra resolution is the read-only look at the successor; nothing is
+        # typed into it, so it holds only what the page carried over (4 of 5 keys)
+        assert resolutions == ["#tb", "#tb"]
+        assert await _value(iid, "tb") == "hell"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+_ENTER_SUBMITS = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<form id="fm"><input id="tb"></form>');
+  document.getElementById('fm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    document.getElementById('fm').replaceWith(document.createElement('main'));
+  });
+  return true;
+})()"""
+
+
+async def test_an_enter_that_removes_the_form_is_a_submit_not_a_failure(
+    fixture_app_server, tmp_empty_root
+):
+    """The control of item 2: an Enter may submit and take the page (or the form)
+    away, which is what it is for, so the node being gone after the LAST Enter is not
+    a departure."""
+    iid = await _raw_page(fixture_app_server, _ENTER_SUBMITS)
+    try:
+        assert (
+            await get_fn("type_text")(
+                instance_id=iid,
+                selector="#tb",
+                text="query\n",
+                delay_ms=0,
+                parse_newlines=True,
+            )
+            is True
+        )
+        assert await eval_js(iid, "document.getElementById('tb') === null")
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+_MANY_APPENDS = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<form id="fm"><input class="f" id="one" value="1"><input class="f" id="two" value="2"></form>');
+  const one = document.getElementById('one');
+  one.addEventListener('focus', () => {
+    const clone = one.cloneNode(true);
+    clone.id = 'one-new';
+    one.remove();
+    document.getElementById('fm').appendChild(clone);
+  }, {once: true});
+  return true;
+})()"""
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_a_successor_that_is_a_different_element_is_refused(
+    fixture_app_server, tmp_empty_root, tool
+):
+    """Review item 3 (LOW-MEDIUM). RED on 3a97aca2, measured: ``True`` with
+    ``#two == "pw"``: ``.f`` named the first of two fields, the page removed it and
+    the selector now named the other one. A successor whose tag, ``type``, ``name`` or
+    ``id`` differ from what was resolved is not the field that was meant."""
+    iid = await _raw_page(fixture_app_server, _MANY_APPENDS)
+    try:
+        with pytest.raises(Exception, match="left the page, or the page replaced it"):
+            await _call(tool, iid, ".f", "pw")
+
+        assert await _value(iid, "two") == "2"
+        assert await _value(iid, "one-new") == "1"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+_MANY_SAME = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<form id="fm"><input class="f" id="one" value="1"><input class="f" id="two" value="2"></form>');
+  const one = document.getElementById('one');
+  one.addEventListener('focus', () => one.replaceWith(one.cloneNode(true)), {once: true});
+  return true;
+})()"""
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_a_successor_that_looks_like_the_field_is_accepted(
+    fixture_app_server, tmp_empty_root, tool
+):
+    iid = await _raw_page(fixture_app_server, _MANY_SAME)
+    try:
+        assert await _call(tool, iid, ".f", "pw") is True
+
+        assert await _value(iid, "one") == "pw"
+        assert await _value(iid, "two") == "2"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+_EDITABLE = """(() => {
+  document.body.insertAdjacentHTML('beforeend',
+    '<div id="host" contenteditable="true"><p id="a">aa</p><p id="b">bb</p></div>');
+  const host = document.getElementById('host');
+  host.focus();
+  getSelection().collapse(document.getElementById('__CARET__').firstChild, 2);
+  return true;
+})()"""
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_a_child_of_an_editing_host_is_not_typed_into_with_the_caret_elsewhere(
+    fixture_app_server, tmp_empty_root, tool
+):
+    """Review item 4 (LOW). RED on 3a97aca2, measured: ``#b == "bbX"``: the host held
+    the focus, so every child counted as held, and the keys landed where the caret was
+    (in the sibling). Now the child holds the focus only while the caret is inside it,
+    and the call refuses instead of typing elsewhere."""
+    iid = await _raw_page(fixture_app_server, _EDITABLE.replace("__CARET__", "b"))
+    try:
+        with pytest.raises(Exception, match="did not take the page's focus"):
+            await _call(tool, iid, "#a", "X", clear_first=False)
+
+        assert await eval_js(iid, "document.getElementById('a').textContent") == "aa"
+        assert await eval_js(iid, "document.getElementById('b').textContent") == "bb"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_a_child_of_an_editing_host_with_the_caret_in_it_is_typed_into(
+    fixture_app_server, tmp_empty_root, tool
+):
+    iid = await _raw_page(fixture_app_server, _EDITABLE.replace("__CARET__", "a"))
+    try:
+        assert await _call(tool, iid, "#a", "X", clear_first=False) is True
+
+        assert await eval_js(iid, "document.getElementById('a').textContent") == "aaX"
+        assert await eval_js(iid, "document.getElementById('b').textContent") == "bb"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize("tool", ["type_text", "paste_text"])
+async def test_the_editing_host_itself_is_typed_into(
+    fixture_app_server, tmp_empty_root, tool
+):
+    iid = await _raw_page(fixture_app_server, _EDITABLE.replace("__CARET__", "b"))
+    try:
+        assert await _call(tool, iid, "#host", "X", clear_first=False) is True
+
+        assert (
+            await eval_js(iid, "document.getElementById('host').textContent")
+        ).count("X") == 1
+    finally:
+        await get_fn("close_instance")(instance_id=iid)

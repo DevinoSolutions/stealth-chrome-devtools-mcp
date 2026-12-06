@@ -50,11 +50,14 @@ class FakeField:
         self.page_world_focus_calls += 1
 
 
-async def test_without_before_key_every_character_is_focused_by_the_element():
+async def test_type_characters_cannot_be_called_without_a_before_key():
+    """T-24641 (convention 4): the page-world ``element.focus()`` branch is gone, so
+    a caller cannot type without saying where its keys go."""
     tab, field = FakeTab(), FakeField()
-    await text_entry.type_characters(tab, field, "abc", 0)
-    assert field.page_world_focus_calls == 3
-    assert tab.pressed() == 3
+    with pytest.raises(TypeError, match="before_key"):
+        await text_entry.type_characters(tab, field, "abc", 0)
+    assert field.page_world_focus_calls == 0
+    assert tab.pressed() == 0
 
 
 async def test_before_key_runs_before_each_key_instead_of_the_elements_own_focus():

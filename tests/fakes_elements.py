@@ -384,6 +384,8 @@ class FakeTextField(AppliesOverCdp):
         self.multiline = multiline
         self.focused = False
         self.focusable = True
+        #: what ``element_focus.fingerprint`` answers (tag, type, name, id)
+        self.look = "INPUTtexttb"
         self.apply_calls: list[str] = []
 
     async def focus(self) -> None:
@@ -412,6 +414,8 @@ class FakeTextField(AppliesOverCdp):
             return connectivity
         if "'activeElement'" in js_function:
             return "gone" if self.disconnected else self.focused
+        if "getAttribute" in js_function:
+            return self.look
         if "focus()" in js_function:
             self.focused = True
             return None
