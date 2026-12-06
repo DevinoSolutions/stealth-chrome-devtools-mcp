@@ -70,12 +70,18 @@ class _Stdio:
 
 @pytest.fixture
 def closed_stdout(monkeypatch):
-    """``sys.stdout`` is a pipe nobody reads; ``sys.stdin`` is already at EOF."""
+    """``sys.stdout`` is a pipe nobody reads; ``sys.stdin`` is already at EOF.
+
+    ``sys.stderr`` is a stream with no descriptor: the proxy abandons it too
+    (T-24809), and pytest's own capture file is a real descriptor that a test
+    must never point at the null device.
+    """
 
     def install(error: OSError) -> _RefusingStdout:
         raw = _RefusingStdout(error)
         monkeypatch.setattr(sys, "stdout", _Stdio(io.BufferedWriter(raw)))
         monkeypatch.setattr(sys, "stdin", _Stdio(io.BytesIO(b"")))
+        monkeypatch.setattr(sys, "stderr", io.StringIO())
         return raw
 
     return install
@@ -142,6 +148,7 @@ class TestTheRealShape:
         closed_stdout(_broken_pipe())
         abandoned = []
         monkeypatch.setattr(reader_gone, "abandon_stdout", lambda: abandoned.append(1))
+        monkeypatch.setattr(reader_gone, "abandon_stderr", lambda: abandoned.append(2))
 
         async def proxy(_read, write, _port):
             await write.send(_notification())
@@ -154,7 +161,7 @@ class TestTheRealShape:
                 await singleton._bridge(0)
 
         asyncio.run(run())  # returning at all is the claim: nothing raised
-        assert abandoned == [1]
+        assert abandoned == [1, 2]  # both of the dead client's pipes
 
     def test_a_group_inside_a_group_is_the_same_event(self, closed_stdout):
         closed_stdout(_broken_pipe())

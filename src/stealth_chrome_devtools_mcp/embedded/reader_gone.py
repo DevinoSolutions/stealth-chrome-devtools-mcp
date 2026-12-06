@@ -6,7 +6,8 @@ client, not a failure of the program. Two surfaces here answer it, and they must
 agree on what the event IS, so they share this one definition:
 
 * the ``stealthy`` CLI (``cli_call``) turns it into exit 141 and a quiet stdout;
-* the stdio proxy (``singleton._bridge``) turns it into a quiet normal exit.
+* the stdio proxy (``singleton._bridge``) turns it into a quiet normal exit,
+  and abandons its stderr with it (T-24809).
 
 What the event looks like, measured
 -----------------------------------
@@ -73,29 +74,29 @@ def is_reader_gone(exc: BaseException, *, windows: bool | None = None) -> bool:
     )
 
 
-def abandon_stdout() -> None:
-    """Point this process's stdout at the void, once the reader has gone.
+def _abandon(name: str) -> None:
+    """Point this process's ``sys.<name>`` at the void, once its reader has gone.
 
     Whatever was buffered is still flushed when the interpreter finalises, that
     write fails again OUTSIDE every handler there is, and CPython answers with
     ``Exception ignored in: <_io.TextIOWrapper name='<stdout>'>`` on stderr and
-    exit **120**. Re-pointing fd 1 at the null device makes that final flush a
-    no-op, so the code we chose is the code the shell sees.
+    exit **120**. Re-pointing the descriptor at the null device makes that final
+    flush a no-op, so the code we chose is the code the shell sees.
 
     Tolerating a missing ``fileno`` is the whole mechanism and not laziness: a
-    captured or replaced ``sys.stdout`` has no descriptor, and a stream that
-    owns none cannot fail to flush one.
+    captured or replaced stream has no descriptor, and a stream that owns none
+    cannot fail to flush one. A ``None`` stream (no console) has no ``fileno``
+    either, which is the ``AttributeError`` arm.
 
-    **Nothing in this body may raise.** Both callers sit inside a handler, so an
+    **Nothing in this body may raise.** Every caller sits inside a handler, so an
     escape here reaches ``sys.excepthook`` (round-4 M1: ``os.open`` sat unguarded
     between two guarded calls and EMFILE took it).
     """
     try:
-        target = sys.stdout.fileno()
+        target = getattr(sys, name).fileno()
     except (OSError, ValueError, AttributeError):
-        # A captured or replaced stdout owns no descriptor, so there is no final
-        # flush of one to fail — asked FIRST so the null device is never opened
-        # for a stream that cannot use it.
+        # Asked FIRST so the null device is never opened for a stream that cannot
+        # use it.
         return
     try:
         spare = os.open(os.devnull, os.O_WRONLY)
@@ -106,13 +107,36 @@ def abandon_stdout() -> None:
     try:
         os.dup2(spare, target)
     except OSError:
-        # A `dup2` that fails leaves fd 1 exactly as it was — the redirect did
-        # not happen, nothing was half-done — so the worst outcome is the 120
-        # this function exists to prevent, never a traceback out of the caller.
+        # A `dup2` that fails leaves the descriptor exactly as it was — the
+        # redirect did not happen, nothing was half-done — so the worst outcome
+        # is the 120 this exists to prevent, never a traceback out of the caller.
         pass
     finally:
         with contextlib.suppress(OSError):
             os.close(spare)
+
+
+def abandon_stdout() -> None:
+    """Point stdout at the void: the reader of THIS stream has gone.
+
+    The CLI's event (``stealthy ... | head -1``), where stderr is still a terminal
+    somebody reads, so it is deliberately the only stream touched.
+    """
+    _abandon("stdout")
+
+
+def abandon_stderr() -> None:
+    """Point stderr at the void: the reader of THIS stream has gone.
+
+    The stdio proxy's event (T-24809). Its client reads stdout, stdin AND stderr
+    through pipes it opened, and when it exits all three ends close together, so
+    a proxy that has just lost its stdout reader has lost its stderr reader too.
+    Anything still written there (a last-resort log line, a traceback, a
+    ``warnings`` text) stays in the buffer when the write fails, and the final
+    flush turns it into exit 120. Not part of :func:`abandon_stdout` because the
+    CLI's stderr is a terminal that outlives its stdout pipe.
+    """
+    _abandon("stderr")
 
 
 def _written_by_stdio_server(exc: BaseException) -> bool:
@@ -155,8 +179,8 @@ def quiet_when_reader_gone() -> Iterator[None]:
     """Let the stdio proxy end normally when its client has gone.
 
     Wrap the ``async with stdio_server()`` block. Whatever leaves it that
-    :func:`is_the_client_leaving` accepts ends the block quietly with stdout
-    abandoned (see :func:`abandon_stdout`); anything else, a mixed group
+    :func:`is_the_client_leaving` accepts ends the block quietly with stdout and
+    stderr abandoned (see :func:`_abandon`); anything else, a mixed group
     included, propagates unchanged.
     """
     try:
@@ -165,4 +189,5 @@ def quiet_when_reader_gone() -> Iterator[None]:
         if not is_the_client_leaving(exc):
             raise
         abandon_stdout()
+        abandon_stderr()
         logger.info("the stdio client went away; ending the proxy")

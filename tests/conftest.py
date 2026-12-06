@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from unittest.mock import patch
 
@@ -182,7 +183,15 @@ def _stealth_logger_hygiene():
         lg.name: (lg.propagate, list(lg.handlers), lg.level)
         for lg in _stealth_loggers()
     }
+    root_before = list(logging.getLogger().handlers)
     yield
+    # ``configure_logging("proxy")`` also puts its file handler on ROOT (T-24809),
+    # so what it added there goes too. Only a file handler: pytest's own capture
+    # handlers come and go on root by themselves.
+    for handler in list(logging.getLogger().handlers):
+        if handler not in root_before and isinstance(handler, RotatingFileHandler):
+            logging.getLogger().removeHandler(handler)
+            handler.close()
     for lg in _stealth_loggers():
         propagate, handlers, level = before.get(lg.name, (True, [], logging.NOTSET))
         for handler in list(lg.handlers):

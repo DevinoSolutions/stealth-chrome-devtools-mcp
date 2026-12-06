@@ -236,7 +236,7 @@ def test_the_installed_stealthy_script_drives_a_real_backend(isolated_backend):
     )
 
 
-def test_a_reader_that_left_costs_141_through_a_real_pipe(isolated_backend):
+def test_a_reader_that_left_costs_141_through_a_real_pipe(isolated_backend, tmp_path):
     """F-891 delta review S3 — the >8 KB-through-a-closed-pipe witness.
 
     The hermetic tier pins the HANDLER with doubles whose ``flush`` raises; it
@@ -254,24 +254,35 @@ def test_a_reader_that_left_costs_141_through_a_real_pipe(isolated_backend):
     120 and ``Exception ignored on flushing sys.stdout`` on stderr. It is also
     the only node that reaches ``_abandon_stdout``'s real ``os.open``.
     """
-    proc = subprocess.Popen(  # noqa: S603  PERMANENT(the gate harness drives real subprocesses)
-        [str(resolve_launcher(name="stealthy")), "tools", "--json", "--no-start"],
-        cwd=isolated_backend["cwd"],
-        env=isolated_backend["env"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
-    proc.stdout.close()  # `head -1` has left
-    # Wait FIRST, bounded, then read: a wedged child must fail this node, not
-    # hang the job. It cannot deadlock — the only stderr write on this path is
-    # the verdict's one line, which for 141 is empty.
-    try:
-        code = proc.wait(timeout=CLI_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        raise
-    err = proc.stderr.read().decode("utf-8", errors="replace")
+    # stderr goes to a FILE and not to a pipe read after ``wait`` (T-24809, the
+    # lesson of T-24808): a pipe nobody drains holds 4096 bytes on Windows, so a
+    # child that failed loudly blocked on it, the wait timed out as a bare
+    # ``TimeoutExpired`` and what it had said was lost with it.
+    stderr_path = tmp_path / "stealthy-141-stderr.txt"
+    with stderr_path.open("wb") as stderr_file:
+        proc = subprocess.Popen(  # noqa: S603  PERMANENT(the gate harness drives real subprocesses)
+            [str(resolve_launcher(name="stealthy")), "tools", "--json", "--no-start"],
+            cwd=isolated_backend["cwd"],
+            env=isolated_backend["env"],
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+        )
+        assert proc.stdout is not None
+        try:
+            proc.stdout.close()  # `head -1` has left
+            try:
+                code = proc.wait(timeout=CLI_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                pytest.fail(
+                    f"the `stealthy tools --json` child was still running "
+                    f"{CLI_TIMEOUT} s after its stdout reader left; its stderr:\n"
+                    + stderr_path.read_text(errors="replace")[-3000:]
+                )
+        finally:
+            proc.kill()
+    err = stderr_path.read_text(encoding="utf-8", errors="replace")
     assert code == 141, f"exit {code}; stderr:\n{err}"
     assert "Exception ignored" not in err, err
     assert "Traceback (most recent call last)" not in err, err
