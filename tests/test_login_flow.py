@@ -1105,15 +1105,6 @@ async def test_a_browser_started_with_another_spelling_of_a_forbidden_flag_is_re
     assert not login_seal.any_sealing(), sealed_state()
 
 
-async def _wait_for_sealed_tab(iid):
-    for _ in range(200):
-        if login_seal.sealing(iid) and login_seal._tabs.get(iid):
-            await asyncio.sleep(0.3)
-            return next(iter(login_seal._tabs[iid]))
-        await asyncio.sleep(0.05)
-    raise AssertionError("the login never sealed a tab")
-
-
 async def test_a_cancelled_login_never_has_its_tab_open_while_the_seal_is_down(
     site, tmp_path, monkeypatch
 ):
@@ -1121,14 +1112,25 @@ async def test_a_cancelled_login_never_has_its_tab_open_while_the_seal_is_down(
     next ``await`` raises again. Cancelled twice, the seal must still outlive the
     tab: at no moment is the sealed tab listed or scriptable."""
     unlocked_vault({"work": _entry(site)})
+    parked_in = asyncio.get_running_loop().create_future()
 
     async def parked(tab, entry):
+        # The login is now INSIDE its work: its tab is open, sealed and armed. This
+        # is the signal the cancel waits for. A sleep after the seal first appears
+        # (the test's old way) is not: the tab is sealed BEFORE the login arms it
+        # (``_open_sealed_tab``: focus emulation, service-worker bypass), which
+        # takes about 0.3-0.5 s, and a cancel that lands inside that window is a
+        # different path (the open's own cleanup, which holds a tab Chrome is slow
+        # to close sealed for good) that this test does not claim to test (T-25003).
+        parked_in.set_result(str(tab.target.target_id))
         await asyncio.sleep(60)
 
     monkeypatch.setattr(login_flow, "_sealed_login", parked)
     async with _browser(tmp_path) as iid:
         task = asyncio.create_task(_run(iid))
-        sealed = await _wait_for_sealed_tab(iid)
+        async with asyncio.timeout(STEP_BOUND_S):
+            sealed = await parked_in
+        assert login_seal.is_sealed(iid, sealed)
         task.cancel()
         await asyncio.sleep(0)
         task.cancel()
