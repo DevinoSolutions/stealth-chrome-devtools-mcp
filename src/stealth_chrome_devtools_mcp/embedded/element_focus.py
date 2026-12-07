@@ -111,6 +111,33 @@ HELD_JS = _HELD.replace("__HOST__", "false")
 #: ``window`` (the page's world has its own ``window`` and never sees it).
 WATCH_KEY = "stealth.typing.watch"
 
+#: What the sealed login adds to the watch for its Enter (T-24787): a capturing
+#: ``keydown`` and ``keypress`` listener that judges the key where it LANDS. Enter goes
+#: to whatever holds the focus when the browser processes it, which no check made before
+#: the key can promise (a page's timer, late by tens of milliseconds, fired between the
+#: last check and the key and moved the focus to a submit button of another host, 9 of
+#: 50 runs). So a trusted Enter whose real target is not ``field``, or that arrives
+#: while ``field`` is not the focused element of its tree (a ``keydown`` handler that
+#: moved the focus before the ``keypress``, which presses a button), is cancelled
+#: (``preventDefault``, ``stopImmediatePropagation``: nothing submits, nothing presses)
+#: and counted in ``blocked``. The text tools do not ask for it (their Enter goes where
+#: the page's own focus handling sends it); ``__GUARD__`` is empty for them.
+_ENTER_GUARD_JS = (
+    """
+const guard = (e) => {
+    if (!e.isTrusted || native(KeyboardEvent, 'key').call(e) !== 'Enter') return;"""
+    + HELD_JS
+    + """
+    const path = native(Event, 'composedPath').call(e);
+    const at = path.length ? path[0] : native(Event, 'target').call(e);
+    if (held && landed(at)) return;
+    watch.blocked += 1;
+    native(Event, 'preventDefault').call(e);
+    native(Event, 'stopImmediatePropagation').call(e);
+};
+['keydown', 'keypress'].forEach((kind) => heard.push([kind, guard]));"""
+)
+
 #: ``(field) => true``: arms the watch for ``field`` (any watch left by an earlier call
 #: is disposed first). ``outside`` counts the trusted ``beforeinput`` / ``input`` events
 #: whose real target is not ``field``: both, because ``beforeinput`` fires at the
@@ -120,7 +147,7 @@ WATCH_KEY = "stealth.typing.watch"
 #: field and ``input`` at the other). ``seen`` counts every one. A node inside a closed
 #: shadow root is told by the host of the root (the target is retargeted to it, and
 #: nothing else can be named).
-ARM_JS = (
+_ARM = (
     "(field) => {"
     + page_natives.NATIVE_JS
     + page_natives.ROOTS_JS
@@ -142,7 +169,7 @@ const landed = (at) => {
             && native(Node, 'contains').call(at, field);
     } catch (error) { return false; }
 };
-const watch = {outside: 0, seen: 0, before: 0, after: 0};
+const watch = {outside: 0, seen: 0, before: 0, after: 0, blocked: 0};
 const hear = (kind) => (e) => {
     if (!e.isTrusted) return;
     const path = native(Event, 'composedPath').call(e);
@@ -152,6 +179,7 @@ const hear = (kind) => (e) => {
     } else if (kind === 'input') { watch.after += 1; } else { watch.before += 1; }
 };
 const heard = ['beforeinput', 'input'].map((kind) => [kind, hear(kind)]);
+__GUARD__
 heard.forEach(([kind, one]) => window.addEventListener(kind, one, true));
 watch.dispose = () => {
     heard.forEach(([kind, one]) => window.removeEventListener(kind, one, true));
@@ -162,13 +190,21 @@ Object.defineProperty(window, key,
 return true; }"""
 ).replace("__KEY__", WATCH_KEY)
 
-#: ``(any node) => true``: disposes the watch of the node's frame, if there is one.
+#: The watch of the typing and of the text tools, and the same with the Enter guard (the
+#: sealed login's, for its one Enter: :func:`login_form_action.watch` ``enter=True``).
+ARM_JS = _ARM.replace("__GUARD__", "")
+ARM_ENTER_JS = _ARM.replace("__GUARD__", _ENTER_GUARD_JS)
+
+#: ``(any node) => number``: disposes the watch of the node's frame, if there is one,
+#: and answers how many keys its Enter guard cancelled (``0`` for no watch, or one
+#: without the guard).
 DISARM_JS = (
     "(node) => {"
     + """
 const watch = window[Symbol.for('__KEY__')];
+const blocked = watch === undefined ? 0 : watch.blocked;
 if (watch !== undefined) watch.dispose();
-return true; }"""
+return blocked; }"""
 ).replace("__KEY__", WATCH_KEY)
 
 #: What ``outside`` is read as (and cleared, unless ``__DRAIN__`` is false) in the same

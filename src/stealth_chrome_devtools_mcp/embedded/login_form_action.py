@@ -35,12 +35,17 @@ are told apart: ``{"form": false}`` (the field is in no form: a script submits t
   after the check. The re-check right before Enter closes the window a page opens
   between the typing and the key (a button inserted by the first ``input`` event): the
   field is focused with ``DOM.focus`` (a page cannot replace it) and, in the same read
-  as the action, checked to still be the focused element. A script can still move the
-  focus in the instant between that read and the key (they are two messages), the same
-  class of script that can read the typed text anyway. It does not stop a page that
-  waits for the key itself, nor a script of the allowed host acting as that host: the
-  vault only protects a password from being sent to a host it does not allow, not from
-  the allowed site's own code.
+  as the action, checked to still be the focused element. A script can move the focus in
+  the instant between that read and the key (they are two messages; a page timer that
+  is late by tens of milliseconds did, 9 of 50 runs, T-24787), so the key itself is
+  judged where it lands: :func:`watch` ``enter=True`` arms
+  :data:`element_focus.ARM_ENTER_JS` right after the check, a trusted Enter that is not
+  addressed to the field, or that arrives while the field is not focused, is cancelled
+  before any button hears it, and :func:`unwatch` says how many were. It does not stop
+  a script of the allowed host acting as that host, which can read the typed text
+  anyway: the vault only protects a password from being sent to a host it does not
+  allow, not from the allowed site's own code (a page script that stops the key's
+  events ahead of the guard is that script).
 * The typing itself is asked the focus half of that question before EVERY character
   (:func:`holds_focus` after :func:`focus`, T-24632): a page that replaced the field's
   ``focus`` method, or took the focus when it was given back, sent the characters after
@@ -56,8 +61,9 @@ are told apart: ``{"form": false}`` (the field is in no form: a script submits t
   the field (:class:`KeyUnseenError`), so a page that stops the events of the other
   field ahead of the watch (a capturing listener on the same ``window``, registered
   earlier) is refused at the first key whose edit nobody heard, instead of being
-  believed. One path stays open there: the instant between the read and the key
-  (T-24787).
+  believed. One path stays open there: the instant between the read and a typed key
+  (T-24787) lets the character reach another element, which the watch reports after
+  it; for Enter it is closed (above).
 """
 
 from __future__ import annotations
@@ -177,35 +183,48 @@ async def focus(field: Element | login_form.RemoteField) -> None:
         raise FormActionUnreadableError from error
 
 
-async def watch(field: Element | login_form.RemoteField) -> None:
+async def watch(
+    field: Element | login_form.RemoteField, *, enter: bool = False
+) -> None:
     """Arm the key watch (:data:`element_focus.ARM_JS`) in ``field``'s own world, before
-    the first key. Raises :class:`FormActionUnreadableError` as a read does."""
-    if await _ask(field, element_focus.ARM_JS) is not True:
+    the first key; ``enter`` arms it with the Enter guard
+    (:data:`element_focus.ARM_ENTER_JS`: a trusted Enter that lands anywhere but on
+    ``field`` is cancelled, and :func:`unwatch` says how many were). Raises
+    :class:`FormActionUnreadableError` as a read does."""
+    script = element_focus.ARM_ENTER_JS if enter else element_focus.ARM_JS
+    if await _ask(field, script) is not True:
         raise FormActionUnreadableError
 
 
-async def _unwatch(field: Element | login_form.RemoteField) -> None:
+async def _unwatch(field: Element | login_form.RemoteField) -> int:
     """The disposal itself: bounded, and it never raises, so that what it runs beside (a
-    refusal, a cancellation) is the exception the caller sees."""
+    refusal, a cancellation) is the exception the caller sees. How many keys the
+    watch's Enter guard cancelled; ``0`` when that could not be read."""
     try:
         async with asyncio.timeout(UNWATCH_SECONDS):
-            await _ask(field, element_focus.DISARM_JS)
+            answer = await _ask(field, element_focus.DISARM_JS)
     except Exception as error:  # noqa: BLE001  PERMANENT(a disposal that fails must not replace the refusal or cancellation it runs beside; logged)
         debug_logger.log_debug(
             "login_form_action",
             "unwatch",
             f"key watch not disposed: {type(error.__cause__ or error).__name__}",
         )
+        return 0
+    return answer if isinstance(answer, int) and not isinstance(answer, bool) else 0
 
 
-async def unwatch(field: Element | login_form.RemoteField) -> None:
+async def unwatch(field: Element | login_form.RemoteField) -> int:
     """Dispose the watch; best effort, for a page that is gone has nothing to dispose
     and the next arm replaces what is left. Called from a ``finally``, so it is bounded
     (:data:`UNWATCH_SECONDS`), never raises, and runs to its end when the task is
-    cancelled: the cancellation is waited out for the bound and then re-raised."""
+    cancelled: the cancellation is waited out for the bound and then re-raised.
+
+    Answers how many keys the watch's Enter guard cancelled (:func:`watch`
+    ``enter=True``): ``0`` for a watch without it, and for a page that cannot say (one
+    that navigated away: an Enter that was cancelled leaves the page where it was)."""
     work = asyncio.ensure_future(_unwatch(field))
     try:
-        await asyncio.shield(work)
+        return await asyncio.shield(work)
     except asyncio.CancelledError:
         await asyncio.wait({work}, timeout=UNWATCH_SECONDS)
         raise

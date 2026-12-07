@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### The sealed login's Enter is judged where it lands, not by a check made just before it (T-24787)
+
+Since T-24770 the sealed login focused the checked field with `DOM.focus` and read the form's action and the focus in one script right before Enter, and Enter was dispatched as the next message. A script on the allowed page that moved the focus to a submit button of the same form, one that posts to another host, between that read and the key still got the key, and the username or password went to the other host.
+
+Measured on 2.1.76 (`cbfe8fd6`), headless Chrome on Windows, one machine, fake credentials, two loopback hosts, sealed logins run one after another:
+
+- 9 of 50 posted to the other host on the 20 ms timer page of T-24770 (the timer starts when the field is focused again), and 7 of 50 on a page whose 20 ms timer is armed by typing and has no focus handler.
+- **The mechanism is late timers, not a fixed gap.** In 7 of 7 leaked runs that were timed on one clock (page and test), the focus reached the other host's button 0.3 to 1.6 ms before the `keydown`, which was addressed to that button, and after the read script of `before_enter` had run. The page's timers were late: 96% of its 20 ms timers ran 30 ms or more after they were due (up to about 1 s), in bursts that run when the next command reaches the tab, so one lands in the few hundred microseconds between the read's reply and the key. The reads of the leaked runs took 7 to 12 ms, against a median of 3 to 4 ms for the others, as the burst ran ahead of them. Why the tab's timers run late was not established (the page reports `visible`).
+
+Now:
+
+- **The key is judged at the moment it arrives.** `login_frames.before_enter` arms the existing key watch (`element_focus`, the one T-24804 added) with an Enter guard (`ARM_ENTER_JS`, `login_form_action.watch(enter=True)`): a capturing `keydown` and `keypress` listener in the isolated world that cancels a trusted Enter whose target is not the typed field, or that arrives while the field is not the focused element of its tree (`keypress` is what presses a button, so a `keydown` handler that moves the focus is covered). Nothing submits and no button is pressed. `login_frames.press_enter` sends the key, disposes the watch on every exit (`unwatch` now answers how many keys were cancelled) and, when one was, clears what was typed and refuses with the cause `form_unreadable` (a sentence of its own, "Enter was stopped", that names the kind of field and nothing else). The text tools do not arm the guard.
+- `login_flow.py` stays within its cap: its two Enter presses call `login_frames.press_enter` (`_after_username` takes the field), and the `text_entry` import it no longer uses is gone. It is 1000 of 1000 lines now.
+- **After:** 0 of 50 on each of the two pages (0 of 100 in all), the same runs, same machine, with the same harness. An honest page (Enter in the field, the form posts to its own host) still posts exactly once.
+- **Pinned** in `tests/test_login_enter_target.py` (real Chrome, no timer to wait for: the focus is moved from the test in the page's world after every check and immediately before the key, and a second page moves it from its own `keydown` handler; both leaked on 2.1.76 and pass now, plus the username step, the honest page and a field the page removed before the last look, which pinned `before_enter`'s focus-failure branch only with a fake before) and in `tests/test_login_press_enter.py` (no browser). `test_a_login_on_a_timer_page_never_reaches_the_other_host` now asserts no post to the other host (it only printed the count).
+
+What is left, and not hidden: a page script that stops the key's events ahead of the guard (a capturing listener on the same `window`, registered earlier, that calls `stopImmediatePropagation`) still gets the key, and so does a script of the allowed host, which can read the typed text anyway. A page that navigates before the guard can be read after the key reads as "no key cancelled" (an Enter that was cancelled leaves the page where it was). An honest page that moves the focus from its own `keydown` handler for Enter is now refused; it was submitted before. A typed character that lands in the same instant still reaches the element that took the focus (the watch reports it after at most one character; a button takes no text).
+
 ## 2.1.76
 
 ### The step times of a sealed login no longer tell how long its username and password are (T-25002)

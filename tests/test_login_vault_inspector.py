@@ -29,6 +29,7 @@ from e2e_helpers import get_fn
 from stealth_chrome_devtools_mcp.embedded import (
     debug_port_guard,
     login_flow,
+    login_frames,
     login_seal,
     tab_open,
 )
@@ -409,11 +410,11 @@ async def test_a_login_aborts_when_the_guard_drops_in_the_middle_of_it(
         browser = await _browser_of(iid)
         port = int(browser.config.port)
 
-        async def drop_then_hang(_tab):
+        async def drop_then_hang(_tab, _field, _kind="password"):
             await debug_port_guard._GUARDS[port].socket.close()
             await asyncio.sleep(60)
 
-        monkeypatch.setattr(login_flow.text_entry, "press_enter", drop_then_hang)
+        monkeypatch.setattr(login_frames, "press_enter", drop_then_hang)
         before = {t for t, _u in await _listed(iid)}
         with pytest.raises(ToolError) as caught:
             await asyncio.wait_for(_run(iid), 30)
@@ -463,13 +464,13 @@ async def test_a_guard_that_ends_during_a_login_stops_it_before_the_password(
         port = int(browser.config.port)
         real = login_flow._after_username
 
-        async def drop_the_guard(tab, hosts):
+        async def drop_the_guard(tab, hosts, field):
             await debug_port_guard._GUARDS[port].socket.close()
             for _ in range(100):
                 if port not in debug_port_guard.protected_ports():
                     break
                 await asyncio.sleep(0.05)
-            return await real(tab, hosts)
+            return await real(tab, hosts, field)
 
         monkeypatch.setattr(login_flow, "_after_username", drop_the_guard)
         with pytest.raises(ToolError) as caught:
