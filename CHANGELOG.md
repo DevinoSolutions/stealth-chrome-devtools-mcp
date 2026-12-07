@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.76
 
 ### The step times of a sealed login no longer tell how long its username and password are (T-25002)
 
@@ -24,6 +24,8 @@ What is left, and not hidden: a caller that times the whole `login` call from ou
 - **Not changed.** A cancel that lands while the open is still arming the tab leaves the tab sealed for good if Chrome has not closed it after the stray task's 3 scans (about 0.6 s), even when Chrome closes it a moment later (measured above). That is the documented keep-sealed-on-doubt rule and is left as it is.
 
 ## 2.1.75
+
+2.1.75 was tagged but never published: its release gate failed on one Windows test (fixed in 2.1.76). Everything listed here first ships in 2.1.76.
 
 ### A typed key is judged by where its text landed, not by who holds the focus (T-24804)
 
