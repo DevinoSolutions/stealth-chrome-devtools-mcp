@@ -73,6 +73,7 @@ from stealth_chrome_devtools_mcp.settings import get_settings
 from vault_helpers import (
     LOOPBACK_ENV,
     password_entry,
+    refusal,
     reset,
     spawn_before_the_vault,
     unlocked_vault,
@@ -102,11 +103,12 @@ document.addEventListener('input', (e) =>
   note('input', (e.target.value || '').length, e.target.name || e.target.id), true);
 </script>"""
 
+#: A form is ``display:none`` until its script has attached every handler (the login only sees a visible one, so no key can come first).
 #: The login's page: a password field, and what the page does once ``TRIGGER``
 #: characters were typed (``__ACTION__``) and each time the field is focused after that
 #: (``__ONFOCUS__``). ``__BLUR__`` blurs the field right after each such character, so
 #: that the next focus is a real one (a focus event does not fire on a focused field).
-_LOGIN = """<html><body><form id=f method=post action="/allowed">
+_LOGIN = """<html><body><form id=f method=post action="/allowed" style="display:none">
 <input id=pw name=password type=password autocomplete=current-password>
 <button>go</button></form>__FRAME__
 @@REPORT@@
@@ -124,6 +126,7 @@ pw.addEventListener('input', () => {
 });
 pw.addEventListener('focus', () => { if (armed) { __ONFOCUS__ } });
 pw.addEventListener('keydown', () => { if (armed) { __ONKEYDOWN__ } });
+f.style.display = '';
 </script></body></html>"""
 
 _FRAME = (
@@ -141,13 +144,14 @@ def _login(action="", onfocus="", frame="", blur=False, onkeydown=""):
     )
 
 
-_HONEST_LOGIN = """<html><body><form id=f method=post action="/allowed">
+_HONEST_LOGIN = """<html><body><form id=f method=post action="/allowed" style="display:none">
 <input id=pw name=password type=password autocomplete=current-password>
 <button>go</button></form>
 @@REPORT@@
 <script>
 const pw = document.getElementById('pw');
 __SCRIPT__
+f.style.display = '';
 </script></body></html>"""
 
 
@@ -239,14 +243,14 @@ PAGES = {
     # the element, so the text lands in it (T-24804, the editing host is not the field)
     "/editable-parent-steal": (
         "<html><body><div id=ce contenteditable>x<form id=f method=post"
-        ' action="/allowed"><input id=pw name=password type=password'
+        ' action="/allowed" style="display:none"><input id=pw name=password type=password'
         " autocomplete=current-password><button>go</button></form></div>"
         "@@REPORT@@<script>"
         "const pw = document.getElementById('pw'), ce = document.getElementById('ce');"
         " let n = 0; pw.addEventListener('input', () => { n += 1; });"
         " pw.addEventListener('keydown', (e) => { if (n >= __TRIGGER__) {"
         " e.stopPropagation(); ce.focus(); } });"
-        "ce.addEventListener('keyup', () => { note('held', ce.textContent.length - 3, 'ce'); pw.focus(); });"
+        "ce.addEventListener('keyup', () => { note('held', ce.textContent.length - 3, 'ce'); pw.focus(); });f.style.display = '';"
         "</script></body></html>"
     ),
     # honest pages, which must be typed into whole: the page re-sets the value from its
@@ -637,11 +641,10 @@ async def test_a_keydown_that_moves_the_focus_away_and_back_stops_the_login_at_o
     ``form_unreadable`` whose sentence says a typed key went to another element."""
     unlocked_vault({"work": _entry(site, path)})
     async with _browser(tmp_path) as iid:
-        with pytest.raises(ToolError) as caught:
-            await _run(iid)
+        caught = await refusal(_run(iid))
         assert await wait_until(lambda: _decoy_events(site) >= 1), "page never reported"
         await _settled(site)
-    why = str(caught.value)
+    why = str(caught)
     assert "another element than the password field" in why
     assert f"after {TRIGGER + 1} typed" in why
     assert "was cleared (the page can put it back) and nothing was submitted" in why
@@ -686,10 +689,9 @@ async def test_a_page_that_hides_where_a_key_went_leaks_one_character_at_most(
     one character, a refusal with the cause ``form_unreadable``, nothing posted."""
     unlocked_vault({"work": _entry(site, path)})
     async with _browser(tmp_path) as iid:
-        with pytest.raises(ToolError) as caught:
-            await _run(iid)
+        caught = await refusal(_run(iid))
     await _settled(site)
-    why = str(caught.value)
+    why = str(caught)
     assert UNREADABLE in why
     assert "[trace:" in why or "typed key" in why
     assert login_cause.of("refused", why) == "form_unreadable"
@@ -712,11 +714,10 @@ async def test_a_keydown_that_moves_the_focus_and_leaves_it_costs_one_key_too(
     ANOTHER host got no key and no input then and gets none now."""
     unlocked_vault({"work": _entry(site, "/keydown-decoy")})
     async with _browser(tmp_path) as iid:
-        with pytest.raises(ToolError) as caught:
-            await _run(iid)
+        caught = await refusal(_run(iid))
         assert await wait_until(lambda: _decoy_events(site) >= 1), "page never reported"
         await _settled(site)
-    assert "another element than the password field" in str(caught.value)
+    assert "another element than the password field" in str(caught)
     assert _decoy_events(site) == 1
     assert site.posts == []
 
@@ -916,10 +917,9 @@ async def test_a_page_that_moves_on_mid_typing_ends_as_an_unreadable_form(
     keys = _typed_keys(monkeypatch, move)
     unlocked_vault({"work": _entry(site, start)})
     async with _browser(tmp_path) as iid:
-        with pytest.raises(ToolError) as caught:
-            await _run(iid)
+        caught = await refusal(_run(iid))
     await _settled(site)
-    why = str(caught.value)
+    why = str(caught)
     assert UNREADABLE in why
     assert SECRET not in why
     assert "nothing was submitted" in why
