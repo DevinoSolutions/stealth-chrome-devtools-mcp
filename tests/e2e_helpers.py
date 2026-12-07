@@ -580,3 +580,16 @@ async def wait_for_js(
         await asyncio.sleep(interval)
         last = await eval_js(iid, expression)
     return last
+
+
+async def wait_until(
+    predicate: Any, timeout: float = 10.0, interval: float = 0.02
+) -> bool:
+    """Poll a plain predicate until it is true or the deadline passes (bounded, no
+    sleep-then-assert) and return its last answer, so the caller's own assert says what
+    never came. For an event the PAGE reports to the test server (a ``fetch``), which
+    can trail whatever state the page already showed."""
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        await asyncio.sleep(interval)
+    return bool(predicate())
