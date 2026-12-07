@@ -65,7 +65,6 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_trace,
     secret_registry,
     tab_open,
-    text_entry,
     vault_site,
     vault_store,
     window_sizing,
@@ -718,7 +717,7 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
         if not state["password"]:
             _at("checking where the form sends the username, again")
             await login_frames.before_enter(tab, _gate(hosts), field, "username")
-            stopped = await _after_username(tab, hosts)
+            stopped = await _after_username(tab, hosts, field)
             if stopped is not None:
                 return stopped
     return await _password_step(tab, entry, hosts, form_url, home)
@@ -754,11 +753,13 @@ def _has_form(state: dict[str, bool], _url: str) -> bool:
     return state["username"] or state["password"] or state["otp"]
 
 
-async def _after_username(tab: Tab, hosts: list[str]) -> tuple[str, str] | None:
+async def _after_username(
+    tab: Tab, hosts: list[str], field: login_frames.Field
+) -> tuple[str, str] | None:
     """Enter after the username, then wait for the password step. ``None`` means
     it is showing; otherwise the outcome that ends the login."""
     _at("pressing Enter after the username")
-    await text_entry.press_enter(tab)
+    await login_frames.press_enter(tab, field, "username")
     _at("waiting for the password step")
     state, url = await _wait_for(
         tab,
@@ -806,7 +807,7 @@ async def _password_step(
     _at("checking where the form sends the password, again")
     await login_frames.before_enter(tab, _gate(hosts), field, "password")
     _at("pressing Enter after the password")
-    await text_entry.press_enter(tab)
+    await login_frames.press_enter(tab, field, "password")
     _at("waiting for the page's answer")
     answer = await _outcome(tab, hosts, before, baseline)
     if answer[0] not in ("logged_in", "already_logged_in"):

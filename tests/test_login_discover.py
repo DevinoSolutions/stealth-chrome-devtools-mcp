@@ -1499,7 +1499,7 @@ async def test_the_walk_says_when_it_saw_a_host_name_that_cannot_be_recorded(
 def second_step(monkeypatch):
     """``_after_username`` after Enter: the page the wait ended on."""
 
-    async def enter(_tab):
+    async def enter(_tab, _field, _kind="password"):
         return None
 
     def lands(state, url):
@@ -1508,7 +1508,7 @@ def second_step(monkeypatch):
 
         monkeypatch.setattr(login_flow, "_wait_for", wait)
 
-    monkeypatch.setattr(login_flow.text_entry, "press_enter", enter)
+    monkeypatch.setattr(login_flow.login_frames, "press_enter", enter)
     return lands
 
 
@@ -1525,7 +1525,7 @@ async def test_a_password_step_on_an_unrecorded_host_is_the_refusal_naming_it(
     second_step(NO_FORM, "https://accounts.amazon.ca/ap/pwd")
     token = login_trace.start("amazon")  # the commands the product builds are its own
     try:
-        outcome, detail = await login_flow._after_username(None, AMAZON_HOSTS)
+        outcome, detail = await login_flow._after_username(None, AMAZON_HOSTS, None)
         fixed = login_cause.fix("host_not_allowed", "amazon", detail)
     finally:
         login_trace.end(token)
@@ -1552,7 +1552,7 @@ async def test_a_password_step_on_another_domain_gets_no_ready_made_command(
     second_step(NO_FORM, "https://sso.partner.test/pwd")
     token = login_trace.start("amazon")
     try:
-        outcome, detail = await login_flow._after_username(None, AMAZON_HOSTS)
+        outcome, detail = await login_flow._after_username(None, AMAZON_HOSTS, None)
         fixed = login_cause.fix("host_not_allowed", "amazon", detail)
     finally:
         login_trace.end(token)
@@ -1572,7 +1572,7 @@ async def test_a_page_that_stays_on_the_hosts_and_asks_for_no_password_says_what
     login_flow._LABEL.set("amazon")
     login_flow._SITE.set("amazon.ca")
     second_step(NO_FORM, "https://www.amazon.ca/ap/signin")
-    outcome, detail = await login_flow._after_username(None, AMAZON_HOSTS)
+    outcome, detail = await login_flow._after_username(None, AMAZON_HOSTS, None)
     assert (outcome, detail) == (
         "needs_user",
         "the page did not ask for a password after the username",

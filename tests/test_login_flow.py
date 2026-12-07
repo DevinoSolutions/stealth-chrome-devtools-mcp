@@ -900,41 +900,33 @@ async def test_a_page_that_navigated_before_the_check_ends_as_an_unreadable_form
 TIMER_RUNS = 6
 
 
-async def test_a_refused_login_on_a_timer_page_never_reaches_the_other_host(
-    site, tmp_path
-):
-    """T-24770 (recheck of 9fc7ba1c): 20 ms after the field is focused again the page
-    moves the focus to a submit button that sends to another host. The field is now
+async def test_a_login_on_a_timer_page_never_reaches_the_other_host(site, tmp_path):
+    """T-24770 (recheck of 9fc7ba1c), T-24787: 20 ms after the field is focused again
+    the page moves the focus to a submit button that sends to another host. The field is
     focused with ``DOM.focus`` and asked, in the same read as the action, whether it
-    still holds the focus, so a timer that fires before that read ends in a refusal
-    and nothing is submitted.
+    still holds the focus, so a timer that fires before that read ends in a refusal.
 
-    A timer that fires in the instant BETWEEN that read and the key is not stopped (the
-    two are separate messages to the browser; documented in ``login_form_action``), so
-    how many runs end refused, submitted or sent elsewhere depends on timing and is
-    printed, never asserted (the deterministic coverage of the refocus is
-    ``test_a_page_cannot_turn_the_refocus_against_the_check``). What holds on every
-    run: it ends in an outcome or a refusal, never an error, and a REFUSED run sent
-    nothing to the other host."""
+    A timer that fired between that read and the key used to win (the page's timers are
+    late, and a late one landed there: 9 of 50 runs on the base, measured). The Enter key
+    is now judged where it lands (``login_frames.press_enter``), so on every run the
+    login ends in an outcome or a refusal, never an error, and nothing reaches the other
+    host. How many runs end refused or submitted depends on timing and is printed, never
+    asserted (the deterministic coverage is ``test_login_enter_target.py`` and
+    ``test_a_page_cannot_turn_the_refocus_against_the_check``)."""
     unlocked_vault({"work": _entry(site, "/timer-steal")})
-    refused = leaked_after_refusal = 0
+    refused = 0
     async with _browser(tmp_path) as iid:
         for _ in range(TIMER_RUNS):
-            before = len([p for p in site.posts if p["path"] == "/collect"])
             try:
                 result = await _run(iid)
             except ToolError as error:
                 assert RIGHT not in str(error)
-                if "nothing was submitted" not in str(error):
-                    continue  # not a refusal at Enter (e.g. a timeout after it)
-                refused += 1
-                after = len([p for p in site.posts if p["path"] == "/collect"])
-                leaked_after_refusal += after - before
+                refused += "nothing was submitted" in str(error)
             else:
                 assert result["outcome"] != "error", result
     leaked = [p for p in site.posts if p["path"] == "/collect"]
     print(f"timer page: {TIMER_RUNS} runs, {refused} refused, {len(leaked)} leaked")
-    assert leaked_after_refusal == 0
+    assert leaked == []
     assert not login_seal.any_sealing(), sealed_state()
 
 

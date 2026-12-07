@@ -15,6 +15,7 @@ from nodriver import cdp
 from nodriver.core.connection import ProtocolException
 
 from stealth_chrome_devtools_mcp.embedded import (
+    element_focus,
     login_cause,
     login_form,
     login_form_action,
@@ -213,7 +214,12 @@ def _focus_world(monkeypatch, *, events=None):
     async def focus(field):
         events.append("focus")
 
+    async def watch(field, *, enter=False):
+        assert enter, "before Enter the watch carries the Enter guard (T-24787)"
+        events.append("watch")
+
     monkeypatch.setattr(login_form_action, "focus", focus)
+    monkeypatch.setattr(login_form_action, "watch", watch)
     return events
 
 
@@ -281,7 +287,7 @@ async def test_before_enter_focuses_then_reads_then_asks_who_holds_the_focus(
     _clearing(monkeypatch)
     extra = () if kind == "password" else (kind,)
     await login_frames.before_enter(_Tab(), _gate(), field, *extra)
-    assert events == ["focus", "read"]
+    assert events == ["focus", "read", "watch"]
 
 
 @pytest.mark.parametrize("kind", ["password", "username"])
@@ -396,6 +402,8 @@ def _remote(monkeypatch, *, focused):
         sent.append((tab, session))
 
     async def apply(self, script):
+        if script == element_focus.ARM_ENTER_JS:
+            return True
         return {"action": "https://login.example/go", "focused": focused}
 
     monkeypatch.setattr(login_form, "_send", send)
