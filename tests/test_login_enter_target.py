@@ -63,10 +63,61 @@ USER_ONLY = """<html><body><form id=f method=post action="/enter-user">
 <input name=username type=email>
 <button>go</button><button id=decoy formaction="{other}">x</button></form></body></html>"""
 
+#: The same, and a second form of the page (``#g``) that posts to ANOTHER host.
+TWO_FORMS = TWO_BUTTONS.replace(
+    "{script}",
+    '<form id=g method=post action="{other}"><button>y</button></form>',
+)
+#: The page changes where its form posts from the password field's own ``keydown`` handler
+#: for Enter (the form's ``action``), which runs after the key was addressed to the field.
+ACTION_ON_KEYDOWN = TWO_BUTTONS.replace(
+    "{script}",
+    "<script>f.password.addEventListener('keydown', (e) => {"
+    " if (e.key === 'Enter') f.action = '{other}'; });</script>",
+)
+#: A page that only moves the focus, harmlessly, from its own ``keydown`` handler for
+#: Enter: to its own submit button (a username step, the form still posts to its own
+#: host and the key then presses that button).
+USER_FOCUS_OWN_BUTTON = """<html><body><form id=f method=post action="/two/user">
+<input name=username type=email><button id=go>go</button></form><script>
+f.username.addEventListener('keydown', (e) => { if (e.key === 'Enter') go.focus(); });
+</script></body></html>"""
+#: A username step whose password field is hidden: the username field's own ``keydown``
+#: handler for Enter reveals the password field and focuses it (the form is still the
+#: one the key submits), so the ``keypress`` that follows is addressed to the password
+#: field of the same form, which is not the checked field. No submit button: Enter
+#: submits nothing, so the page stays where it is for the login to go on.
+USER_FOCUS_PASSWORD = """<html><body><form id=f method=post action="/two/user">
+<input name=username type=email>
+<input name=password type=password style="display:none" autocomplete=current-password>
+</form><script>
+f.username.addEventListener('keydown', (e) => { if (e.key !== 'Enter') return;
+  f.password.style.display = ''; f.password.focus(); });
+</script></body></html>"""
+#: A single-page app: Enter on the password posts from the ``keydown`` handler (a request
+#: of its own, to its own host) and the field is blurred, so the ``keypress`` finds
+#: nothing focused. Nothing leaves for another host.
+SPA_ON_KEYDOWN = """<html><body><form id=f>
+<input name=username type=text autocomplete=username>
+<input name=password type=password autocomplete=current-password>
+<button>go</button></form><script>
+f.password.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter') return;
+  fetch('/enter-spa-api', {method: 'POST', body: new URLSearchParams({
+    username: f.username.value, password: f.password.value})});
+  f.password.blur();
+});
+</script></body></html>"""
+
 PAGES = {
     "/enter-two-buttons": TWO_BUTTONS.replace("{script}", ""),
     "/enter-keydown": KEYDOWN_STEAL,
     "/enter-user": USER_ONLY,
+    "/enter-two-forms": TWO_FORMS,
+    "/enter-action-keydown": ACTION_ON_KEYDOWN,
+    "/enter-user-focus": USER_FOCUS_OWN_BUTTON,
+    "/enter-user-reveal": USER_FOCUS_PASSWORD,
+    "/enter-spa": SPA_ON_KEYDOWN,
 }
 
 
@@ -99,18 +150,22 @@ def _collected(site):
     return [p for p in site.posts if p["path"] == "/collect"]
 
 
-def _focus_the_decoy_before_enter(monkeypatch):
-    """What a late timer does in the gap: the page moves the focus to its second submit
-    button after the login's last look at it and before the key is dispatched."""
+def _before_enter(monkeypatch, script):
+    """What a late timer does in the gap: ``script`` runs in the page's own world after
+    the login's last look at the page and before the key is dispatched."""
     real = text_entry.press_key
 
     async def moved_first(tab, *, key, **rest):
         if key == "Enter":
-            await tab.evaluate("document.getElementById('decoy').focus()")
-            assert await tab.evaluate("document.activeElement.id") == "decoy"
+            await tab.evaluate(script)
         return await real(tab, key=key, **rest)
 
     monkeypatch.setattr(text_entry, "press_key", moved_first)
+
+
+def _focus_the_decoy_before_enter(monkeypatch):
+    """The page moves the focus to its second submit button."""
+    _before_enter(monkeypatch, "document.getElementById('decoy').focus()")
 
 
 def _audit():
@@ -139,10 +194,10 @@ async def test_a_page_that_takes_the_focus_when_enter_arrives_gets_no_key(
     assert caught is not None
     message = str(caught)
     assert "could not be read to check where it sends what is typed" in message
-    assert "Enter was stopped" in message
-    assert (
-        "the password was cleared (the page can put it back) and nothing was submitted"
-        in message
+    assert "the login cancelled its Enter" in message
+    assert "the password was cleared (the page can put it back)" in message
+    assert "nothing was submitted" not in message, (
+        "it cannot know that: it says no more"
     )
     assert RIGHT not in message
     assert USER not in message
@@ -166,10 +221,10 @@ async def test_the_username_step_gets_the_same_guard(site, tmp_path, monkeypatch
     assert _collected(site) == []
     assert caught is not None
     message = str(caught)
-    assert "Enter was stopped" in message
-    assert (
-        "the username was cleared (the page can put it back) and nothing was submitted"
-        in message
+    assert "the login cancelled its Enter" in message
+    assert "the username was cleared (the page can put it back)" in message
+    assert "nothing was submitted" not in message, (
+        "it cannot know that: it says no more"
     )
     assert USER not in message
     assert _audit()["cause"] == "form_unreadable"
@@ -214,3 +269,130 @@ async def test_a_field_the_page_removed_before_the_last_look_is_an_unreadable_fo
     assert RIGHT not in message
     assert _audit()["cause"] == "form_unreadable"
     assert site.posts == []
+
+
+#: What a late timer changes about the FORM (not the focus) between the last look and
+#: the key: where the form posts, where its default button posts, which form owns the
+#: field. Enter then lands on the checked field, exactly as an honest Enter does.
+FORM_CHANGES = {
+    "the form's action": ("/enter-two-buttons", "f.action = '{other}'"),
+    "the default button's formaction": (
+        "/enter-two-buttons",
+        "document.querySelector('#f button').setAttribute('formaction', '{other}')",
+    ),
+    "the field's form owner": (
+        "/enter-two-forms",
+        "document.querySelector('[name=password]').setAttribute('form', 'g')",
+    ),
+}
+
+
+@pytest.mark.parametrize("change", sorted(FORM_CHANGES))
+async def test_a_form_the_page_changed_after_the_last_look_is_not_submitted(
+    site, tmp_path, monkeypatch, change
+):
+    """The focus is where it was and Enter lands on the checked field, but the page
+    changed where the form posts after the check: the submit is cancelled where it
+    happens (the watch's ``submit`` listener), the password is cleared and nothing
+    reaches the other host."""
+    page, script = FORM_CHANGES[change]
+    _before_enter(
+        monkeypatch,
+        "(() => { const f = document.getElementById('f'); "
+        + script.replace("{other}", site.url("/collect", host="localhost"))
+        + "; })()",
+    )
+    unlocked_vault({"work": _entry(site, page)})
+    caught = None
+    async with _browser(tmp_path) as iid:
+        try:
+            await _run(iid)
+        except ToolError as error:
+            caught = error
+    assert _collected(site) == [], f"{change}: Enter's submit reached the other host"
+    assert caught is not None, change
+    message = str(caught)
+    assert "could not be read to check where it sends what is typed" in message
+    assert "the login cancelled its Enter" in message
+    assert "the password was cleared (the page can put it back)" in message
+    assert RIGHT not in message
+    assert USER not in message
+    assert _audit()["cause"] == "form_unreadable"
+    assert site.posts == []
+    assert not login_seal.any_sealing(), sealed_state()
+
+
+async def test_a_page_that_changes_its_action_when_enter_arrives_is_not_submitted(
+    site, tmp_path
+):
+    """The same from the page's own ``keydown`` handler for Enter (after the key was
+    addressed to the field and before the form is submitted)."""
+    unlocked_vault({"work": _entry(site, "/enter-action-keydown")})
+    caught = None
+    async with _browser(tmp_path) as iid:
+        try:
+            await _run(iid)
+        except ToolError as error:
+            caught = error
+    assert _collected(site) == []
+    assert caught is not None
+    assert "the login cancelled its Enter" in str(caught)
+    assert _audit()["cause"] == "form_unreadable"
+    assert site.posts == []
+
+
+async def test_a_username_step_that_focuses_its_own_button_on_enter_logs_in(
+    site, tmp_path
+):
+    """Honest: the page's ``keydown`` handler for Enter moves the focus to the form's own
+    submit button, which the key then presses. Nothing could leave for another host, so
+    nothing is refused: the form posts once to its own host and the login goes on."""
+    unlocked_vault({"work": _entry(site, "/enter-user-focus")})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+    assert result["outcome"] == "logged_in", (result, site.posts)
+    assert [p["path"] for p in site.posts] == ["/two/user", "/two/pass"]
+    assert not login_seal.any_sealing(), sealed_state()
+
+
+async def test_a_page_that_posts_in_its_keydown_and_blurs_is_not_refused_falsely(
+    site, tmp_path
+):
+    """Honest: a single-page app posts from its ``keydown`` handler (its own request, its
+    own host) and blurs the field, so the ``keypress`` that follows finds no focus. The
+    login must not end in a refusal that says its Enter was stopped or that nothing was
+    submitted: something WAS posted, by the page."""
+    unlocked_vault({"work": _entry(site, "/enter-spa")})
+    refusal = ""
+    async with _browser(tmp_path) as iid:
+        try:
+            await _run(iid)
+        except ToolError as error:
+            refusal = str(error)
+    assert "cancelled its Enter" not in refusal, refusal
+    assert "nothing was submitted" not in refusal, refusal
+    assert [p for p in site.posts if p["path"] == "/enter-spa-api"] == [
+        {"path": "/enter-spa-api", "username": USER, "password": RIGHT}
+    ]
+    assert _collected(site) == []
+    assert not login_seal.any_sealing(), sealed_state()
+
+
+async def test_a_username_step_that_focuses_the_password_field_on_enter_goes_on(
+    site, tmp_path
+):
+    """Honest (MEDIUM-2 a, round 1): the username field's own ``keydown`` handler for
+    Enter focuses the password field of the same form, so the ``keypress`` is addressed
+    to it. The key was addressed to the checked field and passed: nothing is cancelled
+    and the login goes on to the password step (where the page, which has no submit
+    button, never answers: ``needs_user``, not a refusal)."""
+    unlocked_vault({"work": _entry(site, "/enter-user-reveal")})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+    assert (result["outcome"], result["cause"]) == ("needs_user", "not_confirmed"), (
+        result
+    )
+    steps = [step["did"] for step in result["trace"]]
+    assert "pressing Enter after the password" in steps, steps
+    assert site.posts == []
+    assert not login_seal.any_sealing(), sealed_state()

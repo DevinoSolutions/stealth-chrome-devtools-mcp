@@ -28,12 +28,13 @@ HOSTS = ["login.example.com"]
 class FakeTab:
     """Records the commands sent; the Enter key is the ``keyDown`` with ``\\r``."""
 
-    def __init__(self, fail=None):
+    def __init__(self, fail=None, fail_after=0):
         self.sent = []
         self.fail = fail
+        self.fail_after = fail_after  # sends that succeed before ``fail`` is raised
 
     async def send(self, command):
-        if self.fail is not None:
+        if self.fail is not None and len(self.sent) >= self.fail_after:
             raise self.fail
         self.sent.append(next(command))
 
@@ -92,10 +93,10 @@ async def test_an_enter_the_guard_cancelled_is_a_refusal_that_clears_what_was_ty
     with pytest.raises(ToolError) as caught:
         await login_frames.press_enter(state.tab, "field", kind)
     why = str(caught.value)
-    assert "Enter was stopped" in why
+    assert "the login cancelled its Enter" in why
     assert f"the {kind} was cleared (the page can put it back)" in why
-    assert "and nothing was submitted" in why
-    assert f"the {kind} field" in why
+    # a cancelled key or submit is all this knows of: no claim about the rest
+    assert "nothing was submitted" not in why
     assert SECRET not in why
     assert login_cause.of("refused", why) == "form_unreadable"
     assert state.log[0] == ("unwatch", 1)
@@ -109,18 +110,37 @@ async def test_a_clear_that_cannot_be_confirmed_is_not_called_a_clear(state):
     with pytest.raises(ToolError) as caught:
         await login_frames.press_enter(state.tab, "field", "password")
     why = str(caught.value)
-    assert "could not be confirmed cleared, and nothing was submitted" in why
+    assert "the password could not be confirmed cleared" in why
     assert "was cleared" not in why
+    assert "nothing was submitted" not in why
 
 
 async def test_a_key_that_fails_to_send_still_disposes_the_watch_and_raises_its_error(
     state,
 ):
     state.tab.fail = RuntimeError("the browser went away")
-    state.cancelled = 1  # whatever the watch says, the key's own error is the answer
     with pytest.raises(RuntimeError, match="went away"):
         await login_frames.press_enter(state.tab, "field", "password")
-    assert state.log == [("unwatch", 0)]
+    assert state.log == [("unwatch", 0)], "nothing cancelled: nothing to clear"
+
+
+@pytest.mark.parametrize("kind", ["password", "username"])
+async def test_a_keyup_that_fails_after_a_cancelled_keydown_still_clears_the_text(
+    state, kind
+):
+    """LOW-2 (round 1): the guard cancelled the keyDown, then the keyUp send raised.
+    The count is read and the text cleared in the ``finally`` path, THEN the key's own
+    error is the answer: what was typed is never left in the field because the second
+    half of the key failed."""
+    state.tab.fail = RuntimeError("the browser went away")
+    state.tab.fail_after = 1  # the keyDown went out, the keyUp did not
+    state.cancelled = 1
+    with pytest.raises(RuntimeError, match="went away"):
+        await login_frames.press_enter(state.tab, "field", kind)
+    assert state.tab.enters() == 1
+    assert state.log[0] == ("unwatch", 1), "the count is read after the keyDown"
+    assert ("clear", "field") in state.log
+    assert (("passwords",) in state.log) is (kind == "password")
 
 
 async def test_a_cancelled_login_still_disposes_the_watch(state):
@@ -167,7 +187,8 @@ async def test_a_page_that_cannot_answer_cancelled_nothing_that_is_known(monkeyp
 
 async def test_only_the_logins_watch_carries_the_enter_guard(monkeypatch):
     """The text tools arm ``ARM_JS``: their Enter goes where the page's own focus
-    handling sends it, so their watch listens for input events and nothing else."""
+    handling sends it, so their watch listens for input events and nothing else. The
+    login's guard is added to the SAME watch (one to arm, one to dispose)."""
     armed = []
 
     async def ask(_field, script):
@@ -176,11 +197,44 @@ async def test_only_the_logins_watch_carries_the_enter_guard(monkeypatch):
 
     monkeypatch.setattr(login_form_action, "_ask", ask)
     await login_form_action.watch("field")
-    await login_form_action.watch("field", enter=True)
-    assert armed == [element_focus.ARM_JS, element_focus.ARM_ENTER_JS]
-    assert "keypress" not in element_focus.ARM_JS
-    assert "keypress" in element_focus.ARM_ENTER_JS
-    assert "keydown" in element_focus.ARM_ENTER_JS
+    await login_form_action.watch("field", enter=True, action="https://a.example/x")
+    guarded = login_form_action.enter_script("https://a.example/x")
+    assert armed == [element_focus.ARM_JS, guarded]
+    for word in ("keypress", "keydown", "submit"):
+        assert word not in element_focus.ARM_JS
+        assert word in guarded
+    # the same watch: same key, same disposal, nothing second
+    assert element_focus.WATCH_KEY in guarded
+    assert guarded.count("Symbol.for") == element_focus.ARM_JS.count("Symbol.for")
+    assert "__GUARD__" not in guarded
+    assert "__CHECKED__" not in guarded
+
+
+@pytest.mark.parametrize(
+    "action",
+    [None, 'https://login.example.com/in?a=1&b="2"', "https://x/" + chr(0x2028) + "y"],
+)
+def test_the_checked_destination_reaches_the_guard_as_a_json_literal(action):
+    """Embedded with ``json.dumps``: a quote or a line separator in the URL cannot end
+    the literal, and ``None`` is ``null`` (a field in no form)."""
+    import json
+
+    script = login_form_action.enter_script(action)
+    assert f"const checked = {json.dumps(action)};" in script
+
+
+@pytest.mark.parametrize("nothing_submitted", [True, False])
+@pytest.mark.parametrize("cleared", [True, False])
+def test_the_sentence_for_what_a_refusal_did_only_claims_what_is_known(
+    cleared, nothing_submitted
+):
+    did = login_frames._did(
+        "password", cleared, typed=False, nothing_submitted=nothing_submitted
+    )
+    assert ("was cleared" in did) is cleared
+    assert ("could not be confirmed cleared" in did) is (not cleared)
+    assert ("nothing was submitted" in did) is nothing_submitted
+    assert not did.endswith(",") and ",," not in did
 
 
 # --------------------------------------------- the guard is armed after the last check
@@ -208,8 +262,8 @@ def checked(monkeypatch):
         seen["log"].append("read")
         return seen["action"], seen["focused"]
 
-    async def watch(_field, *, enter=False):
-        seen["log"].append(("watch", enter))
+    async def watch(_field, *, enter=False, action=None):
+        seen["log"].append(("watch", enter, action))
 
     async def clear(_field):
         seen["log"].append("clear")
@@ -228,7 +282,11 @@ def checked(monkeypatch):
 
 async def test_a_form_that_checks_out_is_followed_by_the_armed_guard(checked):
     await login_frames.before_enter(FakeTab(), _gate(), "field", "password")
-    assert checked["log"] == ["focus", "read", ("watch", True)]
+    assert checked["log"] == [
+        "focus",
+        "read",
+        ("watch", True, f"https://{HOSTS[0]}/login"),
+    ], "armed for the destination just read"
 
 
 @pytest.mark.parametrize("why", ["elsewhere", "moved"])
@@ -239,12 +297,12 @@ async def test_a_refusal_before_the_key_arms_nothing(checked, why):
         checked["focused"] = False
     with pytest.raises(ToolError):
         await login_frames.before_enter(FakeTab(), _gate(), "field", "password")
-    assert ("watch", True) not in checked["log"]
+    assert not any(isinstance(x, tuple) and x[0] == "watch" for x in checked["log"])
     assert "clear" in checked["log"]
 
 
 async def test_a_guard_that_cannot_be_armed_is_an_unreadable_form(checked, monkeypatch):
-    async def watch(_field, *, enter=False):
+    async def watch(_field, *, enter=False, action=None):
         raise login_form_action.FormActionUnreadableError
 
     monkeypatch.setattr(login_form_action, "watch", watch)
@@ -254,3 +312,68 @@ async def test_a_guard_that_cannot_be_armed_is_an_unreadable_form(checked, monke
     assert "could not be read to check where it sends what is typed" in why
     assert "nothing was submitted" in why
     assert login_cause.of("refused", why) == "form_unreadable"
+
+
+# --------------------------------------- arming and disposal are one owned scope
+
+
+async def test_a_login_cancelled_while_the_guard_is_being_armed_disposes_it(
+    checked, monkeypatch
+):
+    """LOW-1 (round 1): the arm script may already have run in the page when the
+    login is cancelled around it, so the cancelled arm disposes what it armed instead
+    of leaving a guard to swallow a later Enter."""
+    unwatched = []
+
+    async def unwatch(field):
+        unwatched.append(field)
+        return 0
+
+    async def watch(_field, *, enter=False, action=None):
+        checked["log"].append(("watch", enter, action))
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(login_form_action, "watch", watch)
+    monkeypatch.setattr(login_form_action, "unwatch", unwatch)
+    task = asyncio.ensure_future(
+        login_frames.before_enter(FakeTab(), _gate(), "field", "password")
+    )
+    await asyncio.sleep(0.01)
+    assert ("watch", True, f"https://{HOSTS[0]}/login") in checked["log"]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)
+    assert unwatched == ["field"]
+
+
+async def test_a_guard_that_fails_to_arm_is_disposed_before_the_refusal(
+    checked, monkeypatch
+):
+    unwatched = []
+
+    async def unwatch(field):
+        unwatched.append(field)
+        return 0
+
+    async def watch(_field, *, enter=False, action=None):
+        raise login_form_action.FormActionUnreadableError
+
+    monkeypatch.setattr(login_form_action, "watch", watch)
+    monkeypatch.setattr(login_form_action, "unwatch", unwatch)
+    with pytest.raises(ToolError):
+        await login_frames.before_enter(FakeTab(), _gate(), "field", "password")
+    assert unwatched == ["field"]
+
+
+async def test_a_guard_that_armed_is_left_for_press_enter_to_dispose(
+    checked, monkeypatch
+):
+    unwatched = []
+
+    async def unwatch(field):
+        unwatched.append(field)
+        return 0
+
+    monkeypatch.setattr(login_form_action, "unwatch", unwatch)
+    await login_frames.before_enter(FakeTab(), _gate(), "field", "password")
+    assert unwatched == [], "a good arm stays armed until the key has been sent"

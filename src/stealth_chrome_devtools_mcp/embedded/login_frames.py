@@ -285,14 +285,18 @@ _KEY_UNSEEN = (
     "key raised no input at the {kind} field, so where it went could not be told "
     "(after {typed}), so {did}; try again, or watch it"
 )
-#: Enter arrived while another element than the checked field held the focus
-#: (T-24787): the page moved it after the last check (a late timer; its own ``keydown``
-#: handler), and the key was cancelled where it landed, so no button of the page was
-#: pressed. Cause ``form_unreadable``; the kind of field and nothing else.
+#: The page changed, after the last check, where Enter would go (T-24787): the focus was
+#: not on the checked field when the key arrived, or the form's submit went to another
+#: place than the one checked (its ``action``, its button's ``formaction``, the form the
+#: field belongs to). The login cancelled its own Enter, the key or the form's submit,
+#: in the page, so no button was pressed and no request went out BY THAT ENTER; it says
+#: no more than that (a page's own script may have sent something of its own). Cause
+#: ``form_unreadable``; the kind of field and nothing else.
 _ENTER_ELSEWHERE = (
     "the sign-in form could not be read to check where it sends what is typed: the "
-    "focus was not on the {kind} field when Enter arrived (the page moved it after "
-    "the check), so Enter was stopped and {did}; try again, or watch it"
+    "page changed where Enter would go after the check (the focus, or where the form "
+    "sends), so the login cancelled its Enter before it submitted, and {did}; try "
+    "again, or watch it"
 )
 
 
@@ -360,8 +364,8 @@ async def before_enter(
     (:func:`login_form_action.read_form`) check where the form sends and, after it,
     whether the field still holds the focus. Enter goes to whatever has focus, so a
     page that moved it to a button of its own (from a focus handler, a microtask or a
-    timer that fired by then) is caught here. Then the Enter guard is armed
-    (:func:`login_form_action.watch`); :func:`press_enter` sends the key.
+    timer that fired by then) is caught here. Then the Enter guard is armed for the
+    destination just read (:func:`_arm_enter`); :func:`press_enter` sends the key.
 
     Returns when the form still sends to a login host and the field holds the focus.
     Otherwise the typed text is cleared (:func:`_clear`) and the refusal raised, so
@@ -372,8 +376,13 @@ async def before_enter(
 
     It closes the window between the typing and the key (a script that adds a default
     button on the first ``input``). The few milliseconds between this check and the key
-    are :func:`press_enter`'s (T-24787): the check cannot promise where the key lands.
-    It does not stop a script of an allowed host, which can read the field anyway."""
+    are :func:`press_enter`'s (T-24787): the check cannot promise where the key lands or
+    where the form then posts. Arming and disposal are one owned scope: a cancellation
+    or failure while the guard is being armed disposes it here, and once armed it is
+    :func:`press_enter`'s ``finally`` that disposes it (its callers await nothing in
+    between, so no cancellation lands there; one that did would leave it armed in a tab
+    the login closes). It does not stop a script of an allowed host, which can read the
+    field anyway."""
     reason, clause = "", ""
     try:
         await login_form_action.focus(field)
@@ -381,7 +390,7 @@ async def before_enter(
         clause = _verdict(gate, action, "", _NOTE_AT_ENTER)
         reason = "origin" if clause else ("" if focused else "moved")
         if not reason:
-            await login_form_action.watch(field, enter=True)
+            await _arm_enter(field, action)
     except login_form_action.FormActionUnreadableError:
         reason = "unreadable"
     if reason:
@@ -389,34 +398,57 @@ async def before_enter(
         _refuse(kind, reason, did, clause)
 
 
-async def press_enter(tab: Tab, field: Field, kind: str = "password") -> None:
-    """Press Enter, after :func:`before_enter`, and judge the key where it LANDS
-    (T-24787). The check before it cannot promise where the key goes: Enter is
-    dispatched to the browser as another message, and a page timer that is late by tens
-    of milliseconds fires between the two and moves the focus to a submit button of
-    another host (measured on the base: 9 of 50 sealed logins on a 20 ms timer page; the
-    timers of the tab there ran 37 to 990 ms after they were due, in bursts, one of them
-    right after the check). So :func:`before_enter` armed the watch of
-    :mod:`element_focus` with its Enter guard: a trusted Enter (``keydown``, then
-    ``keypress``, which is what presses a button) whose target is not the field, or that
-    arrives while the field is not the focused element of its tree, is cancelled in the
-    field's own world, before any button hears it, and counted. This disposes the watch
-    (:func:`login_form_action.unwatch`, on every exit) and, when it cancelled a key,
-    clears what was typed and raises the refusal (cause ``form_unreadable``: nothing was
-    submitted, and the sentence says so).
+async def _arm_enter(field: Field, action: str | None) -> None:
+    """Arm the Enter guard for a form checked to send to ``action``, as one owned scope:
+    an arm that fails or is cancelled while it is in flight (the script may already have
+    run in the page) disposes what it armed, so a guard is never left to swallow a later
+    Enter."""
+    try:
+        await login_form_action.watch(field, enter=True, action=action)
+    except BaseException:
+        await login_form_action.unwatch(field)
+        raise
 
-    **What this does not stop** (each is open and named): a page script that stops the
-    key's events ahead of the guard (a capturing listener on the same ``window``,
-    registered earlier, that calls ``stopImmediatePropagation``), and a script of an
-    allowed host, which can read the field anyway. A page that cannot be read after the
-    key (it navigated: an Enter that was not cancelled submitted something, the
-    destination of which was checked just before) reads as no cancelled key."""
+
+async def press_enter(tab: Tab, field: Field, kind: str = "password") -> None:
+    """Press Enter, after :func:`before_enter`, and judge the key and its submit where
+    they HAPPEN (T-24787). The check before them cannot promise where the key goes or
+    where the form posts: Enter is dispatched as another message, and a page timer that
+    is late by tens of milliseconds fires between the two (measured on the base: 9 of 50
+    sealed logins on a 20 ms timer page moved the focus to a submit button of another
+    host; the timers of the tab ran 37 to 990 ms after they were due, in bursts, one of
+    them right after the check), and may as well change where the form posts. So
+    :func:`before_enter` armed the one key watch with its Enter guard
+    (:func:`login_form_action.enter_script`): a trusted ``keydown`` Enter not addressed
+    to the field, or arriving while it is not focused, and any ``submit`` that is not of
+    the form that owned the field going where the login checked, is cancelled in the
+    field's own world before a button or the page hears it, and counted. This disposes
+    the watch (:func:`login_form_action.unwatch`, on every exit: a key send that fails
+    after a cancelled key still has its count read and its text cleared) and, when it
+    cancelled something, clears what was typed and raises the refusal (cause
+    ``form_unreadable``; the sentence says that the login cancelled its Enter and no
+    more).
+
+    **What this does not stop** (each is open and named): ``form.submit()`` called by
+    the page's own script fires no ``submit`` event; a page script that stops the key's
+    or the submit's events ahead of the guard (a capturing listener on the same
+    ``window``, registered earlier, that calls ``stopImmediatePropagation``); a script
+    of an allowed host, which can read the field anyway. A page that cannot be read
+    after the key (it navigated) reads as nothing cancelled: a submit that was not
+    cancelled went where the login checked. A page whose own ``keydown`` handler moves
+    the focus or posts is not refused for that alone (the key reaches a button of the
+    checked form, or none)."""
+    cleared = False
     try:
         await text_entry.press_enter(tab)
     finally:
+        # on every exit, a failed key send included: a key the guard cancelled before
+        # that failure still has its count read and its text cleared
         stopped = await login_form_action.unwatch(field)
+        if stopped:
+            cleared = await _clear(tab, field, kind)
     if stopped:
-        did = _did(kind, await _clear(tab, field, kind), typed=False)
+        did = _did(kind, cleared, typed=False, nothing_submitted=False)
         _refuse(kind, "enter", did)
 
 
@@ -443,17 +475,20 @@ class _FocusMovedError(Exception):
     """The page took the focus off the field that is being typed into."""
 
 
-def _did(kind: str, cleared: bool, typed: bool = True) -> str:
+def _did(
+    kind: str, cleared: bool, typed: bool = True, *, nothing_submitted: bool = True
+) -> str:
     """THE sentence for what a refusal did about what was typed (``kind``: ``username``
     or ``password``; ``typed``: while typing, so only part of it was typed), never
     saying more than is known: cleared (as of the clear: the page can put it back) or
-    not confirmed cleared. Nothing was submitted either way."""
+    not confirmed cleared. Nothing was submitted either way, unless
+    ``nothing_submitted`` is false: a refusal that cancelled one key or one submit says
+    so itself and does not say what it cannot know of the rest."""
     what = f"what had been typed of the {kind}" if typed else f"the {kind}"
+    tail = " and nothing was submitted" if nothing_submitted else ""
     if cleared:
-        return (
-            f"{what} was cleared (the page can put it back) and nothing was submitted"
-        )
-    return f"{what} could not be confirmed cleared, and nothing was submitted"
+        return f"{what} was cleared (the page can put it back){tail}"
+    return f"{what} could not be confirmed cleared{',' if tail else ''}{tail}"
 
 
 #: The field was replaced or removed by the page (not a focus the page took).
@@ -485,7 +520,7 @@ def _refuse(kind: str, reason: str, did: str, detail: str = "") -> NoReturn:
         login_trace.note(gate=f"{did}: a typed key raised no input at the field")
         raise ToolError(_KEY_UNSEEN.format(kind=kind, did=did, typed=detail))
     if reason == "enter":
-        login_trace.note(gate=f"{did}: Enter arrived where the field did not hold it")
+        login_trace.note(gate=f"{did}: the page changed where Enter would go")
         raise ToolError(_ENTER_ELSEWHERE.format(kind=kind, did=did))
     raise ToolError(_unreadable(did, detail or "the form's action could not be read"))
 
