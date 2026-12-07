@@ -421,16 +421,18 @@ async def press_enter(tab: Tab, field: Field, kind: str = "password") -> None:
     :func:`before_enter` armed the one key watch with its Enter guard
     (:func:`login_form_action.enter_script`): a trusted ``keydown`` Enter not addressed
     to the field, or arriving while it is not focused, and any ``submit`` that is not of
-    the form that owned the field going where the login checked, is cancelled in the
-    field's own world before a button or the page hears it, and counted. This disposes
-    the watch (:func:`login_form_action.unwatch`, on every exit: a key send that fails
-    after a cancelled key still has its count read and its text cleared) and, when it
-    cancelled something, clears what was typed and raises the refusal (cause
-    ``form_unreadable``; the sentence says that the login cancelled its Enter and no
-    more).
+    the form that owned the field going to the origin the login checked, is cancelled in
+    the field's own world before a button or the page hears it, and counted. This
+    disposes the watch (:func:`login_form_action.unwatch`, on every exit: a key send
+    that fails after a cancelled key still has its count read and its text cleared)
+    and, when it cancelled something, clears what was typed and raises the refusal
+    (cause ``form_unreadable``; the sentence says that the login cancelled its Enter and
+    no more).
 
     **What this does not stop** (each is open and named): ``form.submit()`` called by
-    the page's own script fires no ``submit`` event; a page script that stops the key's
+    the page's own script fires no ``submit`` event, and a page's own ``onsubmit``
+    handler that changes the form's ``action`` runs after the guard (it listens first,
+    in capture) and before Chrome reads the action; a page script that stops the key's
     or the submit's events ahead of the guard (a capturing listener on the same
     ``window``, registered earlier, that calls ``stopImmediatePropagation``); a script
     of an allowed host, which can read the field anyway. A page that cannot be read
