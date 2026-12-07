@@ -22,12 +22,15 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 import fixture_routes
 from stealth_chrome_devtools_mcp.embedded import login_persistence
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # THE one home for a singleton, for the E2E tier too (plan_SERVERSPLIT slice 12).
 # ``server_mod`` below is a SECOND execution of embedded/server.py under the bare
@@ -583,7 +586,7 @@ async def wait_for_js(
 
 
 async def wait_until(
-    predicate: Any, timeout: float = 10.0, interval: float = 0.02
+    predicate: Callable[[], bool], timeout: float = 10.0, interval: float = 0.02
 ) -> bool:
     """Poll a plain predicate until it is true or the deadline passes (bounded, no
     sleep-then-assert) and return its last answer, so the caller's own assert says what
