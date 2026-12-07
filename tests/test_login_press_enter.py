@@ -220,7 +220,7 @@ def test_the_checked_destination_reaches_the_guard_as_a_json_literal(action):
     import json
 
     script = login_form_action.enter_script(action)
-    assert f"const checked = {json.dumps(action)};" in script
+    assert f"const checked = originOf({json.dumps(action)});" in script
 
 
 @pytest.mark.parametrize("nothing_submitted", [True, False])

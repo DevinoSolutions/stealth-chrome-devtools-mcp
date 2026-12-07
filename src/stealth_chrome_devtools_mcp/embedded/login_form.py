@@ -204,6 +204,7 @@ const why = (el) => {
     }
     return '';
 };
+// light DOM only: shadow-DOM support must revisit login_form_action's submit guard
 const allInputs = Array.from(document.querySelectorAll('input'));
 const inputs = allInputs.filter((el) => why(el) === '');
 const autocomplete = (el) => (el.getAttribute('autocomplete') || '').toLowerCase();

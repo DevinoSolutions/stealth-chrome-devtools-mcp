@@ -122,18 +122,32 @@ const form = (target) => {
 #:   that form is the ``submit`` listener's.
 #: * ``submit`` (any, trusted or not, while armed): resolves where it goes
 #:   (``destination`` of the event's submitter) and cancels and counts it unless it is
-#:   the form that owned ``field`` when the watch was armed AND goes where the login
-#:   checked (``__CHECKED__``: a URL, or ``null`` for a field in no form). So a page
-#:   that changes the form's ``action``, the default button's ``formaction``, or the
-#:   form the field belongs to after the check, or prepends a button that posts
-#:   elsewhere, is caught at the submit itself, whichever key or click raised it.
+#:   the form that owned ``field`` when the watch was armed AND goes to the ORIGIN the
+#:   login checked (``__CHECKED__``: a URL, or ``null`` for a field in no form, whose
+#:   every submit is cancelled). The origin, not the URL, because that is what the host
+#:   gate compares (``login_frames.origin_allowed``: scheme, host and port): a page that
+#:   appends a query or a token to its own action is not refused, and one that changes
+#:   the destination to another origin is (stricter than the gate only for ANOTHER
+#:   allowed host, never looser). So a changed ``action``, a changed or prepended
+#:   ``formaction``, or a changed form owner is caught at the submit itself.
+#: * A field in NO form: a key aimed at the field is its own page's and is left alone
+#:   (its ``keypress`` handler may be what signs in); a ``keypress`` aimed anywhere else
+#:   is cancelled, as no form of the field's can be pressed from there.
 #:
-#: **Not seen:** ``form.submit()`` called by page script fires no ``submit`` event: that
-#: is the page's own script, which can read the typed text anyway.
+#: **Not seen:** ``form.submit()`` called by page script fires no ``submit`` event; nor
+#: does the submit hear a page's own ``onsubmit`` handler that changes ``action`` (the
+#: guard runs first, in capture, and Chrome reads ``action`` after the event). Both are
+#: the allowed host's own script, which can read the typed text anyway. ``submit`` is
+#: not composed: a form inside a shadow root is never heard (discovery cannot reach one,
+#: ``login_form`` ``querySelectorAll('input')``; shadow-DOM support must revisit this).
 _ENTER_GUARD_JS = (
     _DESTINATION_JS
     + """
-const checked = __CHECKED__;
+const originOf = (url) => {
+    try { const o = new URL(url).origin; return o === 'null' ? null : o; }
+    catch (error) { return null; }
+};
+const checked = originOf(__CHECKED__);
 const formOf = (node) => {
     for (const kind of [HTMLButtonElement, HTMLInputElement]) {
         try { return native(kind, 'form').call(node); }
@@ -142,8 +156,8 @@ const formOf = (node) => {
     return null;
 };
 const owner = formOf(field);
-const within = (at) => owner !== null && (at === field
-    || native(Node, 'contains').call(owner, at) || formOf(at) === owner);
+const within = (at) => landed(at) || (owner !== null
+    && (native(Node, 'contains').call(owner, at) || formOf(at) === owner));
 const cancel = (e) => {
     native(Event, 'preventDefault').call(e);
     native(Event, 'stopImmediatePropagation').call(e);
@@ -167,7 +181,7 @@ const submitted = (e) => {
     let goes = null;
     try { goes = destination(form, native(SubmitEvent, 'submitter').call(e)); }
     catch (error) { goes = null; }
-    if (form === owner && goes === checked) return;
+    if (form === owner && checked !== null && originOf(goes) === checked) return;
     watch.blocked += 1;
     cancel(e);
 };
