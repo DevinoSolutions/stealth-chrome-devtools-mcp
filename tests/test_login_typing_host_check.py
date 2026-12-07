@@ -55,6 +55,7 @@ from e2e_helpers import (
     get_fn,
     integration_pytestmark,
     sandbox_kwargs,
+    wait_until,
     warmup_once,
 )
 from stealth_chrome_devtools_mcp.embedded import (
@@ -503,8 +504,8 @@ async def _run(iid, label="work"):
 
 
 async def _settled(site):
-    """Wait for the beacons of a page that was just refused (bounded), so that "nothing
-    reached it" is read after anything in flight arrived."""
+    """Wait for the beacons of a page just refused, so "nothing reached it" is read after
+    anything in flight arrived."""
     await asyncio.sleep(0.4)
 
 
@@ -606,8 +607,7 @@ async def test_a_page_that_takes_the_focus_while_typing_stops_the_typing(
 
 
 def _says_nothing_of_the_secret(*texts):
-    """No sentence, trace line or audit text of a login says how long the password is
-    (``of 19``, ``19 characters``, ``the 19``) or what it is."""
+    """No sentence, trace line or audit text says how long the password is or what it is."""
     size = len(SECRET)
     for text in texts:
         assert SECRET not in text
@@ -639,6 +639,7 @@ async def test_a_keydown_that_moves_the_focus_away_and_back_stops_the_login_at_o
     async with _browser(tmp_path) as iid:
         with pytest.raises(ToolError) as caught:
             await _run(iid)
+        await wait_until(lambda: _decoy_events(site) >= 1)
     await _settled(site)
     why = str(caught.value)
     assert "another element than the password field" in why
@@ -713,6 +714,7 @@ async def test_a_keydown_that_moves_the_focus_and_leaves_it_costs_one_key_too(
     async with _browser(tmp_path) as iid:
         with pytest.raises(ToolError) as caught:
             await _run(iid)
+        await wait_until(lambda: _decoy_events(site) >= 1)
     await _settled(site)
     assert "another element than the password field" in str(caught.value)
     assert _decoy_events(site) == 1
