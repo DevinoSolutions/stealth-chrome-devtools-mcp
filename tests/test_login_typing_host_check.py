@@ -72,6 +72,7 @@ from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 from stealth_chrome_devtools_mcp.settings import get_settings
 from vault_helpers import (
     LOOPBACK_ENV,
+    hidden_form,
     password_entry,
     refusal,
     reset,
@@ -103,12 +104,11 @@ document.addEventListener('input', (e) =>
   note('input', (e.target.value || '').length, e.target.name || e.target.id), true);
 </script>"""
 
-#: A form is ``display:none`` until its script has attached every handler (the login only sees a visible one, so no key can come first).
-#: The login's page: a password field, and what the page does once ``TRIGGER``
+#: The login's page (its form starts hidden, see ``hidden_form``): a password field, and what the page does once ``TRIGGER``
 #: characters were typed (``__ACTION__``) and each time the field is focused after that
 #: (``__ONFOCUS__``). ``__BLUR__`` blurs the field right after each such character, so
 #: that the next focus is a real one (a focus event does not fire on a focused field).
-_LOGIN = """<html><body><form id=f method=post action="/allowed" style="display:none">
+_LOGIN = """<html><body><form id=f method=post action="/allowed" __HIDDEN__>
 <input id=pw name=password type=password autocomplete=current-password>
 <button>go</button></form>__FRAME__
 @@REPORT@@
@@ -125,8 +125,7 @@ pw.addEventListener('input', () => {
   if (armed && __BLUR__) pw.blur();
 });
 pw.addEventListener('focus', () => { if (armed) { __ONFOCUS__ } });
-pw.addEventListener('keydown', () => { if (armed) { __ONKEYDOWN__ } });
-f.style.display = '';
+pw.addEventListener('keydown', () => { if (armed) { __ONKEYDOWN__ } }); __REVEAL__
 </script></body></html>"""
 
 _FRAME = (
@@ -144,14 +143,15 @@ def _login(action="", onfocus="", frame="", blur=False, onkeydown=""):
     )
 
 
-_HONEST_LOGIN = """<html><body><form id=f method=post action="/allowed" style="display:none">
+# The form starts hidden and is revealed last, as in ``_LOGIN``: see ``hidden_form`` (T-25800).
+_HONEST_LOGIN = """<html><body><form id=f method=post action="/allowed" __HIDDEN__>
 <input id=pw name=password type=password autocomplete=current-password>
 <button>go</button></form>
 @@REPORT@@
 <script>
 const pw = document.getElementById('pw');
 __SCRIPT__
-f.style.display = '';
+__REVEAL__
 </script></body></html>"""
 
 
@@ -240,17 +240,17 @@ PAGES = {
         " note('held', decoy.value.length, 'decoy'); });"
     ),
     # an input in a contenteditable element: the keydown of the field takes the focus to
-    # the element, so the text lands in it (T-24804, the editing host is not the field)
+    # the element, so the text lands in it (T-24804, the editing host is not the field); the form starts hidden, see ``hidden_form``
     "/editable-parent-steal": (
         "<html><body><div id=ce contenteditable>x<form id=f method=post"
-        ' action="/allowed" style="display:none"><input id=pw name=password type=password'
+        ' action="/allowed" __HIDDEN__><input id=pw name=password type=password'
         " autocomplete=current-password><button>go</button></form></div>"
         "@@REPORT@@<script>"
         "const pw = document.getElementById('pw'), ce = document.getElementById('ce');"
         " let n = 0; pw.addEventListener('input', () => { n += 1; });"
         " pw.addEventListener('keydown', (e) => { if (n >= __TRIGGER__) {"
         " e.stopPropagation(); ce.focus(); } });"
-        "ce.addEventListener('keyup', () => { note('held', ce.textContent.length - 3, 'ce'); pw.focus(); });f.style.display = '';"
+        "ce.addEventListener('keyup', () => { note('held', ce.textContent.length - 3, 'ce'); pw.focus(); });__REVEAL__"
         "</script></body></html>"
     ),
     # honest pages, which must be typed into whole: the page re-sets the value from its
@@ -438,7 +438,7 @@ def site():
                 "__PAGE__", json.dumps(page)
             )
             body = body.replace("@@OTHER@@", f"http://localhost:{site.port}")
-            body = body.replace("__LABEL__", page)
+            body = hidden_form(body.replace("__LABEL__", page))
             self._send(200, body.replace("__TRIGGER__", str(TRIGGER)))
 
         def log_message(self, *args):

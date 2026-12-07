@@ -254,9 +254,11 @@ def fake_fleet(monkeypatch, backends):
 
 
 async def refusal(attempt):
-    """The ``ToolError`` a login attempt (an awaitable) raised. A login that RETURNED did
-    not refuse, and the failure says how it ended: its outcome, detail and trace, which
-    are scrubbed of the secret and the username already (T-25800)."""
+    """The ``ToolError`` a login attempt (an awaitable) raised: THE place for a "the login
+    must refuse" check (the older ``pytest.raises(ToolError)`` blocks around
+    ``login_flow.run`` in other files move here when next touched). A login that RETURNED
+    did not refuse, and the failure says how it ended: its outcome, detail and trace,
+    which are scrubbed of the secret and the username already (T-25800)."""
     try:
         result = await attempt
     except ToolError as error:
@@ -265,4 +267,18 @@ async def refusal(attempt):
     pytest.fail(
         f"the sealed login did not refuse: it returned {result['outcome']}: "
         f"{result['detail']} [trace: {trace}]"
+    )
+
+
+def hidden_form(page):
+    """``page`` with ``__HIDDEN__`` and ``__REVEAL__`` filled in (T-25800): a test page
+    whose script attaches handlers (to the field, or to the page around it) starts its
+    form ``display:none`` and reveals it as the script's LAST statement. The login's probe
+    counts only visible fields, so it cannot find the form, and so cannot type, while the
+    handlers are still attaching; a form in the document ahead of its script let the first
+    keys land before a ``keydown`` handler existed, and a login that should have refused
+    returned (measured with a slow script ahead of the page's own). The form is the
+    element ``id=f``."""
+    return page.replace("__HIDDEN__", 'style="display:none"').replace(
+        "__REVEAL__", "f.style.display = '';"
     )
