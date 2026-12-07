@@ -38,14 +38,17 @@ are told apart: ``{"form": false}`` (the field is in no form: a script submits t
   as the action, checked to still be the focused element. A script can move the focus in
   the instant between that read and the key (they are two messages; a page timer that
   is late by tens of milliseconds did, 9 of 50 runs, T-24787), so the key itself is
-  judged where it lands: :func:`watch` ``enter=True`` arms
-  :data:`element_focus.ARM_ENTER_JS` right after the check, a trusted Enter that is not
-  addressed to the field, or that arrives while the field is not focused, is cancelled
-  before any button hears it, and :func:`unwatch` says how many were. It does not stop
-  a script of the allowed host acting as that host, which can read the typed text
-  anyway: the vault only protects a password from being sent to a host it does not
-  allow, not from the allowed site's own code (a page script that stops the key's
-  events ahead of the guard is that script).
+  judged where it lands: :func:`watch` ``enter=True`` arms the Enter guard
+  (:func:`enter_script`) right after the check: a trusted ``keydown`` Enter not
+  addressed to the field, or arriving while it is not focused, and any ``submit`` that
+  is not of the form that owned the field going where the check read, are cancelled
+  before a button or the page hears them, and :func:`unwatch` says how many were. A page
+  that changes the form's ``action``, its button's ``formaction`` or the field's form
+  owner after the check is caught at the submit. It does not stop ``form.submit()``
+  called by the page's own script (no ``submit`` event), nor a script of the allowed
+  host acting as that host, which can read the typed text anyway: the vault only
+  protects a password from being sent to a host it does not allow, not from the allowed
+  site's own code.
 * The typing itself is asked the focus half of that question before EVERY character
   (:func:`holds_focus` after :func:`focus`, T-24632): a page that replaced the field's
   ``focus`` method, or took the focus when it was given back, sent the characters after
@@ -69,6 +72,7 @@ are told apart: ``{"form": false}`` (the field is in no form: a script submits t
 from __future__ import annotations
 
 import asyncio
+import json
 from typing import TYPE_CHECKING
 
 from nodriver.core.connection import ProtocolException
@@ -84,14 +88,92 @@ from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 if TYPE_CHECKING:
     from nodriver.core.element import Element
 
+#: ``destination(form, submitter)``: where a submit of ``form`` by ``submitter`` (a
+#: control, or ``null``) goes: the control's ``formaction`` when it has one, else the
+#: form's ``action``, read through the interface (a field named ``action`` shadows the
+#: form's own). THE one spelling of it: the check before Enter asks it of the default
+#: button, and the Enter guard of the watch asks it of the submitter that submitted.
+_DESTINATION_JS = """const destination = (form, submitter) => submitter
+    && submitter.hasAttribute('formaction')
+    ? submitter.formAction : native(HTMLFormElement, 'action').call(form);"""
+
 #: ``form(field)``: ``{"form": false}`` for a field in no form, ``{"action": url}``
 #: otherwise.
-_ACTION_JS = """const form = (target) => {
+_ACTION_JS = (
+    _DESTINATION_JS
+    + """
+const form = (target) => {
     if (!target.form) return {form: false};
-    const fallback = submitters(target.form)[0];
-    return {action: fallback && fallback.hasAttribute('formaction')
-        ? fallback.formAction : native(HTMLFormElement, 'action').call(target.form)};
+    return {action: destination(target.form, submitters(target.form)[0])};
 };"""
+)
+
+#: What the sealed login adds to the watch for its Enter (T-24787), judged where the key
+#: lands and where the submit goes, never by a look made before them: Enter goes to
+#: whatever holds the focus when the browser processes it, and a page's timer, late by
+#: tens of milliseconds, fired between the last check and the key (9 of 50 runs).
+#:
+#: * ``keydown``: a trusted Enter that is not addressed to ``field``, or arrives while
+#:   ``field`` is not the focused element of its tree, is cancelled and counted.
+#: * ``keypress`` (it is what presses a button): a trusted Enter whose target is outside
+#:   the form that owns ``field`` is cancelled, NOT counted: the ``keydown`` before it
+#:   passed, and a page whose own handler moved the focus harmlessly (to its own submit
+#:   button, or away after it posted) is an honest page. A key that reaches a button of
+#:   that form is the ``submit`` listener's.
+#: * ``submit`` (any, trusted or not, while armed): resolves where it goes
+#:   (``destination`` of the event's submitter) and cancels and counts it unless it is
+#:   the form that owned ``field`` when the watch was armed AND goes where the login
+#:   checked (``__CHECKED__``: a URL, or ``null`` for a field in no form). So a page
+#:   that changes the form's ``action``, the default button's ``formaction``, or the
+#:   form the field belongs to after the check, or prepends a button that posts
+#:   elsewhere, is caught at the submit itself, whichever key or click raised it.
+#:
+#: **Not seen:** ``form.submit()`` called by page script fires no ``submit`` event: that
+#: is the page's own script, which can read the typed text anyway.
+_ENTER_GUARD_JS = (
+    _DESTINATION_JS
+    + """
+const checked = __CHECKED__;
+const formOf = (node) => {
+    for (const kind of [HTMLButtonElement, HTMLInputElement]) {
+        try { return native(kind, 'form').call(node); }
+        catch (error) { /* the other kind */ }
+    }
+    return null;
+};
+const owner = formOf(field);
+const within = (at) => owner !== null && (at === field
+    || native(Node, 'contains').call(owner, at) || formOf(at) === owner);
+const cancel = (e) => {
+    native(Event, 'preventDefault').call(e);
+    native(Event, 'stopImmediatePropagation').call(e);
+};
+const guard = (e) => {
+    if (!e.isTrusted || native(KeyboardEvent, 'key').call(e) !== 'Enter') return;
+    const path = native(Event, 'composedPath').call(e);
+    const at = path.length ? path[0] : native(Event, 'target').call(e);
+    if (e.type === 'keypress') {
+        if (!within(at)) cancel(e);
+        return;
+    }"""
+    + element_focus.HELD_JS
+    + """
+    if (held && landed(at)) return;
+    watch.blocked += 1;
+    cancel(e);
+};
+const submitted = (e) => {
+    const form = native(Event, 'target').call(e);
+    let goes = null;
+    try { goes = destination(form, native(SubmitEvent, 'submitter').call(e)); }
+    catch (error) { goes = null; }
+    if (form === owner && goes === checked) return;
+    watch.blocked += 1;
+    cancel(e);
+};
+['keydown', 'keypress'].forEach((kind) => heard.push([kind, guard]));
+heard.push(['submit', submitted]);"""
+)
 
 #: ``(field) => answer``, sent to the field's own world: the shared library, then ask.
 _SCRIPT = "(field) => {" + login_form.LIB_JS + _ACTION_JS + "return form(field); }"
@@ -183,15 +265,28 @@ async def focus(field: Element | login_form.RemoteField) -> None:
         raise FormActionUnreadableError from error
 
 
+def enter_script(action: str | None) -> str:
+    """The watch of :data:`element_focus.ARM_JS` with the Enter guard
+    (:data:`_ENTER_GUARD_JS`), for a form the login checked to send to ``action`` (an
+    absolute URL, ``None`` for a field in no form): the destination is the one the login
+    read, not one read when the guard is armed."""
+    return element_focus.armed(
+        _ENTER_GUARD_JS.replace("__CHECKED__", json.dumps(action))
+    )
+
+
 async def watch(
-    field: Element | login_form.RemoteField, *, enter: bool = False
+    field: Element | login_form.RemoteField,
+    *,
+    enter: bool = False,
+    action: str | None = None,
 ) -> None:
     """Arm the key watch (:data:`element_focus.ARM_JS`) in ``field``'s own world, before
-    the first key; ``enter`` arms it with the Enter guard
-    (:data:`element_focus.ARM_ENTER_JS`: a trusted Enter that lands anywhere but on
-    ``field`` is cancelled, and :func:`unwatch` says how many were). Raises
-    :class:`FormActionUnreadableError` as a read does."""
-    script = element_focus.ARM_ENTER_JS if enter else element_focus.ARM_JS
+    the first key. ``enter`` arms it with the Enter guard (:func:`enter_script`):
+    ``action`` is where the login checked the form to send, and :func:`unwatch` says how
+    many keys and submits the guard cancelled. Raises :class:`FormActionUnreadableError`
+    as a read does."""
+    script = enter_script(action) if enter else element_focus.ARM_JS
     if await _ask(field, script) is not True:
         raise FormActionUnreadableError
 

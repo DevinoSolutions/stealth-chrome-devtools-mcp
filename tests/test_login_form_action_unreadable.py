@@ -214,7 +214,7 @@ def _focus_world(monkeypatch, *, events=None):
     async def focus(field):
         events.append("focus")
 
-    async def watch(field, *, enter=False):
+    async def watch(field, *, enter=False, action=None):
         assert enter, "before Enter the watch carries the Enter guard (T-24787)"
         events.append("watch")
 
@@ -402,7 +402,7 @@ def _remote(monkeypatch, *, focused):
         sent.append((tab, session))
 
     async def apply(self, script):
-        if script == element_focus.ARM_ENTER_JS:
+        if element_focus.WATCH_KEY in script:  # the arming script of the Enter guard
             return True
         return {"action": "https://login.example/go", "focused": focused}
 
