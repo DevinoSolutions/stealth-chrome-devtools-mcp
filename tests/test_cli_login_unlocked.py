@@ -496,8 +496,14 @@ def test_the_dim_note_is_dim_on_a_terminal(term, fleet, monkeypatch):
     import sys
 
     from stealth_chrome_devtools_mcp import cli_style
+    from stealth_chrome_devtools_mcp.settings import get_settings
 
     unlocked_vault()
+    # cli_style.enabled() reads NO_COLOR and TERM through Settings; own both, so the
+    # shell this runs in (PowerShell background shells set NO_COLOR) cannot decide.
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    get_settings.cache_clear()
     monkeypatch.setattr(cli_style, "_terminal_ready", lambda _stream: True)
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
     assert add(term) == 0
