@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import contextlib
 
+import pytest
+
 from stealth_chrome_devtools_mcp.embedded import (
     login_seal,
+    login_trace,
     secret_registry,
     vault_crypto,
     vault_store,
 )
+from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 PASSPHRASE = "correct horse"
 LOOPBACK_ENV = "STEALTH_MCP_VAULT_ALLOW_HTTP_LOOPBACK"
@@ -247,3 +251,18 @@ def fake_fleet(monkeypatch, backends):
     monkeypatch.setattr(cli_login, "_census", census)
     monkeypatch.setattr(cli_login, "_ask_one", ask_one)
     return sent
+
+
+async def refusal(attempt):
+    """The ``ToolError`` a login attempt (an awaitable) raised. A login that RETURNED did
+    not refuse, and the failure says how it ended: its outcome, detail and trace, which
+    are scrubbed of the secret and the username already (T-25800)."""
+    try:
+        result = await attempt
+    except ToolError as error:
+        return error
+    trace = login_trace.compact(result.get("trace") or [])
+    pytest.fail(
+        f"the sealed login did not refuse: it returned {result['outcome']}: "
+        f"{result['detail']} [trace: {trace}]"
+    )
