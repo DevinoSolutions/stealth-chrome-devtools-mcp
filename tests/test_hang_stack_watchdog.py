@@ -2,13 +2,21 @@
 
 import io
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 
+import yaml
+
 import hang_stack_watchdog
+
+ROOT = Path(__file__).resolve().parent.parent
+GATE = ROOT / ".github" / "workflows" / "release-gate.yml"
+sys.path.insert(0, str(ROOT / "tools"))
+import flake_sweep  # noqa: E402  PERMANENT(tools/ is not an importable package; the sys.path line above must run first)
 
 
 def _the_sleeping_function(seconds):
@@ -44,8 +52,27 @@ def test_a_fast_test_prints_nothing_and_leaves_no_timer_thread():
     assert timers() == before
 
 
-def test_the_default_threshold_stays_below_the_c_level_fallback():
-    assert hang_stack_watchdog.SECONDS == 240  # workflow faulthandler_timeout is 300
+def _timeouts(command):
+    """(--timeout, faulthandler_timeout) of one pytest command line."""
+    timeout = re.search(r"--timeout[= ](\d+)", command)
+    fault = re.search(r"faulthandler_timeout=(\d+)", command)
+    assert timeout and fault, command
+    return int(timeout[1]), int(fault[1])
+
+
+def test_every_c_level_dump_sits_above_the_python_dump_and_its_own_pytest_timeout():
+    doc = yaml.safe_load(GATE.read_text(encoding="utf-8"))
+    commands = [
+        step["run"]
+        for job in doc["jobs"].values()
+        for step in job.get("steps", [])
+        if "faulthandler_timeout" in step.get("run", "")
+    ]
+    assert len(commands) == 3, commands  # integration, unit, coverage
+    sweep = " ".join(flake_sweep.pytest_argv("f.py", "m", Path("j.xml"), 300))
+    for timeout, fault in [_timeouts(c) for c in [*commands, sweep]]:
+        assert fault > hang_stack_watchdog.SECONDS
+        assert fault > timeout
 
 
 _SLOW_TEST = """\
