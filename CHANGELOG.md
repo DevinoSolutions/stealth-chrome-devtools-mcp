@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### The readiness wait no longer starts a proof on the last few milliseconds of its deadline, which named a connection the listener reset "too slow to prove itself" (T-26229)
+
+- **Defect.** `backend_probe.await_ready` gave each poll `min(10 s, time left)` as the proof's whole budget. The poll that began just before the deadline could get a few milliseconds, less than a loopback exchange takes on a loaded machine, so it timed out whatever the listener was; `backend_trust.vouch` recorded "answered too slowly to prove itself (the proof did not finish in 0.0118611 s)" in place of the dropped connection the earlier polls had seen (`_refuse` clears `_dropped`), and the wait ended logging that. Seen as a flake of `test_the_proxy_keeps_a_queued_call_waiting_when_the_listener_resets` on Windows CI and in a pre-push lane on 2026-12-08 (inferred, not reproduced under load: the 0.0118611 s of the CI message is exactly what the poll cadence leaves when each attempt takes about 34 ms, which the new pin uses).
+- **Changed.** A poll after the first is not started with less than `_POLL_MIN_ATTEMPT_SECONDS` (0.25 s) left; the wait ends there with what it had seen. The first poll always runs, with the whole of a short deadline.
+- **Pinned** in `tests/test_squatter_verdict.py` (a clock and sleeps the test owns, no load needed): two budgets fail without the change (one at 0.0118611 s), the short-deadline guard passes either way.
+
 ### A login tab the seal kept is dropped when Chrome closes it, instead of staying sealed until the backend restarts (T-25399)
 
 - **Defect.** A tab the backend could not close (a login cancelled while its tab was being armed, whose stray Chrome had not closed after three tries; a login's tab that stayed open; a popup whose close failed) is kept sealed in `login_seal._unclosed`. The only remover was a popup's own close check, so such an entry outlived its tab: `any_sealing()` stayed true, every tool call paid `bind_partial` and `refuse_if_sealed`, and a tab Chrome never closed stayed hidden for the life of the backend.

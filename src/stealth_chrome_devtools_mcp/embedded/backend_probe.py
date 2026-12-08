@@ -162,6 +162,13 @@ _POLL_START_SECONDS = 0.1
 _POLL_MAX_SECONDS = 1.0
 #: The per-attempt transport budget inside the polling loop.
 _POLL_ATTEMPT_SECONDS = 10.0
+#: The least an attempt after the first is started with (T-26229). The proof is bounded
+#: to the attempt's budget in all (``backend_token._bounded``), and a few milliseconds
+#: is less than a loopback exchange takes on a loaded machine: an attempt started on the
+#: last sliver of the deadline timed out on any listener, and that timeout wrote "too
+#: slowly to prove itself" over what the earlier attempts had seen (a connection the
+#: listener reset), then ended the wait on it. A sliver is not an attempt.
+_POLL_MIN_ATTEMPT_SECONDS = 0.25
 #: How long a listener that will not prove itself is waited on before the wait gives
 #: up on it (T-23694): a cold start races its own registry record, a replaced
 #: backend its old one, and neither is a stranger.
@@ -517,10 +524,14 @@ async def await_ready(
     deadline = time.monotonic() + deadline_seconds
     interval = _POLL_START_SECONDS
     refused_since: float | None = None
+    attempted = False
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(_POLL_ATTEMPT_SECONDS), trust_env=False
     ) as client:
         while (left := deadline - time.monotonic()) > 0:
+            if attempted and left < _POLL_MIN_ATTEMPT_SECONDS:
+                break  # too little left for a proof to finish: what was seen stands
+            attempted = True
             refused = False
             attempt = min(_POLL_ATTEMPT_SECONDS, left)  # never past the deadline
             try:

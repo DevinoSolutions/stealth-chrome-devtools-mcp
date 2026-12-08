@@ -473,3 +473,81 @@ def test_the_proxy_keeps_a_queued_call_waiting_when_the_listener_resets(
     assert not [e for e in errors if "could not be shown" in e], errors
     assert seat.tokens == []
     assert "dropped the connection" in (backend_trust.seen_for(seat.url) or "")
+
+
+# ------------------------------------- the last sliver of the wait is not an attempt
+
+
+def _wait_on_a_clock_that_only_the_wait_moves(
+    monkeypatch, deadline: float, cost: float
+) -> tuple[bool, list[float]]:
+    """``await_ready(deadline)`` over a listener whose every proof is dropped without
+    an answer and costs ``cost`` s: the clock, the sleeps and the proof budget it is
+    given are all the test's, so what the wait does with the end of its deadline does
+    not depend on how loaded the machine is. Returns the verdict and each proof's
+    budget."""
+    import anyio
+
+    now = [0.0]
+
+    class _Clock:
+        @staticmethod
+        def monotonic() -> float:
+            return now[0]
+
+    async def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    budgets: list[float] = []
+
+    async def dropped(_url, _who=None, budget_seconds=bt.PROOF_SECONDS):
+        import httpx
+
+        budgets.append(budget_seconds)
+        now[0] += cost
+        raise httpx.ReadError("dropped without an answer")
+
+    monkeypatch.setattr(backend_probe, "time", _Clock)
+    monkeypatch.setattr(anyio, "sleep", sleep)
+    monkeypatch.setattr(backend_trust, "avouch", dropped)
+    ready = asyncio.run(backend_probe.await_ready("http://127.0.0.1:1/mcp/", deadline))
+    return ready, budgets
+
+
+@pytest.mark.parametrize(
+    "cost",
+    [
+        0.03,
+        # each attempt costing this much leaves the last one 0.0118611 s of the
+        # deadline, the budget in the CI failure of 2026-12-08: a proof that cannot
+        # finish, timing out as "answered too slowly" over the drop it had seen
+        (0.18125 - 0.0118611) / 5,
+    ],
+)
+def test_no_proof_is_started_with_a_sliver_of_the_deadline_to_finish_in(
+    monkeypatch, cost
+):
+    """T-26229: ``await_ready`` gave every attempt ``min(10 s, what is left)``, so the
+    attempt that happened to start just before the deadline got a few milliseconds, less
+    than a loopback exchange takes on a loaded machine. It then timed out on a listener
+    that had only been dropping the connection, ``vouch`` recorded "answered too slowly
+    to prove itself (the proof did not finish in 0.0118611 s)" in place of the drop
+    (``seen_for``), and the wait ended naming that."""
+    ready, budgets = _wait_on_a_clock_that_only_the_wait_moves(
+        monkeypatch, deadline=1.5, cost=cost
+    )
+    assert ready is False
+    assert len(budgets) > 3, budgets  # it polled; it did not give up at once
+    # no attempt after the first starts with less than a proof can be expected to take
+    assert min(budgets) >= 0.1, budgets
+
+
+def test_a_deadline_shorter_than_one_attempt_still_gets_its_one_attempt(monkeypatch):
+    """The floor is for the attempts after the first: a caller that asks for a short wait
+    gets the proof it asked for, with the whole of its budget (nothing about a short
+    ``patience`` changes)."""
+    ready, budgets = _wait_on_a_clock_that_only_the_wait_moves(
+        monkeypatch, deadline=0.05, cost=0.0
+    )
+    assert ready is False
+    assert budgets == [0.05]
