@@ -69,6 +69,17 @@ handler moves the focus and leaves it there costs at most ONE key's text elsewhe
 and then the call stops and says so (a page that hides the events from the watch is the
 limit named below).
 
+A field that does not hold the focus there is not refused at once (T-25326): a page that
+blurs it on ``input`` and focuses it again from a timer has the focus back a few
+milliseconds after the key, and ``delay_ms=0`` asks before the timer ran. So the field
+gets :data:`element_focus.RETURN_SECONDS` to have it back
+(:func:`element_focus.returns`, reads only: no key and no ``DOM.focus`` while it
+waits, and only THIS node getting the focus ends it). A key whose text the watch saw
+arrive at another element is refused
+without waiting, and a field that is not given the focus back is refused after the bound
+with the sentence it always had, so a page that takes the focus for good costs a call
+at most that bound, once. A field that holds the focus costs no wait at all.
+
 A key's text goes to whatever holds the focus AFTER ``keydown``, and the next check
 cannot see a focus that was moved away and given back in between (on ``keyup``, on
 ``input``, from a microtask): so the typing also arms a watch before the first key
@@ -552,12 +563,21 @@ class Entry:
         when the watch saw the key's text arrive in it and nowhere else: the page moved
         the focus AFTER delivering the text (the one-digit-per-box code input, which
         focuses the next box when this one is full). Before another key the same focus
-        is a refusal, as the next key would go to what holds it."""
+        is a refusal, as the next key would go to what holds it.
+
+        Before it is a refusal, a field the page took the focus from gets
+        :data:`element_focus.RETURN_SECONDS` to have it back (T-25326: a page that blurs
+        on ``input`` and focuses the field again from a timer). Nothing is sent while
+        it waits, a page that gave the focus to something else and keeps it there is
+        refused after the bound as before, and a key whose text reached another element
+        is refused at once, whoever holds the focus."""
         reading = await element_focus.read(element)
         if not reading.held:
             if last and reading.inside and not reading.outside:
                 return
-            raise NotHeldError("another element holds the page's focus")
+            if reading.outside or not await element_focus.returns(element):
+                raise NotHeldError("another element holds the page's focus")
+            reading = await element_focus.read(element)
         if reading.outside:
             raise self.elsewhere()
 
