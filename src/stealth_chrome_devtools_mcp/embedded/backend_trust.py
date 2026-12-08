@@ -467,7 +467,9 @@ def vouch(
         import httpx
 
         if isinstance(exc, httpx.TimeoutException):
-            if cut_short and key in _dropped:
+            with _lock:
+                seen_a_drop = key in _dropped
+            if cut_short and seen_a_drop:
                 # T-26229: a budget the caller's own deadline cut short that a proof
                 # could not finish in is no better evidence than the drop this listener
                 # was already seen making, and "too slowly" would replace it and be
