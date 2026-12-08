@@ -22,12 +22,19 @@ from stealth_chrome_devtools_mcp.embedded.proxy_utils import (
 CLOSE_BUDGET_SECONDS = 2.0
 #: How long any ONE read of a request (from the client or from the upstream proxy)
 #: may wait before the forwarder answers for it: the HTTP path's 504, the SOCKS5
-#: path's failure reply.
+#: path's failure reply (the upstream's answer to a SOCKS5 CONNECT excepted, below).
 REQUEST_TIMEOUT_SECONDS = 5.0
 #: How long opening the connection to the upstream proxy may take.
 UPSTREAM_CONNECT_TIMEOUT_SECONDS = 30.0
+#: How long a SOCKS5 upstream may take to answer the CONNECT request. It answers only
+#: after it has reached the site, so this is the proxy's own dial, not a read. Kept
+#: apart from `UPSTREAM_CONNECT_TIMEOUT_SECONDS` (OUR dial of the proxy): two waits
+#: that can be tuned apart. The HTTP path's wait for the same answer is
+#: `REQUEST_TIMEOUT_SECONDS`, unchanged here.
+UPSTREAM_TUNNEL_TIMEOUT_SECONDS = 30.0
 _HTTP_REQUEST_LINE_MIN_PARTS = 3
 _MAX_PORT = 65535
+_SOCKS5_AUTH_NONE = 0
 _SOCKS5_AUTH_USERNAME_PASSWORD = 2
 #: RFC 1928: the upstream's METHOD answer "none of the methods you offered".
 _SOCKS5_NO_ACCEPTABLE_METHOD = 0xFF
@@ -161,6 +168,9 @@ class AuthenticatedProxyForwarder:
         self.server: asyncio.AbstractServer | None = None
         #: The connection handlers still running: `close` ends them (see there).
         self._handlers: set[asyncio.Task] = set()
+        #: Set by `close`: a connection accepted before it whose handler only starts
+        #: afterwards is not served (it is in no snapshot of `_handlers`).
+        self._closing = False
         self.ssl_context = ssl_context
         self.scheme = parsed.scheme
         self.use_ssl = parsed.scheme == "https"
@@ -187,6 +197,7 @@ class AuthenticatedProxyForwarder:
         if self.server is not None:
             return
 
+        self._closing = False
         self.server = await asyncio.start_server(
             self.handle_request,
             host=self.host,
@@ -206,6 +217,7 @@ class AuthenticatedProxyForwarder:
             return
 
         server, self.server = self.server, None
+        self._closing = True
         server.close()
         # Python 3.12.1+: `wait_closed` waits for every connection, and Chrome's
         # CONNECT tunnels outlive a close that was cancelled before the browser
@@ -250,6 +262,9 @@ class AuthenticatedProxyForwarder:
             reader (asyncio.StreamReader): Local client reader.
             writer (asyncio.StreamWriter): Local client writer.
         """
+        if self._closing:
+            await self._close_writer(writer)
+            return
         if (task := asyncio.current_task()) is not None:
             self._handlers.add(task)
             task.add_done_callback(self._handlers.discard)
@@ -412,9 +427,7 @@ class AuthenticatedProxyForwarder:
                     task.cancel()
             if pipe_tasks:
                 await asyncio.gather(*pipe_tasks, return_exceptions=True)
-            if remote_writer is not None:
-                await self._close_writer(remote_writer)
-            await self._close_writer(writer)
+            await self._close_writer(remote_writer, writer)
 
     async def _handle_socks_request(
         self,
@@ -424,12 +437,13 @@ class AuthenticatedProxyForwarder:
         """
         Forward a SOCKS5 tunnel through an authenticated upstream SOCKS proxy.
 
-        Every wait is bounded (`REQUEST_TIMEOUT_SECONDS` per read,
-        `UPSTREAM_CONNECT_TIMEOUT_SECONDS` to connect), as the HTTP path's are. Once
-        the client has its method reply, a bound that runs out or an upstream that
-        accepts none of our methods is answered with `_SOCKS5_FAILURE_REPLY`; before
-        it SOCKS5 has nothing to say, so the connection just ends (the stage is in
-        the log either way).
+        Every wait is bounded: `REQUEST_TIMEOUT_SECONDS` per read, as the HTTP path's
+        are, `UPSTREAM_CONNECT_TIMEOUT_SECONDS` to dial the proxy and
+        `UPSTREAM_TUNNEL_TIMEOUT_SECONDS` for its answer to the CONNECT. Once the
+        client has its request in, an upstream that times out, refuses, hangs up or
+        answers off-protocol is answered with `_SOCKS5_FAILURE_REPLY`. When the
+        client itself is the one that is silent there is nothing to answer, and the
+        connection just ends. The stage is in the log either way.
 
         Args:
             reader (asyncio.StreamReader): Local client reader.
@@ -437,30 +451,31 @@ class AuthenticatedProxyForwarder:
         """
         remote_writer: asyncio.StreamWriter | None = None
         try:
-            version, num_methods = unpack(
-                "!BB", await self._socks_read(reader, 2, "greeting from the client")
-            )
-            await self._socks_read(reader, num_methods, "methods from the client")
-            writer.write(pack("!BB", version, 0))
-            await writer.drain()
+            try:
+                version, num_methods = unpack(
+                    "!BB", await self._socks_read(reader, 2, "greeting from the client")
+                )
+                await self._socks_read(reader, num_methods, "methods from the client")
+                writer.write(pack("!BB", version, 0))
+                await writer.drain()
+                request = await self._socks_read_request(reader)
+            except TimeoutError as error:
+                self._log_socks_failure(error)
+                return
 
             try:
-                request = await self._socks_read_request(reader)
-                async with asyncio.timeout(UPSTREAM_CONNECT_TIMEOUT_SECONDS):
-                    remote_reader, remote_writer = await asyncio.open_connection(
-                        host=self.fw_host,
-                        port=self.fw_port,
-                    )
+                remote_reader, remote_writer = await self._socks_open_upstream()
                 reply = await self._socks_upstream_exchange(
                     remote_reader, remote_writer, request
                 )
-            except (TimeoutError, _SocksUpstreamRefusalError) as error:
-                debug_logger.log_error(
-                    "proxy_forwarder",
-                    "socks_failure_reply",
-                    error,
-                    {"scheme": self.scheme},
-                )
+            except (
+                TimeoutError,
+                _SocksUpstreamRefusalError,
+                OSError,
+                asyncio.IncompleteReadError,
+                ValueError,
+            ) as error:
+                self._log_socks_failure(error)
                 writer.write(_SOCKS5_FAILURE_REPLY)
                 await writer.drain()
                 return
@@ -476,37 +491,71 @@ class AuthenticatedProxyForwarder:
                 self.pipe(reader, remote_writer, event),
             )
         finally:
-            if remote_writer is not None:
-                await self._close_writer(remote_writer)
-            await self._close_writer(writer)
+            await self._close_writer(remote_writer, writer)
 
-    @staticmethod
-    async def _socks_read(stream: asyncio.StreamReader, size: int, what: str) -> bytes:
-        """Read exactly `size` bytes within `REQUEST_TIMEOUT_SECONDS`, or raise a
-        `TimeoutError` that names what was being waited for."""
+    def _log_socks_failure(self, error: Exception) -> None:
+        """A timeout is a normal condition (a slow site, an idle socket): a warning,
+        as the HTTP path's 504 is not an error. Anything else that ends the
+        handshake is an error."""
+        context = {"scheme": self.scheme}
+        if isinstance(error, TimeoutError):
+            debug_logger.log_warning(
+                "proxy_forwarder", "socks_timeout", str(error), context, error=error
+            )
+        else:
+            debug_logger.log_error("proxy_forwarder", "socks_failure", error, context)
+
+    async def _socks_open_upstream(
+        self,
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Dial the upstream proxy within `UPSTREAM_CONNECT_TIMEOUT_SECONDS`."""
         try:
-            async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
-                return await stream.readexactly(size)
+            async with asyncio.timeout(UPSTREAM_CONNECT_TIMEOUT_SECONDS):
+                return await asyncio.open_connection(
+                    host=self.fw_host, port=self.fw_port
+                )
         except TimeoutError as error:
             raise TimeoutError(
-                f"SOCKS5 {what}: nothing within {REQUEST_TIMEOUT_SECONDS:g}s"
+                "SOCKS5 connect to upstream: nothing within "
+                f"{UPSTREAM_CONNECT_TIMEOUT_SECONDS:g}s"
             ) from error
+
+    @staticmethod
+    async def _socks_read(
+        stream: asyncio.StreamReader,
+        size: int,
+        what: str,
+        bound: float | None = None,
+    ) -> bytes:
+        """Read exactly `size` bytes within `bound` seconds (default
+        `REQUEST_TIMEOUT_SECONDS`), or raise a `TimeoutError` that names what was
+        being waited for."""
+        limit = REQUEST_TIMEOUT_SECONDS if bound is None else bound
+        try:
+            async with asyncio.timeout(limit):
+                return await stream.readexactly(size)
+        except TimeoutError as error:
+            raise TimeoutError(f"SOCKS5 {what}: nothing within {limit:g}s") from error
 
     @classmethod
     async def _socks_read_address(
-        cls, stream: asyncio.StreamReader, atyp: int, what: str
+        cls,
+        stream: asyncio.StreamReader,
+        atyp: int,
+        what: str,
+        bound: float | None = None,
     ) -> bytes:
         """Read the ADDR and PORT that follow an ATYP, as they arrived."""
         if atyp == _SOCKS5_ATYP_IPV4:
-            address = await cls._socks_read(stream, 4, what)
+            address = await cls._socks_read(stream, 4, what, bound)
         elif atyp == _SOCKS5_ATYP_IPV6:
-            address = await cls._socks_read(stream, 16, what)
+            address = await cls._socks_read(stream, 16, what, bound)
         elif atyp == _SOCKS5_ATYP_DNS:
-            length = await cls._socks_read(stream, 1, what)
-            address = length + await cls._socks_read(stream, length[0], what)
+            length = await cls._socks_read(stream, 1, what, bound)
+            address = length + await cls._socks_read(stream, length[0], what, bound)
         else:
             raise ValueError(f"Unsupported SOCKS address type: {atyp}")
-        return address + await cls._socks_read(stream, 2, what)
+        return address + await cls._socks_read(stream, 2, what, bound)
 
     @classmethod
     async def _socks_read_request(cls, reader: asyncio.StreamReader) -> bytes:
@@ -524,16 +573,20 @@ class AuthenticatedProxyForwarder:
         """Greet the upstream, authenticate, send `request`, and return the
         upstream's whole answer to it (to be handed to the client as it came)."""
         read = self._socks_read
-        remote_writer.write(pack("!BBB", request[0], 1, 2))
+        remote_writer.write(pack("!BBB", request[0], 1, _SOCKS5_AUTH_USERNAME_PASSWORD))
         await remote_writer.drain()
-        _, auth_method = unpack("!BB", await read(remote_reader, 2, "greeting reply"))
-        if auth_method == _SOCKS5_NO_ACCEPTABLE_METHOD:
+        _, method = unpack("!BB", await read(remote_reader, 2, "greeting reply"))
+        if method == _SOCKS5_NO_ACCEPTABLE_METHOD:
             raise _SocksUpstreamRefusalError(
                 "SOCKS upstream accepts none of the methods offered "
                 "(username/password): no acceptable method"
             )
+        if method not in {_SOCKS5_AUTH_NONE, _SOCKS5_AUTH_USERNAME_PASSWORD}:
+            raise _SocksUpstreamRefusalError(
+                f"SOCKS upstream chose method {method:#04x}, which was not offered"
+            )
 
-        if auth_method == _SOCKS5_AUTH_USERNAME_PASSWORD:
+        if method == _SOCKS5_AUTH_USERNAME_PASSWORD:
             # RFC 1929: version, then each length (in BYTES, 1-255: the
             # constructor refused anything else) in front of its field.
             username = self.username.encode()
@@ -546,13 +599,17 @@ class AuthenticatedProxyForwarder:
                 "!BB", await read(remote_reader, 2, "authentication reply")
             )
             if auth_result != 0:
-                raise ValueError(f"SOCKS upstream authentication failed: {auth_result}")
+                raise _SocksUpstreamRefusalError(
+                    f"SOCKS upstream authentication failed: {auth_result}"
+                )
 
         remote_writer.write(request)
         await remote_writer.drain()
-        what = "connect reply"
-        head = await read(remote_reader, 4, what)
-        return head + await self._socks_read_address(remote_reader, head[3], what)
+        what, limit = "connect reply", UPSTREAM_TUNNEL_TIMEOUT_SECONDS
+        head = await read(remote_reader, 4, what, limit)
+        return head + await self._socks_read_address(
+            remote_reader, head[3], what, limit
+        )
 
     @staticmethod
     async def pipe(
@@ -600,15 +657,19 @@ class AuthenticatedProxyForwarder:
         await AuthenticatedProxyForwarder._close_writer(writer)
 
     @staticmethod
-    async def _close_writer(writer: asyncio.StreamWriter) -> None:
+    async def _close_writer(*writers: asyncio.StreamWriter | None) -> None:
         """
-        Close a stream writer if it is still open.
+        Close stream writers that are still open: every one is closed FIRST, then
+        each is waited for, so a wait that is cancelled (the close budget ran out)
+        cannot leave a later writer, the client's, open.
 
         Args:
-            writer (asyncio.StreamWriter): Stream writer to close.
+            *writers (asyncio.StreamWriter | None): Stream writers to close; None
+                is skipped.
         """
-        if writer.is_closing():
-            return
-        writer.close()
-        with contextlib.suppress(OSError, ConnectionError, BrokenPipeError):
-            await writer.wait_closed()
+        closing = [w for w in writers if w is not None and not w.is_closing()]
+        for writer in closing:
+            writer.close()
+        for writer in closing:
+            with contextlib.suppress(OSError, ConnectionError, BrokenPipeError):
+                await writer.wait_closed()
