@@ -18,6 +18,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     browser_pid_registry,
     browser_reattach,
     clone_trash,
+    login_seal,
     pid_alive,
     reap_guard,
     serve_startup,
@@ -792,20 +793,25 @@ class ProcessCleanup:
                 self._save_tracked_pids()
         return success
 
+    def browser_gone(self, instance_id: str) -> bool:
+        """No record of the browser, or no live pid of it and none on its profile."""
+        metadata = self.browser_processes.get(instance_id) or {}
+        pid = metadata.get("pid")
+        if isinstance(pid, int) and pid_alive.listed(pid):
+            return False
+        return not self._get_browser_pids_for_profile(metadata.get("user_data_dir"))
+
     def finalize_browser_process(self, instance_id: str) -> bool:
         """Finalize tracked metadata after a browser was stopped elsewhere.
 
-        Returns True if the tracked process was fully finalized.
+        Returns True if the tracked process was fully finalized. With no process of
+        it left, the login tabs kept sealed in it are dropped (T-25399).
         """
+        if not self.browser_gone(instance_id):
+            return False
+        login_seal.release_instance(instance_id)
         metadata = self.browser_processes.get(instance_id)
         if metadata is None:
-            return False
-
-        pid = metadata.get("pid")
-        profile_pids = self._get_browser_pids_for_profile(metadata.get("user_data_dir"))
-        if profile_pids:
-            return False
-        if isinstance(pid, int) and pid_alive.listed(pid):
             return False
 
         active_profile_dirs = self._get_active_browser_profile_dirs()
