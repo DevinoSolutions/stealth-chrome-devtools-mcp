@@ -165,7 +165,7 @@ class FakeSocks5Upstream(_LoopbackUpstream):
     anything else refuses). What it received is kept as raw bytes, with the lengths the
     client declared, so a length that disagrees with the bytes is visible.
 
-    Three more ways to misbehave, each a thing a real upstream does:
+    More ways to misbehave, each a thing a real upstream does:
 
     * ``method`` is the METHOD byte it answers the greeting with (2 is username/password;
       ``NO_ACCEPTABLE_METHOD`` is "none of those"). After that answer it reads whatever the
@@ -174,7 +174,11 @@ class FakeSocks5Upstream(_LoopbackUpstream):
     * ``silent_at`` is one of ``SILENT_STAGES``: it reads what the client sent up to that
       stage and then answers NOTHING, and keeps the connection open (a proxy that has hung,
       not one that has closed) until the listener stops;
-    * ``connect_status`` is the REP byte of its answer to the CONNECT request.
+    * ``hang_up`` makes ``silent_at`` close the connection instead of holding it open;
+    * ``connect_status`` is the REP byte of its answer to the CONNECT request, and
+      ``connect_tail`` the ATYP, BND.ADDR and BND.PORT that follow it (IPv4 by default;
+      a domain or an IPv6 address are the other two ATYPs a real proxy answers with);
+      ``after_reply`` is what it sends in the same write right behind that answer.
 
     ``received`` is every byte the client sent on the connection, in order.
     """
@@ -185,14 +189,20 @@ class FakeSocks5Upstream(_LoopbackUpstream):
         *,
         method: int = 2,
         silent_at: str | None = None,
+        hang_up: bool = False,
         connect_status: int = 0,
+        connect_tail: bytes = b"\x01" + bytes(6),
+        after_reply: bytes = b"",
     ) -> None:
         super().__init__()
         assert silent_at is None or silent_at in SILENT_STAGES, silent_at
         self.auth_status = auth_status
         self.method = method
         self.silent_at = silent_at
+        self.hang_up = hang_up
         self.connect_status = connect_status
+        self.connect_tail = connect_tail
+        self.after_reply = after_reply
         self.received = bytearray()
         self.auth_version: int | None = None
         self.declared_username_length: int | None = None
@@ -207,9 +217,11 @@ class FakeSocks5Upstream(_LoopbackUpstream):
         return data
 
     def _hang(self) -> None:
-        """Say nothing, keep the connection open, until the listener stops."""
+        """Say nothing, and keep the connection open (or, with ``hang_up``, close it)
+        until the listener stops."""
         self._served.set()
-        self._stop.wait(_SERVE_SECONDS)
+        if not self.hang_up:
+            self._stop.wait(_SERVE_SECONDS)
 
     def _read_until_closed(self, conn: socket.socket) -> None:
         try:
@@ -224,29 +236,38 @@ class FakeSocks5Upstream(_LoopbackUpstream):
         if self.silent_at == "greeting":
             return self._hang()
         conn.sendall(bytes([5, self.method]))
-        if self.method == NO_ACCEPTABLE_METHOD:
+        if self.method == 2:
+            self._authenticate(conn)
+            if self.auth_status != 0 or self.silent_at == "auth":
+                return None
+        elif self.method != 0:
             return self._read_until_closed(conn)
-        self.auth_version, self.declared_username_length = self._take(conn, 2)
-        self.username = self._take(conn, self.declared_username_length)
-        self.declared_password_length = self._take(conn, 1)[0]
-        self.password = self._take(conn, self.declared_password_length)
-        if self.silent_at == "auth":
-            return self._hang()
         self._served.set()
-        conn.sendall(bytes([1, self.auth_status]))
-        if self.auth_status != 0:
-            return None
         _version, _command, _reserved, address_type = self._take(conn, 4)
         if address_type == 0x03:
             length = self._take(conn, 1)[0]
             host = self._take(conn, length).decode("ascii")
         else:
-            host = self._take(conn, 4).hex()
+            host = self._take(conn, 16 if address_type == 0x04 else 4).hex()
         port = int.from_bytes(self._take(conn, 2), "big")
         self.target = (host, port)
         if self.silent_at == "connect":
             return self._hang()
-        conn.sendall(bytes([5, self.connect_status, 0, 1]) + bytes(4) + bytes(2))
+        conn.sendall(
+            bytes([5, self.connect_status, 0]) + self.connect_tail + self.after_reply
+        )
         if self.connect_status == 0:
             self._echo(conn)
         return None
+
+    def _authenticate(self, conn: socket.socket) -> None:
+        """RFC 1929: read the credentials, then answer with ``auth_status``."""
+        self.auth_version, self.declared_username_length = self._take(conn, 2)
+        self.username = self._take(conn, self.declared_username_length)
+        self.declared_password_length = self._take(conn, 1)[0]
+        self.password = self._take(conn, self.declared_password_length)
+        if self.silent_at == "auth":
+            self._hang()
+            return
+        self._served.set()
+        conn.sendall(bytes([1, self.auth_status]))

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import socket
 import time
 
 import pytest
@@ -34,6 +35,9 @@ from stealth_chrome_devtools_mcp.embedded.proxy_forwarder import (
 )
 
 _SHORT = 0.3
+#: The connect reply's bound in the tests: longer than `_SHORT`, so a failure that comes
+#: after ~1 s was governed by it and not by the read bound.
+_TUNNEL = 1.0
 #: The most any test may wait on the forwarder, however the bound it checks is set.
 _BUDGET = 5.0
 #: RFC 1928 reply: version 5, REP 1 (general SOCKS server failure), RSV 0, ATYP IPv4,
@@ -45,9 +49,25 @@ _REQUEST = b"\x05\x01\x00\x03\x0cexample.test\x01\xbb"
 
 @pytest.fixture
 def short_waits(monkeypatch):
-    """Both constants the forwarder bounds its waits with, made short."""
+    """The three constants the forwarder bounds its waits with, made short."""
     monkeypatch.setattr(proxy_forwarder, "REQUEST_TIMEOUT_SECONDS", _SHORT)
     monkeypatch.setattr(proxy_forwarder, "UPSTREAM_CONNECT_TIMEOUT_SECONDS", _SHORT)
+    monkeypatch.setattr(proxy_forwarder, "UPSTREAM_TUNNEL_TIMEOUT_SECONDS", _TUNNEL)
+
+
+@pytest.fixture(autouse=True)
+def empty_logger():
+    """An empty debug ring and dedup table per test, and one left behind: the debug
+    logger is a process-wide singleton that drops a repeat of an error it has seen
+    (``test_cookie_handoff`` does the same)."""
+
+    def _reset() -> None:
+        debug_logger.clear_debug_view()
+        debug_logger._seen_errors.clear()  # noqa: SLF001  PERMANENT(the dedup table is what the test must empty)
+
+    _reset()
+    yield
+    _reset()
 
 
 @contextlib.asynccontextmanager
@@ -66,7 +86,7 @@ async def _client(
     forwarder: AuthenticatedProxyForwarder,
     *,
     greeting: bool = True,
-    request: bool = True,
+    request: bytes | None = _REQUEST,
 ) -> tuple[bytes, float]:
     """What Chrome does, up to the connect answer: the bytes the forwarder sent after
     its method reply (to the end of the connection), and how long that took."""
@@ -77,10 +97,26 @@ async def _client(
             if greeting:
                 writer.write(_GREETING)
                 assert await reader.readexactly(2) == b"\x05\x00"
-            if request:
-                writer.write(_REQUEST)
+            if request is not None:
+                writer.write(request)
             answer = await reader.read()
         return answer, time.monotonic() - started
+    finally:
+        writer.close()
+
+
+async def _answer_to(
+    forwarder: AuthenticatedProxyForwarder, request: bytes, size: int
+) -> bytes:
+    """Greet, send `request`, and read the first `size` bytes of what comes back
+    (a tunnel that is up stays open, so the answer cannot be read to its end)."""
+    reader, writer = await asyncio.open_connection(forwarder.host, forwarder.port)
+    try:
+        async with asyncio.timeout(_BUDGET):
+            writer.write(_GREETING)
+            assert await reader.readexactly(2) == b"\x05\x00"
+            writer.write(request)
+            return await reader.readexactly(size)
     finally:
         writer.close()
 
@@ -97,10 +133,14 @@ def _logged_errors() -> str:
     return str(debug_logger._errors)  # noqa: SLF001  PERMANENT(the debug logger's own memory is what the test reads)
 
 
+def _logged_warnings() -> str:
+    return str(debug_logger._warnings)  # noqa: SLF001  PERMANENT(the debug logger's own memory is what the test reads)
+
+
 # --- Every read is bounded, and the client is told ------------------------------------
 
 
-@pytest.mark.parametrize("stage", SILENT_STAGES)
+@pytest.mark.parametrize("stage", ["greeting", "auth"])
 @pytest.mark.asyncio
 async def test_socks5_a_silent_upstream_is_bounded_and_the_client_gets_a_failure_reply(
     short_waits, stage
@@ -110,12 +150,28 @@ async def test_socks5_a_silent_upstream_is_bounded_and_the_client_gets_a_failure
             answer, elapsed = await _client(forwarder)
         assert upstream.wait_served()
     assert answer == _FAILURE_REPLY
-    assert _SHORT - 0.05 <= elapsed < _BUDGET - 1, elapsed
+    # The read bound (0.3 s), not the connect-reply bound (1 s).
+    assert _SHORT - 0.05 <= elapsed < _TUNNEL - 0.1, elapsed
     # It had said what the stage before it called for, so the silence is the upstream's.
     assert (upstream.username, upstream.password) == (
         (b"user", b"pass") if stage != "greeting" else (b"", b"")
     )
-    assert (upstream.target is not None) == (stage == "connect")
+    assert upstream.target is None
+
+
+@pytest.mark.asyncio
+async def test_socks5_the_connect_reply_is_bounded_by_its_own_longer_constant(
+    short_waits,
+):
+    # The proxy answers the CONNECT only after it has reached the site, which is not
+    # a read the 5 s bound is about: it waits UPSTREAM_TUNNEL_TIMEOUT_SECONDS.
+    with FakeSocks5Upstream(silent_at="connect") as upstream:
+        async with _forwarding_to(upstream) as forwarder:
+            answer, elapsed = await _client(forwarder)
+        assert upstream.wait_served()
+    assert answer == _FAILURE_REPLY
+    assert _TUNNEL - 0.1 <= elapsed < _BUDGET - 1, elapsed
+    assert upstream.target == ("example.test", 443)  # the request had been sent
 
 
 @pytest.mark.asyncio
@@ -134,20 +190,25 @@ async def test_socks5_an_upstream_that_never_accepts_the_connection_is_bounded(
         async with _forwarding_to(upstream) as forwarder:
             answer, elapsed = await _client(forwarder)
     assert answer == _FAILURE_REPLY
-    assert _SHORT - 0.05 <= elapsed < _BUDGET - 1, elapsed
+    assert _SHORT - 0.05 <= elapsed < _TUNNEL - 0.1, elapsed
     assert upstream.connections == 0
+    # A timeout is a warning, and it names the step (T-24790 review).
+    assert "SOCKS5 connect to upstream: nothing within" in _logged_warnings()
+    assert "connect to upstream" not in _logged_errors()
 
 
 @pytest.mark.asyncio
-async def test_socks5_a_client_that_never_sends_its_request_is_bounded_and_told(
+async def test_socks5_a_client_that_never_sends_its_request_is_bounded_and_closed(
     short_waits,
 ):
+    # No request exists to fail, so there is nothing to answer: the connection ends.
     with FakeSocks5Upstream() as upstream:
         async with _forwarding_to(upstream) as forwarder:
-            answer, elapsed = await _client(forwarder, request=False)
-    assert answer == _FAILURE_REPLY
+            answer, elapsed = await _client(forwarder, request=None)
+    assert answer == b""
     assert _SHORT - 0.05 <= elapsed < _BUDGET - 1, elapsed
     assert upstream.connections == 0
+    assert "request from the client" in _logged_warnings()
 
 
 @pytest.mark.asyncio
@@ -157,21 +218,74 @@ async def test_socks5_a_client_that_never_greets_is_bounded_and_closed_without_a
     # Before the method reply SOCKS5 has nothing to say, so the connection just ends.
     with FakeSocks5Upstream() as upstream:
         async with _forwarding_to(upstream) as forwarder:
-            answer, elapsed = await _client(forwarder, greeting=False, request=False)
+            answer, elapsed = await _client(forwarder, greeting=False, request=None)
     assert answer == b""
     assert _SHORT - 0.05 <= elapsed < _BUDGET - 1, elapsed
     assert upstream.connections == 0
 
 
 @pytest.mark.asyncio
-async def test_socks5_the_logged_timeout_names_the_stage(short_waits):
+async def test_socks5_a_timeout_is_a_warning_that_names_the_stage_not_an_error(
+    short_waits,
+):
     with FakeSocks5Upstream(silent_at="auth") as upstream:
         async with _forwarding_to(upstream) as forwarder:
             await _client(forwarder)
-    assert "authentication reply" in _logged_errors()
+    assert "authentication reply" in _logged_warnings()
+    assert "authentication reply" not in _logged_errors()
 
 
-# --- "No acceptable method" ends the connection ---------------------------------------
+# --- Every other way the upstream ends the handshake is answered the same way ---------
+
+
+@pytest.mark.asyncio
+async def test_socks5_an_upstream_that_refuses_the_credentials_gets_a_failure_reply():
+    with FakeSocks5Upstream(auth_status=1) as upstream:
+        async with _forwarding_to(upstream) as forwarder:
+            answer, _elapsed = await _client(forwarder)
+    assert answer == _FAILURE_REPLY
+    assert upstream.target is None  # no CONNECT request followed the refusal
+    assert "authentication failed" in _logged_errors()
+
+
+@pytest.mark.asyncio
+async def test_socks5_an_upstream_that_refuses_the_connection_gets_a_failure_reply():
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    closed_port = probe.getsockname()[1]
+    probe.close()  # nothing listens here now
+    forwarder = AuthenticatedProxyForwarder(
+        f"socks5://user:pass@127.0.0.1:{closed_port}"
+    )
+    await forwarder.start()
+    try:
+        answer, _elapsed = await _client(forwarder)
+    finally:
+        await forwarder.close()
+    assert answer == _FAILURE_REPLY
+
+
+@pytest.mark.parametrize("stage", SILENT_STAGES)
+@pytest.mark.asyncio
+async def test_socks5_an_upstream_that_hangs_up_mid_handshake_gets_a_failure_reply(
+    stage,
+):
+    with FakeSocks5Upstream(silent_at=stage, hang_up=True) as upstream:
+        async with _forwarding_to(upstream) as forwarder:
+            answer, elapsed = await _client(forwarder)
+    assert answer == _FAILURE_REPLY
+    assert elapsed < _BUDGET - 1, elapsed  # at once, not after a bound
+
+
+@pytest.mark.asyncio
+async def test_socks5_an_unknown_address_type_in_the_upstreams_reply_is_a_failure_reply():
+    with FakeSocks5Upstream(connect_tail=b"\x09" + bytes(6)) as upstream:
+        async with _forwarding_to(upstream) as forwarder:
+            answer, _elapsed = await _client(forwarder)
+    assert answer == _FAILURE_REPLY
+
+
+# --- No acceptable method, or one we did not offer, ends the connection ---------------
 
 
 @pytest.mark.asyncio
@@ -189,12 +303,69 @@ async def test_socks5_no_acceptable_method_is_a_refusal_and_no_connect_request_i
 
 
 @pytest.mark.asyncio
+async def test_socks5_a_method_we_did_not_offer_is_refused_and_no_connect_request_is_sent():
+    # 0x01 is GSSAPI: the greeting offered only 0x02, so this answer is not one a
+    # proxy may give, and acting on it would send the request unauthenticated.
+    with FakeSocks5Upstream(method=1) as upstream:
+        async with _forwarding_to(upstream) as forwarder:
+            answer, _elapsed = await _client(forwarder)
+        assert upstream.wait_served()
+    assert bytes(upstream.received) == b"\x05\x01\x02"
+    assert upstream.target is None
+    assert answer == _FAILURE_REPLY
+    assert "not offered" in _logged_errors()
+
+
+@pytest.mark.asyncio
+async def test_socks5_an_upstream_that_needs_no_authentication_is_still_accepted():
+    # Not what the greeting offered, but a proxy that answers 0x00 asks for no
+    # credentials and gets none: this is how the forwarder has always behaved.
+    with FakeSocks5Upstream(method=0) as upstream:
+        async with _forwarding_to(upstream) as forwarder:
+            answer = await _answer_to(forwarder, _REQUEST, 4)
+    assert answer == b"\x05\x00\x00\x01"
+    assert upstream.username == b""
+    assert upstream.target == ("example.test", 443)
+
+
+@pytest.mark.asyncio
 async def test_socks5_the_upstreams_own_connect_failure_reaches_the_client():
     refused = b"\x05\x05\x00\x01" + bytes(6)  # REP 5: connection refused
     with FakeSocks5Upstream(connect_status=5) as upstream:
         async with _forwarding_to(upstream) as forwarder:
             answer, _elapsed = await _client(forwarder)
     assert answer == refused
+
+
+# --- The connect reply reaches the client as the upstream sent it ---------------------
+
+_IPV6 = bytes(range(1, 17))
+_ADDRESSES = {
+    "ipv4": (
+        b"\x05\x01\x00\x01\x0a\x00\x00\x07\x01\xbb",
+        b"\x01\x7f\x00\x00\x01\x30\x39",
+    ),
+    "domain": (_REQUEST, b"\x03\x0bbound.test\x30\x39"),
+    "ipv6": (b"\x05\x01\x00\x04" + _IPV6 + b"\x01\xbb", b"\x04" + _IPV6 + b"\x30\x39"),
+}
+
+
+@pytest.mark.parametrize("kind", list(_ADDRESSES))
+@pytest.mark.asyncio
+async def test_socks5_the_connect_reply_is_relayed_byte_for_byte_with_what_follows_it(
+    kind,
+):
+    request, tail = _ADDRESSES[kind]
+    reply = b"\x05\x00\x00" + tail
+    behind_it = b"first-bytes-of-the-tunnel"
+    with FakeSocks5Upstream(connect_tail=tail, after_reply=behind_it) as upstream:
+        async with _forwarding_to(upstream) as forwarder:
+            received = await _answer_to(forwarder, request, len(reply) + len(behind_it))
+    assert received == reply + behind_it
+    # The request (an IPv6 one included) was read whole: the upstream parsed it in sync.
+    assert bytes(upstream.received).endswith(request)
+    assert upstream.target is not None
+    assert upstream.target[1] == request[-2] * 256 + request[-1]
 
 
 # --- Nothing is left pending when the forwarder closes --------------------------------
@@ -247,6 +418,76 @@ async def test_http_closing_the_forwarder_leaves_no_handler_pending_with_a_tunne
         finally:
             writer.close()
     assert _pending_handlers() == []
+
+
+class _FakeWriter:
+    """Records what is done to it; ``hang`` makes ``wait_closed`` never return."""
+
+    def __init__(self, *, hang: bool = False) -> None:
+        self.hang = hang
+        self.closed = False
+        self.waiting = asyncio.Event()
+
+    def is_closing(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        self.waiting.set()
+        if self.hang:
+            await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_a_connection_whose_handler_only_starts_after_close_is_ended_at_once():
+    # A connection accepted just before `close` has a task that has not run yet when
+    # `close` looks for handlers to end; when it does run, it must not serve.
+    with FakeSocks5Upstream() as upstream:
+        forwarder = AuthenticatedProxyForwarder(
+            f"socks5://user:pass@127.0.0.1:{upstream.port}"
+        )
+        await forwarder.start()
+        await forwarder.close()
+        writer = _FakeWriter()
+        async with asyncio.timeout(1):
+            await forwarder.handle_request(asyncio.StreamReader(), writer)
+    assert writer.closed
+    assert upstream.connections == 0
+
+
+@pytest.mark.asyncio
+async def test_a_forwarder_that_was_closed_serves_again_once_started_again():
+    with FakeSocks5Upstream() as upstream:
+        forwarder = AuthenticatedProxyForwarder(
+            f"socks5://user:pass@127.0.0.1:{upstream.port}"
+        )
+        await forwarder.start()
+        await forwarder.close()
+        await forwarder.start()
+        try:
+            answer = await _answer_to(forwarder, _REQUEST, 4)
+        finally:
+            await forwarder.close()
+    assert answer == b"\x05\x00\x00\x01"
+
+
+@pytest.mark.asyncio
+async def test_two_writers_are_both_closed_before_either_is_waited_for():
+    # If the wait for the first is cancelled (the close budget ran out), the second
+    # must already be closed: it is the client's.
+    remote, client = _FakeWriter(hang=True), _FakeWriter()
+    task = asyncio.ensure_future(
+        AuthenticatedProxyForwarder._close_writer(remote, client)
+    )
+    async with asyncio.timeout(1):
+        await remote.waiting.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert remote.closed
+    assert client.closed
 
 
 # --- One mechanism for both paths -----------------------------------------------------
