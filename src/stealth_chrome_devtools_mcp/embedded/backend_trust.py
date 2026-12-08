@@ -434,6 +434,7 @@ def vouch(
     who: str | None = None,
     *,
     seconds: float = backend_token.PROOF_SECONDS,
+    cut_short: bool = False,
 ) -> Ticket | str:
     """A :class:`Ticket` when the bearer token may be sent to the listener at
     ``base_url``, else the sentence saying why not (and that nothing was sent). The
@@ -446,7 +447,9 @@ def vouch(
     there either), a proof that does not finish in time or a connection dropped without
     an answer is the caller's: a dead, stalled or dying listener is not a stranger (a
     stalled one leaves a sentence for :func:`refusal_for`, a dropped one for
-    :func:`seen_for`, which say what was seen)."""
+    :func:`seen_for`, which say what was seen). ``cut_short`` says ``seconds`` is less
+    than the proof is entitled to because the caller's deadline is near: a timeout of it
+    does not replace a drop already seen (it is no verdict about the listener)."""
     if vouched(base_url):
         return Ticket(base_url, once=False)
     key = _origin(base_url)
@@ -464,6 +467,12 @@ def vouch(
         import httpx
 
         if isinstance(exc, httpx.TimeoutException):
+            if cut_short and key in _dropped:
+                # T-26229: a budget the caller's own deadline cut short that a proof
+                # could not finish in is no better evidence than the drop this listener
+                # was already seen making, and "too slowly" would replace it and be
+                # sent to the client's queued calls. Left as it was.
+                raise
             _refuse(
                 key,
                 f"{who} answered too slowly to prove itself (the proof did not finish "
@@ -525,25 +534,31 @@ def _require_a_listener(
 
 
 def vouch_url(
-    url: str, who: str | None = None, seconds: float = backend_token.PROOF_SECONDS
+    url: str,
+    who: str | None = None,
+    seconds: float = backend_token.PROOF_SECONDS,
+    cut_short: bool = False,
 ) -> Ticket | str:
     """:func:`vouch` over its own short-lived client (no proxy from the environment:
     the request names a loopback port and nothing may route it elsewhere)."""
     import httpx
 
     with httpx.Client(trust_env=False, timeout=seconds) as client:
-        return vouch(client, url, who, seconds=seconds)
+        return vouch(client, url, who, seconds=seconds, cut_short=cut_short)
 
 
 async def avouch(
     url: str,
     who: str | None = None,
     budget_seconds: float = backend_token.PROOF_SECONDS,
+    cut_short: bool = False,
 ) -> Ticket | str:
     """:func:`vouch_url` off the event loop, for the async clients."""
     import anyio
 
-    return await anyio.to_thread.run_sync(vouch_url, url, who, budget_seconds)
+    return await anyio.to_thread.run_sync(
+        vouch_url, url, who, budget_seconds, cut_short
+    )
 
 
 def bearer_auth() -> httpx.Auth:
