@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### `type_text` waits for a field the page blurred to have the focus back, instead of refusing it (T-25326)
+
+Since T-24641 and T-24632 (2.1.75) `type_text` asks before each key whether the field holds the focus. A page that blurs the field on `input` and gives the focus back with `setTimeout(0)` was refused ("no longer held the focus after 2 of 5 key press(es)") whenever the question came before the timer ran, which `delay_ms=0` makes the normal case; it happened once at key 2 of 5 on the 2.1.75 macOS gate (`test_an_honest_page_is_not_refused[refocus-timer-type_text]`, which has typed with 250 ms since 876892d1).
+
+Measured on `692df9ba` (the 50 before) and on this change (the 50 after), headless Chrome on Windows, one unloaded machine, a page that blurs on `input` and refocuses in a 0 ms timer, 18 keys, `delay_ms=0`, one browser per call, run one after another:
+
+- **Before:** 0 of 50 calls succeeded: 26 refused at key 1 and 24 at key 2.
+- **After:** 50 of 50 returned `True` with the whole text in the field. The page's timer ran 9 ms after the key at the median, 15 ms at the 95th percentile and 17.8 ms at the most (856 timers); the wait took 11 ms at the median and 27 ms at the most (778 waits, all ended by the focus coming back). A call of 18 keys took 565 ms at the median and 606 ms at the most.
+
+Now:
+
+- **A field that does not hold the focus gets up to 1 s (`element_focus.RETURN_SECONDS`) to have it back before the key is refused.** `element_focus.returns` only reads (every 5 ms): no key and no `DOM.focus` is sent while it waits, and only THIS node holding the focus ends it. A page that gives the focus to another element and keeps it there is refused after the bound with the sentence it always had, so a page that takes the focus for good costs a call at most 1 s, once. A key whose text the watch (T-24804) saw arrive at another element is refused at once, without waiting. After the focus returns the drained read runs again, so an edit at another element is still refused.
+- **No cost where the field holds the focus.** The wait starts only after a read that says it does not.
+- **Pinned.** 4 hermetic tests (away and back with no key and no `DOM.focus` in between; never back, refused after the whole bound; text elsewhere refused at once; back with an edit elsewhere still refused) and, in real Chrome, the `refocus-timer` page at `delay_ms=0` plus a page that refocuses after 2.5 s (refused after the bound). With `RETURN_SECONDS = 0` the `refocus-timer` case and 3 of the 4 hermetic tests fail. The T-24641 and T-24804 hostile pages (`test_e2e_text_entry_replaced_field.py`, 53 cases, and `test_e2e_key_target.py`, 44 passed and 2 skipped) are all still refused.
+- **Limits.** The 1 s is not a promise about a loaded machine: the late timers of T-24787 reached about 1 s, and a page whose timer is later than that is refused. A page that blurs the field on Enter, or one that moves the focus on the last key without a trusted `input` at the field, was refused before and still is, after 1 s instead of at once. Not measured on macOS, nor on a loaded machine. The sealed login keeps its own check (`login_form_action`) and is unchanged.
+
 ### The sealed login's Enter and its submit are judged where they happen, not by a check made just before them (T-24787)
 
 Since T-24770 the sealed login focused the checked field with `DOM.focus` and read the form's action and the focus in one script right before Enter, and Enter was dispatched as the next message. A script on the allowed page that moved the focus to a submit button of the same form, one that posts to another host, between that read and the key still got the key, and the username or password went to the other host.
