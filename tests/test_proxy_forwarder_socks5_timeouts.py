@@ -8,7 +8,7 @@ upstream that answered the greeting with ``0xFF`` (no acceptable method) was sen
 CONNECT request anyway.
 
 Every test reads what a REAL loopback upstream received (``fakes_proxy``), never what the
-forwarder says it sent. The waits are made short by patching the module's two timeout
+forwarder says it sent. The waits are made short by patching the module's three timeout
 constants; each test is wrapped in its own bound because the suite has no global timeout.
 All credentials are fake.
 """
@@ -35,9 +35,10 @@ from stealth_chrome_devtools_mcp.embedded.proxy_forwarder import (
 )
 
 _SHORT = 0.3
-#: The connect reply's bound in the tests: longer than `_SHORT`, so a failure that comes
-#: after ~1 s was governed by it and not by the read bound.
-_TUNNEL = 1.0
+#: The connect reply's bound in the tests: well above `_SHORT`, so a failure that comes
+#: after ~2 s was governed by it and not by the read bound, and a failure at `_SHORT`
+#: has 1.5 s of headroom before it could be mistaken for it on a loaded runner.
+_TUNNEL = 2.0
 #: The most any test may wait on the forwarder, however the bound it checks is set.
 _BUDGET = 5.0
 #: RFC 1928 reply: version 5, REP 1 (general SOCKS server failure), RSV 0, ATYP IPv4,
@@ -151,7 +152,7 @@ async def test_socks5_a_silent_upstream_is_bounded_and_the_client_gets_a_failure
         assert upstream.wait_served()
     assert answer == _FAILURE_REPLY
     # The read bound (0.3 s), not the connect-reply bound (1 s).
-    assert _SHORT - 0.05 <= elapsed < _TUNNEL - 0.1, elapsed
+    assert _SHORT - 0.05 <= elapsed < _TUNNEL - 0.5, elapsed
     # It had said what the stage before it called for, so the silence is the upstream's.
     assert (upstream.username, upstream.password) == (
         (b"user", b"pass") if stage != "greeting" else (b"", b"")
@@ -170,7 +171,7 @@ async def test_socks5_the_connect_reply_is_bounded_by_its_own_longer_constant(
             answer, elapsed = await _client(forwarder)
         assert upstream.wait_served()
     assert answer == _FAILURE_REPLY
-    assert _TUNNEL - 0.1 <= elapsed < _BUDGET - 1, elapsed
+    assert _TUNNEL - 0.1 <= elapsed < _BUDGET - 0.5, elapsed
     assert upstream.target == ("example.test", 443)  # the request had been sent
 
 
@@ -190,7 +191,7 @@ async def test_socks5_an_upstream_that_never_accepts_the_connection_is_bounded(
         async with _forwarding_to(upstream) as forwarder:
             answer, elapsed = await _client(forwarder)
     assert answer == _FAILURE_REPLY
-    assert _SHORT - 0.05 <= elapsed < _TUNNEL - 0.1, elapsed
+    assert _SHORT - 0.05 <= elapsed < _TUNNEL - 0.5, elapsed
     assert upstream.connections == 0
     # A timeout is a warning, and it names the step (T-24790 review).
     assert "SOCKS5 connect to upstream: nothing within" in _logged_warnings()
@@ -345,7 +346,7 @@ _ADDRESSES = {
         b"\x05\x01\x00\x01\x0a\x00\x00\x07\x01\xbb",
         b"\x01\x7f\x00\x00\x01\x30\x39",
     ),
-    "domain": (_REQUEST, b"\x03\x0bbound.test\x30\x39"),
+    "domain": (_REQUEST, b"\x03\x0abound.test\x30\x39"),
     "ipv6": (b"\x05\x01\x00\x04" + _IPV6 + b"\x01\xbb", b"\x04" + _IPV6 + b"\x30\x39"),
 }
 
@@ -366,6 +367,64 @@ async def test_socks5_the_connect_reply_is_relayed_byte_for_byte_with_what_follo
     assert bytes(upstream.received).endswith(request)
     assert upstream.target is not None
     assert upstream.target[1] == request[-2] * 256 + request[-1]
+
+
+@pytest.mark.parametrize("kind", list(_ADDRESSES))
+@pytest.mark.asyncio
+async def test_socks5_a_failed_connect_reply_is_relayed_whole_and_nothing_after_it(
+    kind,
+):
+    # With REP 0 the tunnel carries whatever the reply parser leaves unread, so a
+    # parser that reads too far or too short cannot be told apart. After a failure
+    # the forwarder returns, so the client must get exactly the reply: no byte of what
+    # followed it (a short parse) and no wait for bytes that never come (a long one).
+    request, tail = _ADDRESSES[kind]
+    reply = b"\x05\x05\x00" + tail
+    with FakeSocks5Upstream(
+        connect_status=5, connect_tail=tail, after_reply=b"left-over-bytes"
+    ) as upstream:
+        async with _forwarding_to(upstream) as forwarder:
+            answer, _elapsed = await _client(forwarder, request=request)
+    assert answer == reply
+
+
+@pytest.mark.asyncio
+async def test_socks5_only_the_head_of_the_connect_reply_waits_for_the_tunnel_bound(
+    short_waits,
+):
+    # The head says the proxy reached the site; the address that follows it is
+    # already on its way, so a head that arrives and an address that does not is the
+    # ordinary read bound, not the 30 s one.
+    with FakeSocks5Upstream(connect_tail=b"\x01") as upstream:  # ATYP only
+        async with _forwarding_to(upstream) as forwarder:
+            answer, elapsed = await _client(forwarder)
+    assert answer == _FAILURE_REPLY
+    assert _SHORT - 0.05 <= elapsed < _TUNNEL - 0.5, elapsed
+    assert "connect reply" in _logged_warnings()
+
+
+@pytest.mark.asyncio
+async def test_socks5_an_os_level_connect_timeout_keeps_its_text_and_is_an_error(
+    short_waits, monkeypatch
+):
+    # WinError 10060 is also a TimeoutError, but the dial failed: it is not our wait
+    # running out, so it is not relabelled "nothing within", and it is an error.
+    with FakeSocks5Upstream() as upstream:
+        real_open_connection = asyncio.open_connection
+
+        async def os_timeout_for_the_upstream(host=None, port=None, **kwargs):
+            if port == upstream.port:
+                raise TimeoutError(10060, "the connection attempt failed")
+            return await real_open_connection(host, port, **kwargs)
+
+        monkeypatch.setattr(asyncio, "open_connection", os_timeout_for_the_upstream)
+        async with _forwarding_to(upstream) as forwarder:
+            answer, _elapsed = await _client(forwarder)
+    assert answer == _FAILURE_REPLY
+    logged = _logged_errors()
+    assert "SOCKS5 connect to upstream: the connection attempt failed" in logged
+    assert "nothing within" not in logged
+    assert "nothing within" not in _logged_warnings()
 
 
 # --- Nothing is left pending when the forwarder closes --------------------------------
