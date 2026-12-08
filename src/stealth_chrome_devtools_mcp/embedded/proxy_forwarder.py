@@ -9,8 +9,7 @@ import logging
 import socket
 import ssl
 from ssl import SSLContext
-from struct import calcsize, pack, unpack
-from struct import error as struct_error
+from struct import pack, unpack
 from urllib.parse import urlparse
 
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
@@ -21,9 +20,24 @@ from stealth_chrome_devtools_mcp.embedded.proxy_utils import (
 
 #: How long `close` waits for the listener's connections to end.
 CLOSE_BUDGET_SECONDS = 2.0
+#: How long any ONE read of a request (from the client or from the upstream proxy)
+#: may wait before the forwarder answers for it: the HTTP path's 504, the SOCKS5
+#: path's failure reply.
+REQUEST_TIMEOUT_SECONDS = 5.0
+#: How long opening the connection to the upstream proxy may take.
+UPSTREAM_CONNECT_TIMEOUT_SECONDS = 30.0
 _HTTP_REQUEST_LINE_MIN_PARTS = 3
 _MAX_PORT = 65535
 _SOCKS5_AUTH_USERNAME_PASSWORD = 2
+#: RFC 1928: the upstream's METHOD answer "none of the methods you offered".
+_SOCKS5_NO_ACCEPTABLE_METHOD = 0xFF
+_SOCKS5_ATYP_IPV4 = 0x01
+_SOCKS5_ATYP_DNS = 0x03
+_SOCKS5_ATYP_IPV6 = 0x04
+#: RFC 1928 reply (version 5, REP 1 "general SOCKS server failure", ATYP IPv4,
+#: 0.0.0.0:0): what a client is told when the forwarder cannot get it a tunnel. SOCKS5
+#: carries no text, so which stage failed is in the log, not in the reply.
+_SOCKS5_FAILURE_REPLY = pack("!BBBB", 5, 1, 0, _SOCKS5_ATYP_IPV4) + bytes(6)
 
 
 def _free_port() -> int:
@@ -104,6 +118,10 @@ def bindable_port(preferred: int, *, force_new: bool = False) -> int:
     return replacement
 
 
+class _SocksUpstreamRefusalError(Exception):
+    """The upstream SOCKS5 proxy answered in a way that ends this tunnel."""
+
+
 class AuthenticatedProxyForwarder:
     """Forward local unauthenticated proxy traffic to an authenticated
     upstream proxy."""
@@ -141,6 +159,8 @@ class AuthenticatedProxyForwarder:
         check_credentials_fit(parsed.scheme, username, password)
 
         self.server: asyncio.AbstractServer | None = None
+        #: The connection handlers still running: `close` ends them (see there).
+        self._handlers: set[asyncio.Task] = set()
         self.ssl_context = ssl_context
         self.scheme = parsed.scheme
         self.use_ssl = parsed.scheme == "https"
@@ -194,8 +214,15 @@ class AuthenticatedProxyForwarder:
         close_clients = getattr(server, "close_clients", None)
         if close_clients is not None:
             close_clients()
+        # A handler can be inside a read that no closed socket wakes (the upstream's
+        # reply), and one still pending when the loop goes is "Task was destroyed
+        # but it is pending" (T-24790): end each, and wait for it, with the rest.
+        handlers = [task for task in self._handlers if not task.done()]
+        for task in handlers:
+            task.cancel()
         try:
             async with asyncio.timeout(CLOSE_BUDGET_SECONDS):
+                await asyncio.gather(*handlers, return_exceptions=True)
                 await server.wait_closed()
         except TimeoutError:
             debug_logger.log_warning(
@@ -223,6 +250,9 @@ class AuthenticatedProxyForwarder:
             reader (asyncio.StreamReader): Local client reader.
             writer (asyncio.StreamWriter): Local client writer.
         """
+        if (task := asyncio.current_task()) is not None:
+            self._handlers.add(task)
+            task.add_done_callback(self._handlers.discard)
         try:
             if self.scheme.startswith("socks"):
                 await self._handle_socks_request(reader, writer)
@@ -255,14 +285,12 @@ class AuthenticatedProxyForwarder:
             writer (asyncio.StreamWriter): Local client writer.
         """
         max_line_length = 8192
-        request_timeout = 5.0
-        upstream_connect_timeout = 30.0
         remote_writer: asyncio.StreamWriter | None = None
         pipe_tasks: list[asyncio.Task] = []
         header_lines: list[bytes] = []
 
         try:
-            async with asyncio.timeout(request_timeout):
+            async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
                 request_line = await reader.readline()
             if not request_line:
                 await self._close_writer(writer)
@@ -301,7 +329,7 @@ class AuthenticatedProxyForwarder:
                     raise ValueError(f"Invalid target endpoint: {target_host_port}")  # noqa: TRY301  plan_M4ph1
 
             while True:
-                async with asyncio.timeout(request_timeout):
+                async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
                     header = await reader.readline()
                 if len(header) > max_line_length:
                     await self._write_and_close(
@@ -319,7 +347,7 @@ class AuthenticatedProxyForwarder:
                     self.ssl_context or ssl.create_default_context()
                 )
 
-            async with asyncio.timeout(upstream_connect_timeout):
+            async with asyncio.timeout(UPSTREAM_CONNECT_TIMEOUT_SECONDS):
                 remote_reader, remote_writer = await asyncio.open_connection(
                     **connection_args
                 )
@@ -341,7 +369,7 @@ class AuthenticatedProxyForwarder:
             await remote_writer.drain()
 
             if method == "CONNECT":
-                async with asyncio.timeout(request_timeout):
+                async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
                     response_line = await remote_reader.readline()
                 if not response_line:
                     await self._write_and_close(
@@ -351,7 +379,7 @@ class AuthenticatedProxyForwarder:
                     return
 
                 while True:
-                    async with asyncio.timeout(request_timeout):
+                    async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
                         header = await remote_reader.readline()
                     if not header or header in {b"\r\n", b"\n"}:
                         break
@@ -388,7 +416,7 @@ class AuthenticatedProxyForwarder:
                 await self._close_writer(remote_writer)
             await self._close_writer(writer)
 
-    async def _handle_socks_request(  # noqa: PLR0915  PERMANENT(stable-but-complex per stage0/metrics)
+    async def _handle_socks_request(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
@@ -396,80 +424,51 @@ class AuthenticatedProxyForwarder:
         """
         Forward a SOCKS5 tunnel through an authenticated upstream SOCKS proxy.
 
+        Every wait is bounded (`REQUEST_TIMEOUT_SECONDS` per read,
+        `UPSTREAM_CONNECT_TIMEOUT_SECONDS` to connect), as the HTTP path's are. Once
+        the client has its method reply, a bound that runs out or an upstream that
+        accepts none of our methods is answered with `_SOCKS5_FAILURE_REPLY`; before
+        it SOCKS5 has nothing to say, so the connection just ends (the stage is in
+        the log either way).
+
         Args:
             reader (asyncio.StreamReader): Local client reader.
             writer (asyncio.StreamWriter): Local client writer.
         """
-        atyp_ipv4 = 0x01
-        atyp_dns = 0x03
-        atyp_ipv6 = 0x04
         remote_writer: asyncio.StreamWriter | None = None
-
-        async def read_struct(
-            stream: asyncio.StreamReader,
-            fmt: str,
-        ) -> tuple:
-            """Read and unpack an exact struct payload from a stream."""
-            size = calcsize(fmt)
-            data = await stream.readexactly(size)
-            try:
-                return unpack(fmt, data)
-            except struct_error as error:
-                raise ValueError(f"Invalid SOCKS packet for format {fmt}") from error
-
         try:
-            version, num_methods = await read_struct(reader, "!BB")
-            await reader.readexactly(num_methods)
+            version, num_methods = unpack(
+                "!BB", await self._socks_read(reader, 2, "greeting from the client")
+            )
+            await self._socks_read(reader, num_methods, "methods from the client")
             writer.write(pack("!BB", version, 0))
             await writer.drain()
 
-            version, cmd, reserved, atyp = await read_struct(reader, "!BBBB")
-
-            if atyp == atyp_ipv4:
-                address_payload = await reader.readexactly(4)
-            elif atyp == atyp_ipv6:
-                address_payload = await reader.readexactly(16)
-            elif atyp == atyp_dns:
-                hostname_length = (await read_struct(reader, "!B"))[0]
-                hostname = await reader.readexactly(hostname_length)
-                address_payload = pack("!B", hostname_length) + hostname
-            else:
-                raise ValueError(f"Unsupported SOCKS address type: {atyp}")
-
-            port_payload = await reader.readexactly(2)
-
-            remote_reader, remote_writer = await asyncio.open_connection(
-                host=self.fw_host,
-                port=self.fw_port,
-            )
-
-            remote_writer.write(pack("!BBB", version, 1, 2))
-            await remote_writer.drain()
-            _, auth_method = await read_struct(remote_reader, "!BB")
-
-            if auth_method == _SOCKS5_AUTH_USERNAME_PASSWORD:
-                # RFC 1929: version, then each length (in BYTES, 1-255: the
-                # constructor refused anything else) in front of its field.
-                username = self.username.encode()
-                password = self.password.encode()
-                auth_ticket = (
-                    bytes([1, len(username)])
-                    + username
-                    + bytes([len(password)])
-                    + password
-                )
-                remote_writer.write(auth_ticket)
-                await remote_writer.drain()
-                _, auth_result = await read_struct(remote_reader, "!BB")
-                if auth_result != 0:
-                    raise ValueError(
-                        f"SOCKS upstream authentication failed: {auth_result}"
+            try:
+                request = await self._socks_read_request(reader)
+                async with asyncio.timeout(UPSTREAM_CONNECT_TIMEOUT_SECONDS):
+                    remote_reader, remote_writer = await asyncio.open_connection(
+                        host=self.fw_host,
+                        port=self.fw_port,
                     )
+                reply = await self._socks_upstream_exchange(
+                    remote_reader, remote_writer, request
+                )
+            except (TimeoutError, _SocksUpstreamRefusalError) as error:
+                debug_logger.log_error(
+                    "proxy_forwarder",
+                    "socks_failure_reply",
+                    error,
+                    {"scheme": self.scheme},
+                )
+                writer.write(_SOCKS5_FAILURE_REPLY)
+                await writer.drain()
+                return
 
-            remote_writer.write(pack("!BBBB", version, cmd, reserved, atyp))
-            remote_writer.write(address_payload)
-            remote_writer.write(port_payload)
-            await remote_writer.drain()
+            writer.write(reply)
+            await writer.drain()
+            if reply[1] != 0:
+                return
 
             event = asyncio.Event()
             await asyncio.gather(
@@ -480,6 +479,80 @@ class AuthenticatedProxyForwarder:
             if remote_writer is not None:
                 await self._close_writer(remote_writer)
             await self._close_writer(writer)
+
+    @staticmethod
+    async def _socks_read(stream: asyncio.StreamReader, size: int, what: str) -> bytes:
+        """Read exactly `size` bytes within `REQUEST_TIMEOUT_SECONDS`, or raise a
+        `TimeoutError` that names what was being waited for."""
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
+                return await stream.readexactly(size)
+        except TimeoutError as error:
+            raise TimeoutError(
+                f"SOCKS5 {what}: nothing within {REQUEST_TIMEOUT_SECONDS:g}s"
+            ) from error
+
+    @classmethod
+    async def _socks_read_address(
+        cls, stream: asyncio.StreamReader, atyp: int, what: str
+    ) -> bytes:
+        """Read the ADDR and PORT that follow an ATYP, as they arrived."""
+        if atyp == _SOCKS5_ATYP_IPV4:
+            address = await cls._socks_read(stream, 4, what)
+        elif atyp == _SOCKS5_ATYP_IPV6:
+            address = await cls._socks_read(stream, 16, what)
+        elif atyp == _SOCKS5_ATYP_DNS:
+            length = await cls._socks_read(stream, 1, what)
+            address = length + await cls._socks_read(stream, length[0], what)
+        else:
+            raise ValueError(f"Unsupported SOCKS address type: {atyp}")
+        return address + await cls._socks_read(stream, 2, what)
+
+    @classmethod
+    async def _socks_read_request(cls, reader: asyncio.StreamReader) -> bytes:
+        """The client's whole CONNECT request, as it arrived."""
+        what = "request from the client"
+        head = await cls._socks_read(reader, 4, what)
+        return head + await cls._socks_read_address(reader, head[3], what)
+
+    async def _socks_upstream_exchange(
+        self,
+        remote_reader: asyncio.StreamReader,
+        remote_writer: asyncio.StreamWriter,
+        request: bytes,
+    ) -> bytes:
+        """Greet the upstream, authenticate, send `request`, and return the
+        upstream's whole answer to it (to be handed to the client as it came)."""
+        read = self._socks_read
+        remote_writer.write(pack("!BBB", request[0], 1, 2))
+        await remote_writer.drain()
+        _, auth_method = unpack("!BB", await read(remote_reader, 2, "greeting reply"))
+        if auth_method == _SOCKS5_NO_ACCEPTABLE_METHOD:
+            raise _SocksUpstreamRefusalError(
+                "SOCKS upstream accepts none of the methods offered "
+                "(username/password): no acceptable method"
+            )
+
+        if auth_method == _SOCKS5_AUTH_USERNAME_PASSWORD:
+            # RFC 1929: version, then each length (in BYTES, 1-255: the
+            # constructor refused anything else) in front of its field.
+            username = self.username.encode()
+            password = self.password.encode()
+            remote_writer.write(
+                bytes([1, len(username)]) + username + bytes([len(password)]) + password
+            )
+            await remote_writer.drain()
+            _, auth_result = unpack(
+                "!BB", await read(remote_reader, 2, "authentication reply")
+            )
+            if auth_result != 0:
+                raise ValueError(f"SOCKS upstream authentication failed: {auth_result}")
+
+        remote_writer.write(request)
+        await remote_writer.drain()
+        what = "connect reply"
+        head = await read(remote_reader, 4, what)
+        return head + await self._socks_read_address(remote_reader, head[3], what)
 
     @staticmethod
     async def pipe(

@@ -9,6 +9,18 @@
 - **Not covered.** A browser wrongly judged dead and discarded (a pid `browser_is_alive` could not read) keeps its kept tab sealed until Chrome reports that tab destroyed; if that event is missed it stays until a backend restart (it fails closed). A stray tab found while a login was opening its tab is not sealed by id, so a report of it after its browser ended is kept; a browser that ended cannot be probed for strays, so this needs a probe that succeeds on a dead browser.
 - **Pinned** in `tests/test_login_seal_release.py` (no browser; each pin fails without the change) and, with real Chrome, in `tests/test_login_flow.py::test_a_tab_kept_after_a_cancelled_arming_is_released_when_chrome_closes_it`.
 
+### The SOCKS5 proxy path no longer waits forever on a silent upstream, and no longer sends a request to one that refuses us (T-24790)
+
+When a browser was launched through an authenticated SOCKS5 proxy, the local forwarder that logs in to that proxy for the browser waited on the proxy with no time limit. If the proxy accepted the connection and then said nothing (measured with a stand-in proxy on this computer), the client gave up at about 5 s and the forwarder's side of that connection stayed waiting until the forwarder was closed, where it was reported as "Task was destroyed but it is pending". The HTTP proxy path already answered 504 after 5 s. Separately, a proxy that answered the greeting with "no acceptable method" was sent the connection request anyway.
+
+Now:
+
+- Every read the forwarder makes while setting up a SOCKS5 connection, from the browser or from the proxy (the greeting, the proxy's answer to it, its answer to the login, its answer to the connection request), waits at most 5 s, the same limit and the same constant the HTTP path uses. Opening the connection to the proxy waits at most 30 s, also as the HTTP path does.
+- When that time runs out, or the proxy answers "no acceptable method", the browser gets a standard SOCKS5 failure reply ("general SOCKS server failure") and the connection ends; no connection request is sent to a proxy that refused. SOCKS5 has no room for text, so which step failed is in the backend's log. A proxy's own failure answer to a connection request reaches the browser as the proxy sent it. Before the forwarder has answered the browser's greeting there is no reply to give, so a browser that never speaks is simply disconnected after 5 s.
+- Closing the forwarder now ends every connection it is still serving, SOCKS5 and HTTP, instead of leaving them for the browser to drop, so nothing is left pending.
+
+Limits: the 5 s also applies to the proxy's answer to the connection request, which includes the proxy reaching the site, so a SOCKS5 proxy that needs longer than 5 s to reach a site is now reported as failed (the HTTP path already behaves this way). Only a proxy that is silent or answers 0xFF was tested, against stand-in proxies on this computer, on Windows; not a real SOCKS5 proxy.
+
 ## 2.1.77
 
 ### The sealed login's Enter and its submit are judged where they happen, not by a check made just before them (T-24787)
