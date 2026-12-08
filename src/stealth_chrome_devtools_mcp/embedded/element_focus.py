@@ -66,6 +66,7 @@ and the one connectivity fragment from :mod:`click_target`.
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, NamedTuple
 
 from nodriver import cdp
@@ -374,3 +375,30 @@ async def holds(element: Element) -> bool:
     """:attr:`Reading.held` of ``element``, leaving the watch's count for the read that
     asks about the keys (:func:`read`)."""
     return (await read(element, drain=False)).held
+
+
+#: How long :func:`returns` waits for a field that does not hold the focus to get it
+#: back, in seconds (T-25326). It is the most a page that takes the focus from the field
+#: and does not give it back can cost a call: once, as the call is refused at the end of
+#: it. It has to exceed how late a page's own timer runs (see the module docstring).
+RETURN_SECONDS = 1.0
+
+#: The pause between two reads of :func:`returns`, in seconds.
+RETURN_POLL_SECONDS = 0.005
+
+
+async def returns(element: Element) -> bool:
+    """Whether the focus comes back to ``element`` within :data:`RETURN_SECONDS`
+    (T-25326), asked by reading only: nothing is sent to the page while it waits, so no
+    key can reach whatever holds the focus meanwhile. It answers for THE SAME node and
+    for no other: a page that gives the focus to another element and leaves it there
+    is a ``False`` after the bound, exactly what the caller refused before this wait
+    existed. A node that leaves its document while it waits raises, as :func:`read`
+    does."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + RETURN_SECONDS
+    while loop.time() < deadline:
+        await asyncio.sleep(RETURN_POLL_SECONDS)
+        if await holds(element):
+            return True
+    return False

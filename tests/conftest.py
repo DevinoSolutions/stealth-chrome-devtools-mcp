@@ -604,7 +604,9 @@ def instant_element_wait(monkeypatch):
     """THE one home for zeroing ``element_resolution``'s real-time waits.
 
     Zeroes the recovery settle (``_SETTLE_SECONDS``), F-884's selector wait
-    (``_DEFAULT_WAIT_SECONDS``) and its poll interval (``_POLL_SECONDS``). The
+    (``_DEFAULT_WAIT_SECONDS``) and its poll interval (``_POLL_SECONDS``), and the wait
+    for a field to get the focus back before a key is refused
+    (``element_focus.RETURN_SECONDS``, T-25326). The
     code paths still run (``sleep(0)``, one query per poll); only their
     durations go, so the production waits are unchanged.
 
@@ -615,11 +617,12 @@ def instant_element_wait(monkeypatch):
     asserts a wait itself patches its own value on top (the fixture runs first),
     as ``tests/test_element_resolution.py`` does.
     """
-    from stealth_chrome_devtools_mcp.embedded import element_resolution
+    from stealth_chrome_devtools_mcp.embedded import element_focus, element_resolution
 
     monkeypatch.setattr(element_resolution, "_SETTLE_SECONDS", 0.0)
     monkeypatch.setattr(element_resolution, "_DEFAULT_WAIT_SECONDS", 0.0)
     monkeypatch.setattr(element_resolution, "_POLL_SECONDS", 0.0)
+    monkeypatch.setattr(element_focus, "RETURN_SECONDS", 0.0)
 
 
 @pytest.fixture()

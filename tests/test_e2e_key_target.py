@@ -560,17 +560,44 @@ async def test_an_honest_page_is_not_refused(
         ),
     )
     try:
-        # a timer that fires 0 ms later needs a key delay to fire before the next check:
-        # without one the check can come first, and that refusal is the same on b18acc1b
-        # (T-24787, the timer window). 30 ms (the login's own) lost that race once on the
-        # 2.1.75 macOS gate, at key 2 of 5; 250 ms leaves the timer room on a loaded runner
-        delay = 250 if name == "refocus-timer" else 0
-        assert await _call(tool, iid, "#tb", text, delay) is True
+        # delay 0 on every page, the timer one included: a key waits for a field the
+        # page blurred to have the focus back (T-25326; it was refused at key 2 of 5 on
+        # the 2.1.75 macOS gate with a 30 ms delay, and typed with 250 ms until then)
+        assert await _call(tool, iid, "#tb", text, 0) is True
 
         assert await _value(iid, "tb") == expected
         assert await _value(iid, "other") == (
             "hello" if name == "synthetic-mirror" else ""
         )
+    finally:
+        await close(instance_id=iid)
+
+
+async def test_a_field_the_page_does_not_give_the_focus_back_to_is_refused_after_the_bound(
+    fixture_app_server, tmp_empty_root, close, monkeypatch
+):
+    """T-25326: the wait for a blurred field is bounded. The page blurs the field on
+    ``input`` and focuses it again 2.5 s later, past the bound (shortened to 0.5 s here):
+    the second key is refused with the sentence it always had, after the bound and not
+    before it, and nothing more is typed, here or in the other field."""
+    monkeypatch.setattr(element_focus, "RETURN_SECONDS", 0.5)
+    iid = await _page(
+        fixture_app_server,
+        js=(
+            "(() => { const tb = document.getElementById('tb');"
+            " tb.addEventListener('input', () => { tb.blur();"
+            " setTimeout(() => tb.focus(), 2500); }); return true; })()"
+        ),
+    )
+    try:
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(Exception, match="no longer held the focus after 1 of 5"):
+            await _call("type_text", iid, "#tb", "hello", 0)
+        waited = asyncio.get_running_loop().time() - started
+
+        assert waited >= 0.45
+        assert await _value(iid, "tb") == "h"
+        assert await _value(iid, "other") == ""
     finally:
         await close(instance_id=iid)
 
