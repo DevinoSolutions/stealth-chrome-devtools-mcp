@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.1.77
+## Unreleased
 
 ### A login tab the seal kept is dropped when Chrome closes it, instead of staying sealed until the backend restarts (T-25399)
 
@@ -8,6 +8,8 @@
 - **Changed.** The guard's `targetDestroyed` handler calls `login_seal.release(target)` (the one remover; it now also drops the target's internal and WebUI marks). `process_cleanup.finalize_browser_process` calls the new `login_seal.release_instance(instance)` once `process_cleanup.browser_gone` says no process of that browser is left (no record, or no live pid and no browser on its profile). It is called by `close_instance` and by the dead-instance discard, after the kill. An instance id leaving the backend does not release anything while Chrome still runs: a kill that timed out, or a pid `browser_is_alive` could not read, leaves the profile re-attachable under the recorded id with the login's tab still open, and the seal stays. A login still running when its browser ended cannot re-add a tab it sealed (`login_seal._gone`, one `_keep_locked`, dropped when no login is in flight), and `seal_popup` now says whether it kept the popup. `login_flow._close_tab` answers "closed" at once for a browser this backend closed (`mark_closed`), and only for that. The "stays hidden" note now says until Chrome closes it or the browser is closed. The guard's own end-of-browser cleanup of internal and WebUI marks (`_Guard.run`) is unchanged: it also runs when this backend only marked the browser closed, before Chrome exits, so it must not drop kept tabs.
 - **Not covered.** A browser wrongly judged dead and discarded (a pid `browser_is_alive` could not read) keeps its kept tab sealed until Chrome reports that tab destroyed; if that event is missed it stays until a backend restart (it fails closed). A stray tab found while a login was opening its tab is not sealed by id, so a report of it after its browser ended is kept; a browser that ended cannot be probed for strays, so this needs a probe that succeeds on a dead browser.
 - **Pinned** in `tests/test_login_seal_release.py` (no browser; each pin fails without the change) and, with real Chrome, in `tests/test_login_flow.py::test_a_tab_kept_after_a_cancelled_arming_is_released_when_chrome_closes_it`.
+
+## 2.1.77
 
 ### The sealed login's Enter and its submit are judged where they happen, not by a check made just before them (T-24787)
 
