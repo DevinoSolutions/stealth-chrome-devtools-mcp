@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.77
 
 ### The sealed login's Enter and its submit are judged where they happen, not by a check made just before them (T-24787)
 
