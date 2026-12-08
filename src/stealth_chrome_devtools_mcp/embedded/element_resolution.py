@@ -817,23 +817,6 @@ async def resolve_element(
 ) -> Element | None:
     """The first element matching ``selector``, waiting for it to appear.
 
-    Inside :func:`retry_detached` a re-run's answer is also checked to be the
-    page's successor of the element the attempt before it resolved
-    (``element_lineage``).
-    """
-    found = await _first_match(tab, selector, timeout)
-    if found is not None:
-        element_lineage.keep(selector, found)
-    return found
-
-
-async def _first_match(
-    tab: Tab,
-    selector: str,
-    timeout: float | None = None,  # noqa: ASYNC109  plan_M4ph1
-) -> Element | None:
-    """The first element matching ``selector``: the query under :func:`resolve_element`.
-
     An XPath ``selector`` (see :func:`xpath_expression`) resolves through
     ``DOM.performSearch`` instead and yields its first match. ``timeout`` is in
     seconds for both; ``None`` keeps nodriver's 10 s default and ``0`` is a
@@ -841,6 +824,12 @@ async def _first_match(
     happens between them with the lock released (F-884) — never
     ``tab.select``, whose bundled poll loop would hold the tab for its whole
     default no matter what the caller asked for.
+
+    Inside :func:`retry_detached` a re-run's answer is also checked to be the
+    page's successor of the element the attempt before it resolved
+    (``element_lineage``). The queries stay nested in THIS function: their
+    qualnames (``resolve_element.<locals>._do``) are what error fingerprints
+    name, so they do not move.
     """
     expression = xpath_expression(selector)
     if expression is not None:
@@ -849,16 +838,20 @@ async def _first_match(
             matches = await _xpath_matches(tab, expression)
             return matches[0] if matches else None
 
-        return await _wait_for(tab, f"xpath {expression!r}", _do_xpath, timeout)
+        found = await _wait_for(tab, f"xpath {expression!r}", _do_xpath, timeout)
+    else:
 
-    async def _do() -> Element | None:
-        try:
-            return await tab.query_selector(selector)
-        except ProtocolException as exc:
-            await _reject_invalid_selector(tab, selector, exc)
-            raise
+        async def _do() -> Element | None:
+            try:
+                return await tab.query_selector(selector)
+            except ProtocolException as exc:
+                await _reject_invalid_selector(tab, selector, exc)
+                raise
 
-    return await _wait_for(tab, f"select {selector!r}", _do, timeout)
+        found = await _wait_for(tab, f"select {selector!r}", _do, timeout)
+    if found is not None:
+        element_lineage.keep(selector, found)
+    return found
 
 
 async def resolve_by_text(
