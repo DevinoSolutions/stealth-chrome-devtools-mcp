@@ -166,7 +166,6 @@ def test_the_census_finds_what_it_is_known_to_find():
         "urllib.error.HTTPError",
         "asyncio.exceptions.CancelledError",
         "subprocess.SubprocessError",
-        "struct.error",
         "importlib.metadata.PackageNotFoundError",
         "websockets.exceptions.ConnectionClosed",
         "psutil.NoSuchProcess",
