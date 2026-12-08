@@ -700,6 +700,7 @@ class _Guard:
             # port refuses a connection. A connection that merely dropped (the port
             # still answers) keeps them: fail closed.
             if not superseded and self.marked and await self._browser_is_gone():
+                # not release(): it drops kept tabs, and Chrome may still run (T-25399)
                 for target in list(self.marked):
                     login_seal.mark_internal(target, False)
                     login_seal.mark_webui(target, False)

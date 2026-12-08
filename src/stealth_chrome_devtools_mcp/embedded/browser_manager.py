@@ -21,7 +21,6 @@ from stealth_chrome_devtools_mcp.embedded import (
     desktop_launch,
     google_rotation_guard,
     login_persistence,
-    login_seal,
     navigation_milestone,
     page_storage,
     process_exit,
@@ -227,7 +226,6 @@ class BrowserManager:
             in_memory_storage.remove_instance(instance_id)
         with contextlib.suppress(KeyError):
             dynamic_hook_system.remove_instance(instance_id)
-        login_seal.release_instance(instance_id)  # T-25399
         debug_logger.log_info(
             "browser_manager",
             "discard_instance",
@@ -831,7 +829,6 @@ class BrowserManager:
             if not process_exit.browser_is_alive(data["browser"]):
                 tool_errors.note_dead_on_close(instance_id)  # F-1022
             self._spawn_diagnostics.pop(instance_id, None)
-            login_seal.release_instance(instance_id)  # T-25399: no tool names its tabs
             proxy_forwarder = self._proxy_forwarders.pop(instance_id, None)
             # F-899: the store cross-checks `_instances`, so no `await` may
             # separate the two — six awaits later it stranded a `stored` row.
