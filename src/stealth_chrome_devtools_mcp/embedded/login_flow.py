@@ -98,8 +98,8 @@ LOGIN_BUDGET_S = 120.0
 #: itself is not cancelled: it ends the seal when it finishes.
 CLEANUP_BUDGET_S = 30.0
 #: The cleanup's own steps. A step that runs out leaves the tab NOT known closed, and
-#: a tab not known closed stays sealed for good (``login_seal.end(..., unclosed)``),
-#: so a browser that never answers costs a hidden tab, never an exposed one.
+#: a tab not known closed stays sealed (``login_seal.end(..., unclosed)``) until it is
+#: gone, so a browser that never answers costs a hidden tab, never an exposed one.
 CLEAR_BUDGET_S = 10.0
 CLOSE_BUDGET_S = 15.0
 POLL_S = 0.4
@@ -376,9 +376,8 @@ _STRAY_SCANS = 3
 async def _discard_strays(
     browser: Browser, instance_id: str, known: list[str], hold: frozenset[str]
 ) -> None:
-    """Close every tab that appeared since ``known`` was read (the login's own,
-    that nothing holds yet), then end the hold. A tab that will not close is kept
-    sealed for good."""
+    """Close every tab that appeared since ``known`` was read (the login's own, that
+    nothing holds yet), then end the hold. A tab that will not close is kept sealed."""
     stray: set[str] = set()
     try:
         for scan in range(_STRAY_SCANS):
@@ -430,7 +429,7 @@ async def _provider(
 #: Said when the login tab could not be closed (it stays sealed, hidden from tools).
 UNCLOSED_NOTE = (
     "; the login's own tab could not be closed and stays hidden from every tool "
-    "until the backend restarts"
+    "until Chrome closes it or the browser is closed"
 )
 _CLOSE_ATTEMPTS = 3
 _CLOSE_RETRY_S = 0.3
@@ -496,16 +495,17 @@ async def _close_tab(
     ``False`` both for "already gone" and for "Chrome refused", so the answer is
     read from the browser's own target list."""
     browser = await browser_manager.get_browser(instance_id)
+    if browser is None or tab_open.is_closed(browser):
+        return True  # T-25399: closed under the login; no tool can name its tab
     target = tab.target.target_id
     for attempt in range(_CLOSE_ATTEMPTS):
         try:
             await browser_manager.close_tab(instance_id, str(target))
-            if browser is not None and not await _is_open(browser, str(target)):
+            if not await _is_open(browser, str(target)):
                 return True
-            if browser is not None:
-                await tab_open.send(browser, cdp.target.close_target, target)
-                if not await _is_open(browser, str(target)):
-                    return True
+            await tab_open.send(browser, cdp.target.close_target, target)
+            if not await _is_open(browser, str(target)):
+                return True
         except Exception as error:  # noqa: BLE001  PERMANENT(a failed close is retried, then reported by the caller)
             _warn("_close_tab", f"closing the tab failed ({type(error).__name__})")
         if attempt < _CLOSE_ATTEMPTS - 1:

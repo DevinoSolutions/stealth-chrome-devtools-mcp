@@ -774,8 +774,7 @@ class _Guard:
         session = self.sessions.pop(target, None)
         if session is not None:
             self.parents.pop(session, None)
-        login_seal.mark_internal(target, False)
-        login_seal.mark_webui(target, False)
+        login_seal.release(target)  # its marks, and a tab kept sealed (T-25399)
         self.marked.discard(target)
         if target in self.inspectors:
             self.inspectors.discard(target)
