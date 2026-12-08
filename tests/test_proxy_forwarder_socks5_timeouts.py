@@ -427,6 +427,36 @@ async def test_socks5_an_os_level_connect_timeout_keeps_its_text_and_is_an_error
     assert "nothing within" not in _logged_warnings()
 
 
+@pytest.mark.asyncio
+async def test_socks5_an_os_level_timeout_in_a_read_names_the_stage_and_is_an_error(
+    short_waits, monkeypatch
+):
+    # The same OS timeout (ETIMEDOUT / WinError 10060) surfacing in a READ from the
+    # proxy: it keeps its own text, gains the stage the dial path names too, and is an
+    # error, not our wait running out.
+    with FakeSocks5Upstream() as upstream:
+        real_open_connection = asyncio.open_connection
+
+        async def reading_times_out_at_the_os(host=None, port=None, **kwargs):
+            reader, writer = await real_open_connection(host, port, **kwargs)
+            if port == upstream.port:
+
+                async def readexactly(_size):
+                    raise TimeoutError(10060, "the connection timed out")
+
+                reader.readexactly = readexactly
+            return reader, writer
+
+        monkeypatch.setattr(asyncio, "open_connection", reading_times_out_at_the_os)
+        async with _forwarding_to(upstream) as forwarder:
+            answer, _elapsed = await _client(forwarder)
+    assert answer == _FAILURE_REPLY
+    logged = _logged_errors()
+    assert "SOCKS5 greeting reply: the connection timed out" in logged
+    assert "nothing within" not in logged
+    assert "greeting reply" not in _logged_warnings()
+
+
 # --- Nothing is left pending when the forwarder closes --------------------------------
 
 

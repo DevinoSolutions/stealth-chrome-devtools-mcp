@@ -125,6 +125,17 @@ def bindable_port(preferred: int, *, force_new: bool = False) -> int:
     return replacement
 
 
+def _named_timeout(error: TimeoutError, what: str, limit: float) -> TimeoutError:
+    """The `TimeoutError` to raise for a SOCKS5 wait that ended with `error`: it
+    names the stage (`what`) either way. Our own `asyncio.timeout` running out has no
+    errno and says how long it waited; the OS's own timeout (ETIMEDOUT, WinError
+    10060) has one, keeps its text and the errno that makes the log an error, not a
+    warning, because the connection failed rather than idled."""
+    if error.errno is not None:
+        return TimeoutError(error.errno, f"SOCKS5 {what}: {error.strerror}")
+    return TimeoutError(f"SOCKS5 {what}: nothing within {limit:g}s")
+
+
 class _SocksUpstreamRefusalError(Exception):
     """The upstream SOCKS5 proxy answered in a way that ends this tunnel."""
 
@@ -516,15 +527,8 @@ class AuthenticatedProxyForwarder:
                     host=self.fw_host, port=self.fw_port
                 )
         except TimeoutError as error:
-            if error.errno is not None:
-                # The OS's own timeout (WinError 10060): its text is the truth, and it
-                # is a failed dial, not our wait running out.
-                raise TimeoutError(
-                    error.errno, f"SOCKS5 connect to upstream: {error.strerror}"
-                ) from error
-            raise TimeoutError(
-                "SOCKS5 connect to upstream: nothing within "
-                f"{UPSTREAM_CONNECT_TIMEOUT_SECONDS:g}s"
+            raise _named_timeout(
+                error, "connect to upstream", UPSTREAM_CONNECT_TIMEOUT_SECONDS
             ) from error
 
     @staticmethod
@@ -542,9 +546,7 @@ class AuthenticatedProxyForwarder:
             async with asyncio.timeout(limit):
                 return await stream.readexactly(size)
         except TimeoutError as error:
-            if error.errno is not None:  # the OS's own timeout keeps its own text
-                raise
-            raise TimeoutError(f"SOCKS5 {what}: nothing within {limit:g}s") from error
+            raise _named_timeout(error, what, limit) from error
 
     @classmethod
     async def _socks_read_address(
