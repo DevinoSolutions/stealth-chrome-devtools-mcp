@@ -562,6 +562,8 @@ def test_a_timeout_on_a_budget_cut_short_does_not_replace_the_drop_it_followed(l
     "too slowly" for it replaced the drop the listener had been seen making and sent
     that to the client's queued calls (``refusal_for``) on every later heal. The same
     timeout of a budget nobody cut short is still the listener's."""
+    import httpx
+
     state = {"behave": resets_the_connection}
 
     def behave(conn, request, listener):
@@ -572,10 +574,10 @@ def test_a_timeout_on_a_budget_cut_short_does_not_replace_the_drop_it_followed(l
     dropped = backend_trust.seen_for(seat.url)
     assert "dropped the connection" in (dropped or "")
     state["behave"] = never_answers
-    with pytest.raises(Exception, match="did not finish"):
+    with pytest.raises(httpx.TimeoutException):
         backend_trust.vouch_url(seat.url, seconds=0.05, cut_short=True)
     assert backend_trust.seen_for(seat.url) == dropped
     assert backend_trust.refusal_for(seat.url) is None
-    with pytest.raises(Exception, match="did not finish"):
+    with pytest.raises(httpx.TimeoutException):
         backend_trust.vouch_url(seat.url, seconds=0.05)  # nobody cut it short
     assert "too slowly" in (backend_trust.refusal_for(seat.url) or "")
