@@ -89,12 +89,18 @@ What the wait lets through that main refused: a page that, on a key, drops the f
 NOWHERE (``blur()``) and gives it back to the field within the bound, so every key
 after the first waits for it. Keys are sent only while the field holds the focus (none
 while it waits), so what remains is what the page can do with the field in between,
-which it can do without any key of ours (it is the page's own field). One case is not
-told from a blur and is waited for: a field inside an iframe whose focus moves to the
-PARENT document leaves the field's own document with no focused element. That is not
-changed by this rule; the question that would tell (whether the document has the
-focus) is not asked, because it is also false for a window nobody focused, which was
-not measured.
+which it can do without any key of ours (it is the page's own field). The refusal at
+once restores main's behaviour only for a focus that STAYS on another element. A page
+that hides its events from the watch, moves the focus to E, lets the text land there,
+calls ``E.blur()`` and gives the field the focus from a timer is still waited for (the
+focus went nowhere when it was read); main has the same hole when the page refocuses
+synchronously, so it is not a regression. An editable body (``contenteditable`` or
+``designMode``) is not nowhere: it takes keys, and is refused at once. A field inside
+an iframe whose focus moves to the PARENT document is not told from a blur: measured,
+a same-origin iframe's document then answers ``BODY`` as its focused element (and
+``hasFocus()`` false), so it is waited for. A cross-origin frame was not measured. The
+question that would tell (whether the document has the focus) is not asked, because it
+is also false for a window nobody focused, which was not measured.
 
 A key's text goes to whatever holds the focus AFTER ``keydown``, and the next check
 cannot see a focus that was moved away and given back in between (on ``keyup``, on
