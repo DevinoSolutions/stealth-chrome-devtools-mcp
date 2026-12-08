@@ -391,6 +391,8 @@ class FakeTextField(AppliesOverCdp):
         #: the key watch's counts of events at another element / at this one
         self.outside = 0
         self.inside = 0
+        #: whether what holds the focus (not this node) is a frame (T-25326)
+        self.framed = False
         #: a node of its own, as a real one is: a successor is a NEW backend id
         self.backend_node_id = cdp_dom.BackendNodeId(next(_NODE_IDS))
         #: what the idle read answers (nothing in particular holds the focus)
@@ -455,6 +457,7 @@ class FakeTextField(AppliesOverCdp):
             "outside": self.outside,
             "inside": self.inside,
             "whole": bool(self.inside),
+            "framed": self.framed and not self.focused,
         }
         if "if (true && watch" in js_function:  # the draining form of the read
             self.outside = self.inside = 0

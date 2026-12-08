@@ -574,19 +574,19 @@ async def test_an_honest_page_is_not_refused(
 
 
 async def test_a_field_the_page_does_not_give_the_focus_back_to_is_refused_after_the_bound(
-    fixture_app_server, tmp_empty_root, close, monkeypatch
+    fixture_app_server, tmp_empty_root, close
 ):
     """T-25326: the wait for a blurred field is bounded. The page blurs the field on
-    ``input`` and focuses it again 2.5 s later, past the bound (shortened to 0.5 s here):
-    the second key is refused with the sentence it always had, after the bound and not
-    before it, and nothing more is typed, here or in the other field."""
-    monkeypatch.setattr(element_focus, "RETURN_SECONDS", 0.5)
+    ``input`` and focuses it again 2 s after the bound ends (4 s): the second key is
+    refused with the sentence it always had, after the whole bound and long before the
+    timer, and nothing more is typed, here or in the other field."""
+    late = int((element_focus.RETURN_SECONDS + 2.0) * 1000)
     iid = await _page(
         fixture_app_server,
         js=(
             "(() => { const tb = document.getElementById('tb');"
             " tb.addEventListener('input', () => { tb.blur();"
-            " setTimeout(() => tb.focus(), 2500); }); return true; })()"
+            f" setTimeout(() => tb.focus(), {late}); }}); return true; }})()"
         ),
     )
     try:
@@ -595,9 +595,104 @@ async def test_a_field_the_page_does_not_give_the_focus_back_to_is_refused_after
             await _call("type_text", iid, "#tb", "hello", 0)
         waited = asyncio.get_running_loop().time() - started
 
-        assert waited >= 0.45
+        assert element_focus.RETURN_SECONDS - 0.1 <= waited < late / 1000 - 1.5
         assert await _value(iid, "tb") == "h"
         assert await _value(iid, "other") == ""
+    finally:
+        await close(instance_id=iid)
+
+
+async def test_a_page_that_refocuses_late_on_every_key_costs_the_wait_on_every_key(
+    fixture_app_server, tmp_empty_root, close
+):
+    """T-25326: a timer 0.5 s after each key (1.5 s inside the bound) is waited for at
+    every key: 4 waits for 5 keys, so the call takes about 2 s, not 0, and answers
+    ``True``. That is the cost the CHANGELOG states per key."""
+    iid = await _page(
+        fixture_app_server,
+        js=(
+            "(() => { const tb = document.getElementById('tb');"
+            " tb.addEventListener('input', () => { tb.blur();"
+            " setTimeout(() => tb.focus(), 500); }); return true; })()"
+        ),
+    )
+    try:
+        started = asyncio.get_running_loop().time()
+        assert await _call("type_text", iid, "#tb", "hello", 0) is True
+        took = asyncio.get_running_loop().time() - started
+
+        assert took >= 1.5
+        assert await _value(iid, "tb") == "hello"
+        assert await _value(iid, "other") == ""
+    finally:
+        await close(instance_id=iid)
+
+
+#: A page whose ``keydown`` on the field takes the focus into an iframe's input (the key's
+#: text goes there) and gives it back to the field 100 ms later: every question asked
+#: after that finds the focus back, and the watch is armed in the top frame only.
+_FRAME_STEAL = """(() => {
+  const tb = document.getElementById('tb'), fr = document.getElementById('fr');
+  tb.addEventListener('keydown', () => {
+    fr.contentDocument.getElementById('fi').focus();
+    setTimeout(() => tb.focus(), 100);
+  });
+  return true;
+})()"""
+_FRAME_PAGE = (
+    '<input id="tb"><input id="other"><iframe id="fr" srcdoc="<input id=fi>"></iframe>'
+)
+
+
+async def test_a_focus_that_went_into_a_frame_is_refused_without_waiting_for_it_back(
+    fixture_app_server, tmp_empty_root, close
+):
+    """T-25326 review: the wait must not turn the held-focus question into a gift to a
+    page that moves the focus into an iframe and gives it back within the bound. The
+    watch cannot hear a key typed in another document, so that question is what stops
+    such a page. Measured here, Chrome on Windows, a same-origin ``srcdoc`` frame: the
+    call is refused at key 1 of 5 in well under the bound (half of it asserted), and
+    NO field holds any text (the iframe's holds 0 characters: Chrome drops a key whose
+    ``keydown`` or ``keypress`` moves the focus into another frame, and ``beforeinput``
+    leaves it in the field). So no text was seen to land in a frame; what the pin
+    holds is that the call does not wait for, and type on after, a focus in a frame.
+    Without the frame check it waits ~100 ms per key and types all five (red)."""
+    iid = await _page(fixture_app_server, _FRAME_PAGE, _FRAME_STEAL)
+    try:
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(Exception, match="no longer held the focus after 1 of 5"):
+            await _call("type_text", iid, "#tb", "hello", 0)
+        took = asyncio.get_running_loop().time() - started
+
+        assert took < element_focus.RETURN_SECONDS / 2
+        inner = (
+            "document.getElementById('fr').contentDocument.getElementById('fi').value"
+        )
+        assert await eval_js(iid, inner) == ""
+        assert await _value(iid, "tb") == ""
+        assert await _value(iid, "other") == ""
+    finally:
+        await close(instance_id=iid)
+
+
+async def test_known_limit_a_hidden_event_and_a_focus_that_comes_back_in_time_is_true(
+    fixture_app_server, tmp_empty_root, close
+):
+    """KNOWN LIMIT of T-25326, stated as it is: a page that hides the events from the
+    watch (above) AND moves the focus to another element of the SAME document on one key
+    and back from a 50 ms timer is waited for: the call answers ``True`` with ``h`` in
+    the other field, where the held-focus question alone refused it after that key. A
+    page written against this tool; not a frame (that one is refused at once)."""
+    iid = await _page(
+        fixture_app_server,
+        js=_steal(cond="e.key === 'h'", back="setTimeout(() => tb.focus(), 50);"),
+    )
+    try:
+        assert await eval_js(iid, _HIDE) is True
+        assert await _call("type_text", iid, "#tb", "hello") is True
+
+        assert await _value(iid, "other") == "h"
+        assert await _value(iid, "tb") == "ello"
     finally:
         await close(instance_id=iid)
 

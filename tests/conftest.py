@@ -606,7 +606,8 @@ def instant_element_wait(monkeypatch):
     Zeroes the recovery settle (``_SETTLE_SECONDS``), F-884's selector wait
     (``_DEFAULT_WAIT_SECONDS``) and its poll interval (``_POLL_SECONDS``), and the wait
     for a field to get the focus back before a key is refused
-    (``element_focus.RETURN_SECONDS``, T-25326). The
+    (``element_focus.RETURN_SECONDS`` and its poll pause, T-25326: the wait still reads
+    once). The
     code paths still run (``sleep(0)``, one query per poll); only their
     durations go, so the production waits are unchanged.
 
@@ -623,6 +624,7 @@ def instant_element_wait(monkeypatch):
     monkeypatch.setattr(element_resolution, "_DEFAULT_WAIT_SECONDS", 0.0)
     monkeypatch.setattr(element_resolution, "_POLL_SECONDS", 0.0)
     monkeypatch.setattr(element_focus, "RETURN_SECONDS", 0.0)
+    monkeypatch.setattr(element_focus, "RETURN_POLL_SECONDS", 0.0)
 
 
 @pytest.fixture()

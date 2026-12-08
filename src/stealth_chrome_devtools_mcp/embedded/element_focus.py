@@ -61,9 +61,13 @@ holding it. :func:`returns` waits for the SAME node to hold the focus again,
 :data:`RETURN_SECONDS` at most, by reading only. Measured (headless Chrome on
 Windows, 50 calls of 18 keys, ``delay_ms=0``): that page's timer ran 9 ms after the
 key at the median and 17.8 ms at the most (856 timers), and the wait took 11 ms at
-the median and 27 ms at the most. The 1 s bound is 55 times the slowest timer and
-as long as the late timers of T-24787 (up to about 1 s on a loaded runner): a longer
-bound only lengthens the refusal of a page that does not give the focus back.
+the median and 27 ms at the most. The 2 s bound is 110 times the slowest timer and
+twice the late timers of T-24787 (up to about 1 s on a loaded runner; macOS is not
+measured): a longer bound only lengthens the refusal of a page that does not give the
+focus back, and the wait of a page that gives it back late on every key, per key.
+The wait is not for a focus in a FRAME (:data:`FRAME_TAGS`): the watch is armed in the
+field's frame only, so a page that takes the focus into an iframe and gives it back
+would otherwise be typed into, unseen.
 
 :func:`fingerprint` is what a successor is compared with (see ``text_entry.Entry``): a
 page that replaces the field before the first key may have left a DIFFERENT element
@@ -92,18 +96,27 @@ if TYPE_CHECKING:
 #: script that threw reads as ``null`` for a node of another process.
 GONE = "gone"
 
-#: ``connected`` and ``held`` for ``field``, in a script that has ``native`` (the
-#: login's own, or :data:`page_natives.WRAPPER_JS`'s). ``held`` is false for a node that
-#: is not connected: it has no tree to hold a focus in. ``__HOST__`` is whether a node
-#: inside the focused ``contenteditable`` host counts (see the module docstring).
+#: The elements that hold another browsing context: a focus that sits in one of them
+#: is a focus in ANOTHER FRAME, which the watch (armed in the field's own frame) cannot
+#: see keys arrive in. ``object`` and ``embed`` are in because either can host a
+#: document, and a key typed while they hold the focus goes into it.
+FRAME_TAGS = ("IFRAME", "FRAME", "OBJECT", "EMBED")
+
+#: ``connected``, ``held`` and ``framed`` for ``field``, in a script that has ``native``
+#: (the login's own, or :data:`page_natives.WRAPPER_JS`'s). ``held`` is false for a
+#: node that is not connected: it has no tree to hold a focus in. ``__HOST__`` is
+#: whether a node inside the focused ``contenteditable`` host counts (see the module
+#: docstring).
 _HELD = (
-    "\n"
-    + click_target.CONNECTIVITY_JS
-    + """
+    (
+        "\n"
+        + click_target.CONNECTIVITY_JS
+        + """
 const connected = connectivity(field) === "__YES__";
 const caret = (node) => native(Selection, 'anchorNode').call(
     native(Document, 'getSelection').call(native(Node, 'ownerDocument').call(node)));
 let held = false;
+let framed = false;
 if (connected) {
     const root = native(Node, 'getRootNode').call(field);
     const kind = native(Node, 'nodeType').call(root) === 11 ? ShadowRoot : Document;
@@ -113,8 +126,13 @@ if (connected) {
         && native(HTMLElement, 'isContentEditable').call(field)
         && native(Node, 'contains').call(active, field)
         && native(Node, 'contains').call(field, caret(field)));
+    framed = !held && active !== null && __FRAMES__.includes(
+        native(Element, 'tagName').call(active));
 }"""
-).replace("__YES__", click_target.CONNECTED_YES)
+    )
+    .replace("__YES__", click_target.CONNECTED_YES)
+    .replace("__FRAMES__", repr(list(FRAME_TAGS)))
+)
 
 #: The strict form, for a script that goes on to ask something else of the field.
 HELD_JS = _HELD.replace("__HOST__", "false")
@@ -223,7 +241,7 @@ def _ask(*, host: bool, drain: bool) -> str:
         + page_natives.NATIVE_JS
         + _HELD.replace("__HOST__", "true" if host else "false")
         + _WATCH_READ.replace("__DRAIN__", "true" if drain else "false")
-        + f"return connected ? {{held, outside, inside, whole}} : '{GONE}'; }}"
+        + f"return connected ? {{held, outside, inside, whole, framed}} : '{GONE}'; }}"
     )
 
 
@@ -239,12 +257,15 @@ class Reading(NamedTuple):
     trusted input events reached another element (``outside``) and the field
     (``inside``) since the last drained read, and whether the field heard BOTH a
     ``beforeinput`` and an ``input`` (``whole``: the two halves of one edit, each at the
-    field; the login asks it of every key)."""
+    field; the login asks it of every key), and, for a node that does not hold the
+    focus, whether what holds it is a frame (``framed``, :data:`FRAME_TAGS`: the focus
+    is in ANOTHER DOCUMENT, where the watch cannot hear a key)."""
 
     held: bool
     outside: int
     inside: int
     whole: bool
+    framed: bool = False
 
 
 def reading(answer: object) -> Reading | None:
@@ -256,14 +277,15 @@ def reading(answer: object) -> Reading | None:
     if isinstance(answer, dict):
         held = answer.get("held")
         outside, inside = answer.get("outside"), answer.get("inside")
-        whole = answer.get("whole")
+        whole, framed = answer.get("whole"), answer.get("framed")
         if (
             isinstance(held, bool)
             and isinstance(outside, int)
             and isinstance(inside, int)
             and isinstance(whole, bool)
+            and isinstance(framed, bool)
         ):
-            return Reading(held, outside, inside, whole)
+            return Reading(held, outside, inside, whole, framed)
     raise page_natives.ReadError(
         "the page could not say whether the element holds the focus: it answered "
         f"with {type(answer).__name__}"
@@ -389,10 +411,12 @@ async def holds(element: Element) -> bool:
 
 
 #: How long :func:`returns` waits for a field that does not hold the focus to get it
-#: back, in seconds (T-25326). It is the most a page that takes the focus from the field
-#: and does not give it back can cost a call: once, as the call is refused at the end of
-#: it. It has to exceed how late a page's own timer runs (see the module docstring).
-RETURN_SECONDS = 1.0
+#: back, in seconds (T-25326). It is what a page that takes the focus from the field and
+#: does not give it back adds to the call that is refused for it (once), and what a
+#: page that gives it back late on EVERY key adds to EVERY key (up to this much each:
+#: 5 keys, 10 s). It has to exceed how late a page's own timer runs (see the module
+#: docstring).
+RETURN_SECONDS = 2.0
 
 #: The pause between two reads of :func:`returns`, in seconds.
 RETURN_POLL_SECONDS = 0.005
@@ -404,12 +428,17 @@ async def returns(element: Element) -> bool:
     key can reach whatever holds the focus meanwhile. It answers for THE SAME node and
     for no other: a page that gives the focus to another element and leaves it there
     is a ``False`` after the bound, exactly what the caller refused before this wait
-    existed. A node that leaves its document while it waits raises, as :func:`read`
-    does."""
+    existed. It stops at once, ``False``, when what holds the focus is a frame
+    (:attr:`Reading.framed`): a key typed there is in another document, which the
+    watch cannot hear, and a page that gives the focus back shortly after would hide
+    it. It reads at least once, whatever the bound. A node that leaves its document
+    while it waits raises, as :func:`read` does."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + RETURN_SECONDS
-    while loop.time() < deadline:
+    while True:
         await asyncio.sleep(RETURN_POLL_SECONDS)
-        if await holds(element):
+        answer = await read(element, drain=False)
+        if answer.held:
             return True
-    return False
+        if answer.framed or loop.time() >= deadline:
+            return False
