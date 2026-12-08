@@ -167,7 +167,9 @@ _POLL_ATTEMPT_SECONDS = 10.0
 #: is less than a loopback exchange takes on a loaded machine: an attempt started on the
 #: last sliver of the deadline timed out on any listener, and that timeout wrote "too
 #: slowly to prove itself" over what the earlier attempts had seen (a connection the
-#: listener reset), then ended the wait on it. A sliver is not an attempt.
+#: listener reset), then ended the wait on it. A sliver is not an attempt. A poll with
+#: more than this and less than ``backend_token.PROOF_SECONDS`` is still cut short, and
+#: says so to ``avouch`` (``cut_short``), so its timeout does not replace a drop.
 _POLL_MIN_ATTEMPT_SECONDS = 0.25
 #: How long a listener that will not prove itself is waited on before the wait gives
 #: up on it (T-23694): a cold start races its own registry record, a replaced
@@ -530,7 +532,7 @@ async def await_ready(
     ) as client:
         while (left := deadline - time.monotonic()) > 0:
             if attempted and left < _POLL_MIN_ATTEMPT_SECONDS:
-                break  # too little left for a proof to finish: what was seen stands
+                break  # too little left for a proof: the wait ends on what it saw
             attempted = True
             refused = False
             attempt = min(_POLL_ATTEMPT_SECONDS, left)  # never past the deadline
@@ -538,7 +540,11 @@ async def await_ready(
                 proved = (
                     None
                     if _WITHHOLD.get()
-                    else await backend_trust.avouch(url, budget_seconds=attempt)
+                    else await backend_trust.avouch(
+                        url,
+                        budget_seconds=attempt,
+                        cut_short=attempt < backend_token.PROOF_SECONDS,
+                    )
                 )
                 if isinstance(proved, str):
                     # The token is not sent, but the wait goes on: the listener may

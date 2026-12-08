@@ -471,6 +471,7 @@ def test_the_proxy_keeps_a_queued_call_waiting_when_the_listener_resets(
 
     errors = asyncio.run(run())
     assert not [e for e in errors if "could not be shown" in e], errors
+    assert not [e for e in errors if "too slowly" in e], errors
     assert seat.tokens == []
     assert "dropped the connection" in (backend_trust.seen_for(seat.url) or "")
 
@@ -500,10 +501,13 @@ def _wait_on_a_clock_that_only_the_wait_moves(
 
     budgets: list[float] = []
 
-    async def dropped(_url, _who=None, budget_seconds=bt.PROOF_SECONDS):
+    async def dropped(
+        _url, _who=None, budget_seconds=bt.PROOF_SECONDS, cut_short=False
+    ):
         import httpx
 
         budgets.append(budget_seconds)
+        assert cut_short == (budget_seconds < bt.PROOF_SECONDS)
         now[0] += cost
         raise httpx.ReadError("dropped without an answer")
 
@@ -538,8 +542,7 @@ def test_no_proof_is_started_with_a_sliver_of_the_deadline_to_finish_in(
     )
     assert ready is False
     assert len(budgets) > 3, budgets  # it polled; it did not give up at once
-    # no attempt after the first starts with less than a proof can be expected to take
-    assert min(budgets) >= 0.1, budgets
+    assert min(budgets) >= backend_probe._POLL_MIN_ATTEMPT_SECONDS, budgets
 
 
 def test_a_deadline_shorter_than_one_attempt_still_gets_its_one_attempt(monkeypatch):
@@ -551,3 +554,28 @@ def test_a_deadline_shorter_than_one_attempt_still_gets_its_one_attempt(monkeypa
     )
     assert ready is False
     assert budgets == [0.05]
+
+
+def test_a_timeout_on_a_budget_cut_short_does_not_replace_the_drop_it_followed(listen):
+    """T-26229: the readiness wait gives its last poll what is left of its deadline. A
+    proof that cannot finish in that is no evidence about the listener, and recording
+    "too slowly" for it replaced the drop the listener had been seen making and sent
+    that to the client's queued calls (``refusal_for``) on every later heal. The same
+    timeout of a budget nobody cut short is still the listener's."""
+    state = {"behave": resets_the_connection}
+
+    def behave(conn, request, listener):
+        state["behave"](conn, request, listener)
+
+    seat = listen(behave)
+    assert backend_probe.probe(seat.url, 1.5) == "dead"
+    dropped = backend_trust.seen_for(seat.url)
+    assert "dropped the connection" in (dropped or "")
+    state["behave"] = never_answers
+    with pytest.raises(Exception, match="did not finish"):
+        backend_trust.vouch_url(seat.url, seconds=0.05, cut_short=True)
+    assert backend_trust.seen_for(seat.url) == dropped
+    assert backend_trust.refusal_for(seat.url) is None
+    with pytest.raises(Exception, match="did not finish"):
+        backend_trust.vouch_url(seat.url, seconds=0.05)  # nobody cut it short
+    assert "too slowly" in (backend_trust.refusal_for(seat.url) or "")
