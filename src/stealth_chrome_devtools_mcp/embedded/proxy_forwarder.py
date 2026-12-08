@@ -494,11 +494,12 @@ class AuthenticatedProxyForwarder:
             await self._close_writer(remote_writer, writer)
 
     def _log_socks_failure(self, error: Exception) -> None:
-        """A timeout is a normal condition (a slow site, an idle socket): a warning,
-        as the HTTP path's 504 is not an error. Anything else that ends the
-        handshake is an error."""
+        """Our own wait running out is a normal condition (a slow site, an idle
+        socket): a warning, as the HTTP path's 504 is not an error. Anything else
+        that ends the handshake, an OS-level timeout included, is an error."""
         context = {"scheme": self.scheme}
-        if isinstance(error, TimeoutError):
+        # Our own wait running out has no errno; the OS's timeout (a failed dial) has.
+        if isinstance(error, TimeoutError) and error.errno is None:
             debug_logger.log_warning(
                 "proxy_forwarder", "socks_timeout", str(error), context, error=error
             )
@@ -515,6 +516,12 @@ class AuthenticatedProxyForwarder:
                     host=self.fw_host, port=self.fw_port
                 )
         except TimeoutError as error:
+            if error.errno is not None:
+                # The OS's own timeout (WinError 10060): its text is the truth, and it
+                # is a failed dial, not our wait running out.
+                raise TimeoutError(
+                    error.errno, f"SOCKS5 connect to upstream: {error.strerror}"
+                ) from error
             raise TimeoutError(
                 "SOCKS5 connect to upstream: nothing within "
                 f"{UPSTREAM_CONNECT_TIMEOUT_SECONDS:g}s"
@@ -535,6 +542,8 @@ class AuthenticatedProxyForwarder:
             async with asyncio.timeout(limit):
                 return await stream.readexactly(size)
         except TimeoutError as error:
+            if error.errno is not None:  # the OS's own timeout keeps its own text
+                raise
             raise TimeoutError(f"SOCKS5 {what}: nothing within {limit:g}s") from error
 
     @classmethod
@@ -543,19 +552,18 @@ class AuthenticatedProxyForwarder:
         stream: asyncio.StreamReader,
         atyp: int,
         what: str,
-        bound: float | None = None,
     ) -> bytes:
         """Read the ADDR and PORT that follow an ATYP, as they arrived."""
         if atyp == _SOCKS5_ATYP_IPV4:
-            address = await cls._socks_read(stream, 4, what, bound)
+            address = await cls._socks_read(stream, 4, what)
         elif atyp == _SOCKS5_ATYP_IPV6:
-            address = await cls._socks_read(stream, 16, what, bound)
+            address = await cls._socks_read(stream, 16, what)
         elif atyp == _SOCKS5_ATYP_DNS:
-            length = await cls._socks_read(stream, 1, what, bound)
-            address = length + await cls._socks_read(stream, length[0], what, bound)
+            length = await cls._socks_read(stream, 1, what)
+            address = length + await cls._socks_read(stream, length[0], what)
         else:
             raise ValueError(f"Unsupported SOCKS address type: {atyp}")
-        return address + await cls._socks_read(stream, 2, what, bound)
+        return address + await cls._socks_read(stream, 2, what)
 
     @classmethod
     async def _socks_read_request(cls, reader: asyncio.StreamReader) -> bytes:
@@ -605,11 +613,11 @@ class AuthenticatedProxyForwarder:
 
         remote_writer.write(request)
         await remote_writer.drain()
-        what, limit = "connect reply", UPSTREAM_TUNNEL_TIMEOUT_SECONDS
-        head = await read(remote_reader, 4, what, limit)
-        return head + await self._socks_read_address(
-            remote_reader, head[3], what, limit
-        )
+        # Only the 4-byte head waits for the proxy to reach the site; the address
+        # and port that follow it are already on their way.
+        what = "connect reply"
+        head = await read(remote_reader, 4, what, UPSTREAM_TUNNEL_TIMEOUT_SECONDS)
+        return head + await self._socks_read_address(remote_reader, head[3], what)
 
     @staticmethod
     async def pipe(
