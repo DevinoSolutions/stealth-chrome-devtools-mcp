@@ -19,7 +19,9 @@ write reached is read off the page itself and not off the tool's answer.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import time
 
 import pytest
 
@@ -120,6 +122,24 @@ async def _page(fixture_app_server, body: str) -> str:
         "e.target.id), true); return true; })()",
     )
     return iid
+
+
+async def _until_loaded_on(iid: str, hostname: str, within: float = 15.0) -> None:
+    """Poll (a real sleep between polls) until the tab is a loaded page of ``hostname``."""
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        with contextlib.suppress(Exception):  # the old page's context goes away
+            if (
+                await eval_js(
+                    iid,
+                    f"location.hostname === {hostname!r}"
+                    " && document.readyState === 'complete'",
+                )
+                is True
+            ):
+                return
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"the tab never finished loading a page of {hostname}")
 
 
 async def _clicked(iid: str) -> list[str]:
@@ -438,7 +458,7 @@ async def test_a_navigation_to_another_origin_between_resolution_and_re_run_stil
         if element and not state["done"]:
             state["done"] = True
             await eval_js(iid, f"location.href = 'http://localhost:{port}/{PAGE}'")
-            await asyncio.sleep(1.5)
+            await _until_loaded_on(iid, "localhost")
         return element
 
     monkeypatch.setattr(dom_handler, "resolve_element", resolve)
