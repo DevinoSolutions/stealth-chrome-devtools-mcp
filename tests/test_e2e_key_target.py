@@ -675,24 +675,44 @@ async def test_a_focus_that_went_into_a_frame_is_refused_without_waiting_for_it_
         await close(instance_id=iid)
 
 
-async def test_known_limit_a_hidden_event_and_a_focus_that_comes_back_in_time_is_true(
+async def test_a_hidden_event_and_a_focus_that_goes_to_another_element_and_back_is_refused(
     fixture_app_server, tmp_empty_root, close
 ):
-    """KNOWN LIMIT of T-25326, stated as it is: a page that hides the events from the
-    watch (above) AND moves the focus to another element of the SAME document on one key
-    and back from a 50 ms timer is waited for: the call answers ``True`` with ``h`` in
-    the other field, where the held-focus question alone refused it after that key. A
-    page written against this tool; not a frame (that one is refused at once)."""
+    """T-25326 review round 2: the wait is for a focus that went NOWHERE. A page that
+    hides the events from the watch (above) and moves the focus to ANOTHER ELEMENT of
+    the same document on a key and back from a 50 ms timer is refused at once, after
+    that key, exactly as on main: ``h`` is in the other field (what main allows: one
+    key's text), nothing is in this one, and nothing more is typed."""
     iid = await _page(
         fixture_app_server,
         js=_steal(cond="e.key === 'h'", back="setTimeout(() => tb.focus(), 50);"),
     )
     try:
         assert await eval_js(iid, _HIDE) is True
-        assert await _call("type_text", iid, "#tb", "hello") is True
+        with pytest.raises(Exception, match="no longer held the focus after 1 of 5"):
+            await _call("type_text", iid, "#tb", "hello")
 
         assert await _value(iid, "other") == "h"
-        assert await _value(iid, "tb") == "ello"
+        assert await _value(iid, "tb") == ""
+    finally:
+        await close(instance_id=iid)
+
+
+async def test_a_plain_blur_leaves_the_body_holding_the_focus(
+    fixture_app_server, tmp_empty_root, close
+):
+    """What the wait is for, on the real browser: ``blur()`` leaves the document's
+    focused element as the body (the refocus-timer page's state while it waits), and a
+    page that gives the focus to another element leaves that element."""
+    iid = await _page(fixture_app_server)
+    try:
+        read = (
+            "(() => { const tb = document.getElementById('tb');"
+            " tb.focus(); tb.blur(); const a = document.activeElement.tagName;"
+            " document.getElementById('other').focus();"
+            " return a + ',' + document.activeElement.id; })()"
+        )
+        assert await eval_js(iid, read) == "BODY,other"
     finally:
         await close(instance_id=iid)
 

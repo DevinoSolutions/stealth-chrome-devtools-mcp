@@ -69,35 +69,32 @@ handler moves the focus and leaves it there costs at most ONE key's text elsewhe
 and then the call stops and says so (a page that hides the events from the watch is the
 limit named below).
 
-A field that does not hold the focus there is not refused at once (T-25326): a page that
-blurs it on ``input`` and focuses it again from a timer has the focus back a few
-milliseconds after the key, and ``delay_ms=0`` asks before the timer ran. So the field
-gets :data:`element_focus.RETURN_SECONDS` to have it back
-(:func:`element_focus.returns`, reads only: no key and no ``DOM.focus`` while it
-waits, and only THIS node getting the focus ends it). A key whose text the watch saw
-arrive at another element is refused without waiting, and so is a focus that sits in a
-FRAME (an ``iframe``, ``frame``, ``object`` or ``embed`` holds it): the watch is armed
-in the field's own frame, a key typed into another document is invisible to it, and
-before this wait the held-focus question was what stopped such a page after one key. A
-field that is not given the focus back is refused after the bound with the sentence it
-always had. The cost, in the worst case: a page that takes the focus for good adds the
-bound to the one call it refuses, once; a page that gives the focus back late after
-EVERY key adds up to the bound to every key (``RETURN_SECONDS`` is 2 s: 5 keys, 10 s).
-A field that holds the focus costs no wait at all.
+A field that does not hold the focus there is not always refused at once (T-25326): a
+page that blurs it on ``input`` and focuses it again from a timer has the focus back a
+few milliseconds after the key, and ``delay_ms=0`` asks before the timer ran. The wait
+is for a focus that went NOWHERE only (the document's focused element is its body, what
+a plain ``blur()`` leaves): the field gets :data:`element_focus.RETURN_SECONDS` to have
+it back (:func:`element_focus.returns`, reads only: no key and no ``DOM.focus`` while
+it waits, and only THIS node getting the focus ends it). A focus on ANOTHER ELEMENT (an
+input, a button, an editing host, an iframe) is refused at once, as it was before the
+wait, and so is a key whose text the watch saw arrive at another element; a read of
+the wait that finds another element holding the focus ends it there. A focus that
+stays nowhere is refused after the bound with the sentence it always had. The cost, in
+the worst case: a page that blurs the field for good adds the bound to the one call it
+refuses, once; a page that gives the focus back late after EVERY key adds up to the
+bound to every key (``RETURN_SECONDS`` is 2 s: 5 keys, 10 s). A field that holds the
+focus costs no wait at all.
 
-What the wait lets through, and the held-focus question no longer stops, is a page
-that does BOTH of these: hides the events from the watch (a capturing listener on the
-field's own ``window``, registered before the watch, that calls
-``stopImmediatePropagation``) AND moves the focus to another element of the field's
-own document and back within the bound. Its text for that key is at the other
-element, the read-back sees the field change by the keys that stayed (so ``True``,
-when only some moved) or not change at all (a refusal, when every one moved), and the
-call stops only at a focus that is still away after the bound. Pinned as it is in
-``test_e2e_key_target.py``. A focus that moves from a field inside an iframe to the
-PARENT document is not told from a blur either: the field's own document then has no
-focused element, and the one question that would tell (whether the document has the
-focus) is not asked, because it is also false for a window nobody focused, where an
-honest page's refocus would be refused again. That was not measured.
+What the wait lets through that main refused: a page that, on a key, drops the focus to
+NOWHERE (``blur()``) and gives it back to the field within the bound, so every key
+after the first waits for it. Keys are sent only while the field holds the focus (none
+while it waits), so what remains is what the page can do with the field in between,
+which it can do without any key of ours (it is the page's own field). One case is not
+told from a blur and is waited for: a field inside an iframe whose focus moves to the
+PARENT document leaves the field's own document with no focused element. That is not
+changed by this rule; the question that would tell (whether the document has the
+focus) is not asked, because it is also false for a window nobody focused, which was
+not measured.
 
 A key's text goes to whatever holds the focus AFTER ``keydown``, and the next check
 cannot see a focus that was moved away and given back in between (on ``keyup``, on
@@ -586,21 +583,22 @@ class Entry:
 
         Before it is a refusal, a field the page took the focus from gets
         :data:`element_focus.RETURN_SECONDS` to have it back (T-25326: a page that blurs
-        on ``input`` and focuses the field again from a timer). Nothing is sent while
-        it waits, a page that gave the focus to something else and keeps it there is
-        refused after the bound as before, and a field that is not holding it again on
-        the read that follows the wait is refused too. Two things are refused at once,
-        without the wait: a key whose text reached another element, whoever holds the
-        focus, and a focus that sits in a FRAME (:attr:`element_focus.Reading.framed`),
-        because the watch is armed in the field's frame only and a key typed into
-        another document is invisible to it: a page that moves the focus into an
-        iframe and gives it back within the bound would otherwise get every key."""
+        on ``input`` and focuses the field again from a timer), but ONLY when the focus
+        went nowhere (the body holds it, what a plain ``blur()`` leaves). Nothing is
+        sent while it waits, a focus that stays nowhere is refused after the bound as
+        before, and a field that is not holding it again on the read that follows the
+        wait is refused too. Refused at once, without the wait, exactly as before it
+        existed: a key whose text reached another element, and a focus that sits on
+        ANOTHER ELEMENT (:attr:`element_focus.Reading.elsewhere`: an input, a button,
+        an editing host, an iframe). The watch is armed in the field's frame only and
+        sees nothing of a page that hides its events, so a page that moves the focus
+        to another element and back within the bound would otherwise get its keys."""
         lost = "another element holds the page's focus"
         reading = await element_focus.read(element)
         if not reading.held:
             if last and reading.inside and not reading.outside:
                 return
-            if reading.outside or reading.framed:
+            if reading.outside or reading.elsewhere:
                 raise NotHeldError(lost)
             if not await element_focus.returns(element):
                 raise NotHeldError(lost)
