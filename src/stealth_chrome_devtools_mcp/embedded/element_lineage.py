@@ -12,18 +12,40 @@ and the call said ok.
 What tells a SUCCESSOR from "the next element" is when it came to be, not what it
 looks like or where it sits (the first match is also what the next one becomes
 when the first is removed): the page replaces an element with a node it creates
-AFTER the resolution (a re-render, ``replaceWith(clone)``), while the next match
-was on the page all along. So a run remembers, per selector, the element its
-attempt resolved and the document snapshot it came from (``Element.tree``, which
+AFTER the resolution (``replaceWith(clone)``), while the next match was on the
+page all along. So a run remembers, per selector, the element its attempt
+resolved and the document snapshot it came from (``Element.tree``, which
 resolving already fetched: no extra round trip), and :func:`keep` refuses a
 re-run whose element is IN that snapshot -- and is not the attempt's own element,
-which the page may have taken out and put back. A node the snapshot does not
-hold is the successor, however the page changed it. The snapshot is searched only
+which the page may have taken out and put back. The snapshot is searched only
 after a departure. An element that carries no snapshot cannot be told, and passes.
+
+What is and is NOT caught, in plain words. Caught: the page removes the element
+and the NEXT match, which was already there, becomes the first. NOT caught: a
+page that removes the element by RE-RENDERING the list (an ``innerHTML`` /
+``outerHTML`` swap, a keyed remount, virtualized rows unmounting during a click's
+scroll and settle) creates the next match as a NEW node too, so it is not in the
+snapshot, looks like a successor, and the tool still acts on a different element
+(pinned as a known limit in ``tests/test_e2e_reresolve_identity.py``, not as a
+guarantee). Telling that apart would take a look-alike test, which would refuse
+the legitimate replacement whose label changed; it is deliberately not done.
+Also not caught: a node the page creates between the resolution and the
+departure, and a successor in another frame (``filter_recurse`` does not enter a
+frame's document).
 
 A selector that matches ONE element has no next match, but it can still name a
 node that was on the page (a hidden panel the page now shows): that is a
 different element too, and is refused.
+
+One document only. Backend node ids count per renderer process, so after a
+navigation to another process a node of the NEW document can carry an id the OLD
+snapshot also holds. The snapshot therefore carries the identity of its document
+(:func:`_document`: its root node's backend id and the ORIGIN of its URL, both
+fields of the ``Node`` already fetched, no round trip; the origin and not the
+whole URL so that a ``pushState`` route change is still one document), and an
+element of another document is never searched for in it. Whether that collision
+happens in real Chrome was not observed (see the CHANGELOG); the guard is
+pinned hermetically.
 
 The state is a ``ContextVar`` so the attempts of ``retry_detached`` -- which
 resolve through ``element_resolution.resolve_element`` -- need no new parameter,
@@ -36,6 +58,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from nodriver.core import util
 
@@ -46,8 +69,9 @@ if TYPE_CHECKING:
 
     from nodriver import Element, cdp
 
-#: For each selector the run's attempts resolved: the last element, and the
-#: document snapshot it came from. ``None`` outside a run, and in one that opted out.
+#: For each key the run's attempts resolved (a selector, or a text for the text
+#: path): the last element, and the document snapshot it came from. ``None``
+#: outside a run, and in one that opted out.
 _RESOLVED: contextvars.ContextVar[
     dict[str, tuple[Element, cdp.dom.Node | None]] | None
 ] = contextvars.ContextVar("element_lineage_resolved", default=None)
@@ -67,9 +91,17 @@ def run(*, same_element: bool) -> Generator[None]:
         _RESOLVED.reset(token)
 
 
+def _document(snapshot: object) -> tuple[object, object]:
+    """Which document a snapshot is of: its root's backend id and its URL's origin."""
+    url = getattr(snapshot, "document_url", None)
+    origin = urlsplit(url)[:2] if isinstance(url, str) else None
+    return getattr(snapshot, "backend_node_id", None), origin
+
+
 def keep(selector: str, found: Element) -> None:
     """Remember ``found`` as ``selector``'s element; refuse a node already on the page.
 
+    ``selector`` is the key the caller resolved by (the text path passes its text).
     Raises ``ToolError`` BEFORE anything was sent to ``found``: it is raised by
     the resolution, and a re-run only happens while nothing has been sent.
     """
@@ -77,18 +109,21 @@ def keep(selector: str, found: Element) -> None:
     if seen is None:
         return
     before = seen.get(selector)
-    seen[selector] = (found, getattr(found, "tree", None))
+    now = getattr(found, "tree", None)
+    seen[selector] = (found, now)
     if before is None:
         return
     previous, snapshot = before
     if snapshot is None or found.backend_node_id == previous.backend_node_id:
         return
+    if now is not None and _document(now) != _document(snapshot):
+        return
     if util.filter_recurse(
         snapshot, lambda n: n.backend_node_id == found.backend_node_id
     ):
         raise ToolError(
-            f"'{selector}' left the page after it was resolved, and what it "
-            "names now is a different element that was already on the page; "
+            f"'{selector}' no longer names the element this call resolved: it "
+            "now names a different element that was already on the page; "
             "nothing was done to it. Query the elements again, or name the one "
             "you mean with a more specific selector"
         )

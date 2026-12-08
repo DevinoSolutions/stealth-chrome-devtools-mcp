@@ -18,6 +18,7 @@ write reached is read off the page itself and not off the tool's answer.
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
@@ -64,12 +65,20 @@ def change_after_first_resolution(monkeypatch):
     """Arm the seam: ``arm(iid, how)`` -> the selectors the tools resolved.
 
     ``how`` is a JS statement on ``e``, the element the tool was just handed:
-    ``"e.remove()"`` or ``"e.replaceWith(e.cloneNode(true))"``.
+    ``"e.remove()"`` or ``"e.replaceWith(e.cloneNode(true))"``. ``text=True``
+    arms the text path (``click_element(text_match=...)``) instead.
     """
     real = element_resolution.resolve_element
+    real_text = element_resolution.resolve_by_text
     log: list[str] = []
 
-    def arm(iid: str, how: str):
+    async def change(iid: str, target: str, how: str) -> None:
+        await eval_js(
+            iid,
+            f"(() => {{ const e = {target}; {how}; return true; }})()",
+        )
+
+    def arm(iid: str, how: str, *, text: bool = False):
         state = {"done": False}
 
         async def resolve(tab, selector, *args, **kwargs):
@@ -77,17 +86,23 @@ def change_after_first_resolution(monkeypatch):
             log.append(selector)
             if element and not state["done"]:
                 state["done"] = True
-                await eval_js(
-                    iid,
-                    f"(() => {{ const e = document.querySelector({selector!r});"
-                    f" {how}; return true; }})()",
-                )
+                await change(iid, f"document.querySelector({selector!r})", how)
+            return element
+
+        async def resolve_text(tab, wanted, *args, **kwargs):
+            element = await real_text(tab, wanted, *args, **kwargs)
+            log.append(wanted)
+            if element and not state["done"]:
+                state["done"] = True
+                await change(iid, "document.querySelector('button')", how)
             return element
 
         # The name the tools reach it by: ``dom_handler``'s own import and
         # ``element_resolution``'s global (what ``act_on_current`` calls).
         monkeypatch.setattr(dom_handler, "resolve_element", resolve)
         monkeypatch.setattr(element_resolution, "resolve_element", resolve)
+        monkeypatch.setattr(dom_handler, "resolve_by_text", resolve_text)
+        monkeypatch.setattr(element_resolution, "resolve_by_text", resolve_text)
         return log
 
     return arm
@@ -296,5 +311,142 @@ async def test_click_refuses_a_node_that_was_on_the_page_when_one_match_is_left(
             await get_fn("click_element")(instance_id=iid, selector=".on")
 
         assert await _clicked(iid) == []
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+# ---------------------------------------------------------------------------
+# the text path, the replacement for every tool, and the limits
+# ---------------------------------------------------------------------------
+
+SAVES = '<button id="b1">Save</button><button id="b2">Save</button>'
+
+
+async def test_click_by_text_does_not_click_the_next_match_of_a_removed_element(
+    fixture_app_server, tmp_empty_root, change_after_first_resolution
+):
+    """RED on a23a703f, measured: ``text_match`` re-resolved to the next button
+    holding the text and clicked it (``['b2']``)."""
+    iid = await _page(fixture_app_server, SAVES)
+    try:
+        change_after_first_resolution(iid, REMOVE, text=True)
+
+        with pytest.raises(ToolError, match="already on the page"):
+            await get_fn("click_element")(
+                instance_id=iid, selector="", text_match="Save"
+            )
+
+        assert await _clicked(iid) == []
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_click_by_text_still_lands_on_the_clone_that_replaced_it(
+    fixture_app_server, tmp_empty_root, change_after_first_resolution
+):
+    iid = await _page(fixture_app_server, SAVES)
+    try:
+        change_after_first_resolution(iid, REPLACE, text=True)
+
+        await get_fn("click_element")(instance_id=iid, selector="", text_match="Save")
+
+        assert await _clicked(iid) == ["b1"]
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_upload_file_still_attaches_to_the_clone_that_replaced_the_first_match(
+    fixture_app_server, tmp_empty_root, tmp_path_factory, change_after_first_resolution
+):
+    path = tmp_path_factory.mktemp("uploads") / "avatar.png"
+    path.write_bytes(b"x" * 12)
+    iid = await _page(fixture_app_server, FILES)
+    try:
+        log = change_after_first_resolution(iid, REPLACE)
+
+        record = await get_fn("upload_file")(
+            instance_id=iid, selector="input[type=file]", file_paths=[str(path)]
+        )
+
+        assert record["attached"] == 1 and len(log) == 2, (record, log)
+        assert (
+            int(await eval_js(iid, "document.querySelector('#f1').files.length")) == 1
+        )
+        assert (
+            int(await eval_js(iid, "document.querySelector('#f2').files.length")) == 0
+        )
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_get_element_state_still_reads_the_clone_that_replaced_the_first_match(
+    fixture_app_server, tmp_empty_root, change_after_first_resolution
+):
+    iid = await _page(fixture_app_server, SELECTS)
+    try:
+        log = change_after_first_resolution(iid, REPLACE)
+
+        state = await get_fn("get_element_state")(instance_id=iid, selector="select")
+
+        assert state["attributes"]["id"] == "s1" and len(log) == 2, (state, log)
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_known_limit_a_re_render_that_drops_the_first_match_clicks_the_next_one(
+    fixture_app_server, tmp_empty_root, change_after_first_resolution
+):
+    """A KNOWN LIMIT, not a guarantee: pinned so it cannot be mistaken for one.
+
+    The page drops the first button by re-rendering the whole list, so the second
+    button is a NEW node too: it is not in the snapshot the first attempt
+    resolved from, it looks like a successor, and the click lands on it. Telling
+    it from a replaced element would take a look-alike test, which would refuse a
+    legitimate replacement whose label changed (``element_lineage``)."""
+    iid = await _page(fixture_app_server, BUTTONS)
+    try:
+        change_after_first_resolution(
+            iid,
+            'document.body.innerHTML = \'<button id="b2">Two</button>'
+            '<button id="b3">Three</button>\'',
+        )
+
+        await get_fn("click_element")(instance_id=iid, selector="button")
+
+        assert await _clicked(iid) == ["b2"], "if this changed, update the limit"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_a_navigation_to_another_origin_between_resolution_and_re_run_still_re_resolves(
+    fixture_app_server, tmp_empty_root, monkeypatch
+):
+    """Backend node ids restart in a new renderer process, so the page the tab
+    navigates to could hold an id the old snapshot also holds (``element_lineage``
+    guards it with the document's identity). MEASURED, not reproduced: over about a dozen
+    runs of the first button / first head child / a fresh node across
+    ``127.0.0.1`` -> ``localhost`` no id of the new document was in the old
+    snapshot, so this test passes without the guard too; it pins that the
+    re-resolve after a cross-origin navigation is not refused."""
+    port = fixture_app_server.rsplit(":", 1)[1]
+    iid = await _page(fixture_app_server, BUTTONS)
+    real = element_resolution.resolve_element
+    state = {"done": False}
+
+    async def resolve(tab, selector, *args, **kwargs):
+        element = await real(tab, selector, *args, **kwargs)
+        if element and not state["done"]:
+            state["done"] = True
+            await eval_js(iid, f"location.href = 'http://localhost:{port}/{PAGE}'")
+            await asyncio.sleep(1.5)
+        return element
+
+    monkeypatch.setattr(dom_handler, "resolve_element", resolve)
+    monkeypatch.setattr(element_resolution, "resolve_element", resolve)
+    try:
+        record = await get_fn("click_element")(instance_id=iid, selector="button")
+
+        assert record["dispatch"] == "coordinate"
+        assert await eval_js(iid, "location.hostname") == "localhost"
     finally:
         await get_fn("close_instance")(instance_id=iid)

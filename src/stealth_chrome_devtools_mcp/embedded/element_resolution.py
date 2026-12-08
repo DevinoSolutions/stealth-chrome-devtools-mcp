@@ -876,7 +876,10 @@ async def resolve_by_text(
     async def _do() -> Element | None:
         return await tab.find_element_by_text(text, best_match)
 
-    return await _wait_for(tab, f"find {text!r}", _do, timeout)
+    found = await _wait_for(tab, f"find {text!r}", _do, timeout)
+    if found is not None:
+        element_lineage.keep(f"text {text!r}", found)
+    return found
 
 
 async def resolve_elements(
