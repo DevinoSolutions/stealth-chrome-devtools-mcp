@@ -269,6 +269,9 @@ jobs:
       # Windows coverage cell was cancelled at 25 minutes that way (it takes 12 to
       # 14). faulthandler prints every thread at 300 s; pytest-timeout then ends
       # the run at 600 s, naming the test, while the log can still be read.
+      # T-26082: the C-level dump walks frames without the GIL and crashed the
+      # interpreter once; tests/hang_stack_watchdog.py prints a safe Python-level
+      # dump at 240 s, so these 300 s ones are the fallback.
       - name: Run unit tests with coverage floor
         # CI path form of --cov (NOT the module form: the module form mis-resolves
         # the editable install to a false ~53%). Same reviewed floor on every OS;
@@ -421,17 +424,21 @@ jobs:
         # that was pure consequence (F-859 §7.2; same class as F-780). The
         # transport cell already runs at 300.
         #
-        # -o faulthandler_timeout=240: pytest-timeout's default method on POSIX is
+        # -o faulthandler_timeout=300: pytest-timeout's default method on POSIX is
         # `signal`, and its dump skips the CURRENT thread, which in that mode is
         # the main one, so a 2.1.64 macOS hang (T-19366) printed every thread but
         # the one that was stuck. faulthandler prints ALL threads, the main one
-        # included, once a test passes 240 s, before the 300 s kill, and lets the
-        # run go on.
+        # included, once a test passes 300 s (the same second as the --timeout kill
+        # below, so it is only a last-resort dump), and lets the run go on.
+        # T-26082: that C-level dump walks other threads' frames WITHOUT the GIL and
+        # segfaulted mid-dump once (exit 139, no summary). tests/hang_stack_watchdog.py
+        # now prints every thread's stack under the GIL at 240 s, so the C-level
+        # one is only a later fallback (300 s) for a hang that holds the GIL.
         shell: bash
         run: >-
           uv run pytest
           -m "${{ runner.os == 'macOS' && 'integration and not transport' || 'integration' }}"
-          -v --tb=short --timeout=300 -o faulthandler_timeout=240
+          -v --tb=short --timeout=300 -o faulthandler_timeout=300
           --junitxml=junit.xml -o junit_family=xunit1
         env:
           DISPLAY: ${{ runner.os == 'Linux' && ':99' || '' }}
