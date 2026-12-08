@@ -37,20 +37,20 @@ A selector that matches ONE element has no next match, but it can still name a
 node that was on the page (a hidden panel the page now shows): that is a
 different element too, and is refused.
 
-One document only. Backend node ids count per renderer process, so after a
-navigation to another process a node of the NEW document can carry an id the OLD
-snapshot also holds. The snapshot therefore carries the identity of its document
-(:func:`_document`: its root node's backend id and the ORIGIN of its URL, both
-fields of the ``Node`` already fetched, no round trip; the origin and not the
-whole URL so that a ``pushState`` route change is still one document), and an
-element of another document is never searched for in it. Whether that collision
-happens in real Chrome was not observed (see the CHANGELOG); the guard is
-pinned hermetically.
-
-The state is a ``ContextVar`` so the attempts of ``retry_detached`` -- which
-resolve through ``element_resolution.resolve_element`` -- need no new parameter,
-and it belongs to ONE run: :func:`run` opens it and closes it, so nothing an
-earlier call resolved is "the attempt before".
+One document, as far as it can be told. Backend node ids count per renderer
+process, so after a navigation to another process a node of the NEW document can
+carry an id the OLD snapshot also holds. The snapshot therefore carries an
+identity (:func:`_document`: its root node's backend id and the ORIGIN of its
+URL, both fields of the ``Node`` already fetched, no round trip; the origin and
+not the whole URL so that a ``pushState`` route change is still one document),
+and the old snapshot is NOT searched for an element of a document of another
+origin, or of a new document whose root differs in the same process. What it
+cannot tell apart: a same-origin process swap (a COOP change, a reload after the
+renderer was killed) whose root id collides, and opaque URLs (``about:``,
+``data:``), which map to equal identities; there the old snapshot is still
+searched and a call can be refused wrongly (never acted on wrongly). Whether the
+id collision happens in real Chrome was not observed (see the CHANGELOG); the
+guard is pinned hermetically.
 """
 
 from __future__ import annotations
