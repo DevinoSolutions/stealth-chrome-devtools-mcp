@@ -782,7 +782,10 @@ class Entry:
 
         try:
             return await retry_detached(
-                f"enter text into {self.selector!r}", attempt, REFIND_SECONDS
+                f"enter text into {self.selector!r}",
+                attempt,
+                REFIND_SECONDS,
+                same_element=False,  # ``same_field`` gates the successor itself
             )
         except ProtocolException as exc:
             if detached_element(exc) is None:

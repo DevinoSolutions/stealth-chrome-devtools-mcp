@@ -150,7 +150,11 @@ from typing import TYPE_CHECKING, TypeVar
 from nodriver import cdp
 from nodriver.core.connection import ProtocolException
 
-from stealth_chrome_devtools_mcp.embedded import click_target, page_natives
+from stealth_chrome_devtools_mcp.embedded import (
+    click_target,
+    element_lineage,
+    page_natives,
+)
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
@@ -409,6 +413,8 @@ async def retry_detached(
     what: str,
     attempt: Callable[[float], Awaitable[_T]],
     timeout: float,  # noqa: ASYNC109  PERMANENT(one deadline across the re-runs)
+    *,
+    same_element: bool = True,
 ) -> _T:
     """Run ``attempt``, re-running it while the element it holds has left the page.
 
@@ -428,6 +434,12 @@ async def retry_detached(
     take is counted against it, so it shortens what the next resolution is
     handed.
 
+    ``same_element`` (T-24648): a re-run's resolution may not land on an element
+    that was already on the page when the attempt before it resolved
+    (``element_lineage``, applied by :func:`resolve_element`).
+    ``type_text`` opts out: it gates its successor itself (``text_entry``'s
+    ``known`` nodes and ``look``).
+
     No document lock here: ``attempt`` resolves through this module, which
     takes it per query, and the lock is not re-entrant.
 
@@ -442,7 +454,8 @@ async def retry_detached(
     async def run() -> _T:
         return await attempt(max(0.0, deadline - _now()))
 
-    return await _recover(what, run, detached_element)
+    with element_lineage.run(same_element=same_element):
+        return await _recover(what, run, detached_element)
 
 
 #: How long an element the page replaced may take to have a successor matching
@@ -803,6 +816,23 @@ async def resolve_element(
     timeout: float | None = None,  # noqa: ASYNC109  plan_M4ph1
 ) -> Element | None:
     """The first element matching ``selector``, waiting for it to appear.
+
+    Inside :func:`retry_detached` a re-run's answer is also checked to be the
+    page's successor of the element the attempt before it resolved
+    (``element_lineage``).
+    """
+    found = await _first_match(tab, selector, timeout)
+    if found is not None:
+        element_lineage.keep(selector, found)
+    return found
+
+
+async def _first_match(
+    tab: Tab,
+    selector: str,
+    timeout: float | None = None,  # noqa: ASYNC109  plan_M4ph1
+) -> Element | None:
+    """The first element matching ``selector``: the query under :func:`resolve_element`.
 
     An XPath ``selector`` (see :func:`xpath_expression`) resolves through
     ``DOM.performSearch`` instead and yields its first match. ``timeout`` is in
