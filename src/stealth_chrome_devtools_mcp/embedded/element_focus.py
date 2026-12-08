@@ -65,9 +65,13 @@ the median and 27 ms at the most. The 2 s bound is 110 times the slowest timer a
 twice the late timers of T-24787 (up to about 1 s on a loaded runner; macOS is not
 measured): a longer bound only lengthens the refusal of a page that does not give the
 focus back, and the wait of a page that gives it back late on every key, per key.
-The wait is not for a focus in a FRAME (:data:`FRAME_TAGS`): the watch is armed in the
-field's frame only, so a page that takes the focus into an iframe and gives it back
-would otherwise be typed into, unseen.
+The wait is for a focus that went NOWHERE only: the document's focused element is its
+body or its document element, which is what a plain ``blur()`` leaves (measured on that
+page). Another element holding it (an input, a button, an editing host, an iframe) is
+refused at once, as it was before the wait: a page that moves the focus to another
+element and back within the bound would otherwise be typed into, with its text at the
+other element, whenever it also hides the events from the watch (and into an iframe
+unseen, as the watch is armed in the field's frame only).
 
 :func:`fingerprint` is what a successor is compared with (see ``text_entry.Entry``): a
 page that replaces the field before the first key may have left a DIFFERENT element
@@ -96,27 +100,21 @@ if TYPE_CHECKING:
 #: script that threw reads as ``null`` for a node of another process.
 GONE = "gone"
 
-#: The elements that hold another browsing context: a focus that sits in one of them
-#: is a focus in ANOTHER FRAME, which the watch (armed in the field's own frame) cannot
-#: see keys arrive in. ``object`` and ``embed`` are in because either can host a
-#: document, and a key typed while they hold the focus goes into it.
-FRAME_TAGS = ("IFRAME", "FRAME", "OBJECT", "EMBED")
-
-#: ``connected``, ``held`` and ``framed`` for ``field``, in a script that has ``native``
-#: (the login's own, or :data:`page_natives.WRAPPER_JS`'s). ``held`` is false for a
-#: node that is not connected: it has no tree to hold a focus in. ``__HOST__`` is
-#: whether a node inside the focused ``contenteditable`` host counts (see the module
-#: docstring).
+#: ``connected``, ``held`` and ``elsewhere`` for ``field``, in a script that has
+#: ``native`` (the login's own, or :data:`page_natives.WRAPPER_JS`'s). ``held`` is
+#: false for a node that is not connected: it has no tree to hold a focus in.
+#: ``elsewhere`` is true when the document's focused element is neither its body nor
+#: its document element and the node does not hold it. ``__HOST__`` is whether a node
+#: inside the focused ``contenteditable`` host counts (see the module docstring).
 _HELD = (
-    (
-        "\n"
-        + click_target.CONNECTIVITY_JS
-        + """
+    "\n"
+    + click_target.CONNECTIVITY_JS
+    + """
 const connected = connectivity(field) === "__YES__";
 const caret = (node) => native(Selection, 'anchorNode').call(
     native(Document, 'getSelection').call(native(Node, 'ownerDocument').call(node)));
 let held = false;
-let framed = false;
+let elsewhere = false;
 if (connected) {
     const root = native(Node, 'getRootNode').call(field);
     const kind = native(Node, 'nodeType').call(root) === 11 ? ShadowRoot : Document;
@@ -126,13 +124,12 @@ if (connected) {
         && native(HTMLElement, 'isContentEditable').call(field)
         && native(Node, 'contains').call(active, field)
         && native(Node, 'contains').call(field, caret(field)));
-    framed = !held && active !== null && __FRAMES__.includes(
-        native(Element, 'tagName').call(active));
+    const doc = native(Node, 'ownerDocument').call(field);
+    const top = native(Document, 'activeElement').call(doc);
+    elsewhere = !held && top !== null && top !== native(Document, 'body').call(doc)
+        && top !== native(Document, 'documentElement').call(doc);
 }"""
-    )
-    .replace("__YES__", click_target.CONNECTED_YES)
-    .replace("__FRAMES__", repr(list(FRAME_TAGS)))
-)
+).replace("__YES__", click_target.CONNECTED_YES)
 
 #: The strict form, for a script that goes on to ask something else of the field.
 HELD_JS = _HELD.replace("__HOST__", "false")
@@ -241,7 +238,8 @@ def _ask(*, host: bool, drain: bool) -> str:
         + page_natives.NATIVE_JS
         + _HELD.replace("__HOST__", "true" if host else "false")
         + _WATCH_READ.replace("__DRAIN__", "true" if drain else "false")
-        + f"return connected ? {{held, outside, inside, whole, framed}} : '{GONE}'; }}"
+        + "return connected ? {held, outside, inside, whole, elsewhere} : "
+        + f"'{GONE}'; }}"
     )
 
 
@@ -258,14 +256,15 @@ class Reading(NamedTuple):
     (``inside``) since the last drained read, and whether the field heard BOTH a
     ``beforeinput`` and an ``input`` (``whole``: the two halves of one edit, each at the
     field; the login asks it of every key), and, for a node that does not hold the
-    focus, whether what holds it is a frame (``framed``, :data:`FRAME_TAGS`: the focus
-    is in ANOTHER DOCUMENT, where the watch cannot hear a key)."""
+    focus, whether ANOTHER ELEMENT holds it (``elsewhere``: the document's focused
+    element is neither its body nor its document element, which is what a plain
+    ``blur()`` leaves; an input, a button, an iframe, an editing host)."""
 
     held: bool
     outside: int
     inside: int
     whole: bool
-    framed: bool = False
+    elsewhere: bool = False
 
 
 def reading(answer: object) -> Reading | None:
@@ -277,15 +276,15 @@ def reading(answer: object) -> Reading | None:
     if isinstance(answer, dict):
         held = answer.get("held")
         outside, inside = answer.get("outside"), answer.get("inside")
-        whole, framed = answer.get("whole"), answer.get("framed")
+        whole, elsewhere = answer.get("whole"), answer.get("elsewhere")
         if (
             isinstance(held, bool)
             and isinstance(outside, int)
             and isinstance(inside, int)
             and isinstance(whole, bool)
-            and isinstance(framed, bool)
+            and isinstance(elsewhere, bool)
         ):
-            return Reading(held, outside, inside, whole, framed)
+            return Reading(held, outside, inside, whole, elsewhere)
     raise page_natives.ReadError(
         "the page could not say whether the element holds the focus: it answered "
         f"with {type(answer).__name__}"
@@ -426,12 +425,13 @@ async def returns(element: Element) -> bool:
     """Whether the focus comes back to ``element`` within :data:`RETURN_SECONDS`
     (T-25326), asked by reading only: nothing is sent to the page while it waits, so no
     key can reach whatever holds the focus meanwhile. It answers for THE SAME node and
-    for no other: a page that gives the focus to another element and leaves it there
-    is a ``False`` after the bound, exactly what the caller refused before this wait
-    existed. It stops at once, ``False``, when what holds the focus is a frame
-    (:attr:`Reading.framed`): a key typed there is in another document, which the
-    watch cannot hear, and a page that gives the focus back shortly after would hide
-    it. It reads at least once, whatever the bound. A node that leaves its document
+    for no other. It is for a focus that went NOWHERE (the body holds it): it stops at
+    once, ``False``, at a read that finds ANOTHER ELEMENT holding it
+    (:attr:`Reading.elsewhere`), as the caller refuses a focus there without waiting
+    (a page that moves the focus to another element and back within the bound would
+    otherwise get its keys at that element). A focus that stays nowhere is ``False``
+    after the bound, as it was refused before this wait existed. It reads at least
+    once, whatever the bound. A node that leaves its document
     while it waits raises, as :func:`read` does."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + RETURN_SECONDS
@@ -440,5 +440,5 @@ async def returns(element: Element) -> bool:
         answer = await read(element, drain=False)
         if answer.held:
             return True
-        if answer.framed or loop.time() >= deadline:
+        if answer.elsewhere or loop.time() >= deadline:
             return False
