@@ -103,9 +103,11 @@ GONE = "gone"
 #: ``connected``, ``held`` and ``elsewhere`` for ``field``, in a script that has
 #: ``native`` (the login's own, or :data:`page_natives.WRAPPER_JS`'s). ``held`` is
 #: false for a node that is not connected: it has no tree to hold a focus in.
-#: ``elsewhere`` is true when the document's focused element is neither its body nor
-#: its document element and the node does not hold it. ``__HOST__`` is whether a node
-#: inside the focused ``contenteditable`` host counts (see the module docstring).
+#: ``elsewhere`` is true when the node does not hold the focus and the document's
+#: focused element is not a bare body or document element (an editable one, a
+#: ``contenteditable`` or ``designMode`` page, takes keys, so it is another element).
+#: ``__HOST__`` is whether a node inside the focused ``contenteditable`` host counts
+#: (see the module docstring).
 _HELD = (
     "\n"
     + click_target.CONNECTIVITY_JS
@@ -126,8 +128,11 @@ if (connected) {
         && native(Node, 'contains').call(field, caret(field)));
     const doc = native(Node, 'ownerDocument').call(field);
     const top = native(Document, 'activeElement').call(doc);
-    elsewhere = !held && top !== null && top !== native(Document, 'body').call(doc)
-        && top !== native(Document, 'documentElement').call(doc);
+    const bare = top === null || ((top === native(Document, 'body').call(doc)
+        || top === native(Document, 'documentElement').call(doc))
+        && native(Document, 'designMode').call(doc) !== 'on'
+        && !native(HTMLElement, 'isContentEditable').call(top));
+    elsewhere = !held && !bare;
 }"""
 ).replace("__YES__", click_target.CONNECTED_YES)
 
@@ -257,8 +262,8 @@ class Reading(NamedTuple):
     ``beforeinput`` and an ``input`` (``whole``: the two halves of one edit, each at the
     field; the login asks it of every key), and, for a node that does not hold the
     focus, whether ANOTHER ELEMENT holds it (``elsewhere``: the document's focused
-    element is neither its body nor its document element, which is what a plain
-    ``blur()`` leaves; an input, a button, an iframe, an editing host)."""
+    element is not a bare body or document element, which is what a plain ``blur()``
+    leaves; an input, a button, an iframe, an editing host, an editable body)."""
 
     held: bool
     outside: int

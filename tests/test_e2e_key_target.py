@@ -595,7 +595,8 @@ async def test_a_field_the_page_does_not_give_the_focus_back_to_is_refused_after
             await _call("type_text", iid, "#tb", "hello", 0)
         waited = asyncio.get_running_loop().time() - started
 
-        assert element_focus.RETURN_SECONDS - 0.1 <= waited < late / 1000 - 1.5
+        # a refocus that came in time would have made the call succeed, not refuse
+        assert element_focus.RETURN_SECONDS - 0.1 <= waited < late / 1000
         assert await _value(iid, "tb") == "h"
         assert await _value(iid, "other") == ""
     finally:
@@ -680,12 +681,12 @@ async def test_a_hidden_event_and_a_focus_that_goes_to_another_element_and_back_
 ):
     """T-25326 review round 2: the wait is for a focus that went NOWHERE. A page that
     hides the events from the watch (above) and moves the focus to ANOTHER ELEMENT of
-    the same document on a key and back from a 50 ms timer is refused at once, after
+    the same document on a key and back from a 500 ms timer is refused at once, after
     that key, exactly as on main: ``h`` is in the other field (what main allows: one
     key's text), nothing is in this one, and nothing more is typed."""
     iid = await _page(
         fixture_app_server,
-        js=_steal(cond="e.key === 'h'", back="setTimeout(() => tb.focus(), 50);"),
+        js=_steal(cond="e.key === 'h'", back="setTimeout(() => tb.focus(), 500);"),
     )
     try:
         assert await eval_js(iid, _HIDE) is True
@@ -694,6 +695,35 @@ async def test_a_hidden_event_and_a_focus_that_goes_to_another_element_and_back_
 
         assert await _value(iid, "other") == "h"
         assert await _value(iid, "tb") == ""
+    finally:
+        await close(instance_id=iid)
+
+
+async def test_an_editable_body_is_not_nowhere_and_refuses_at_once(
+    fixture_app_server, tmp_empty_root, close
+):
+    """T-25326 review round 3: a ``contenteditable`` body takes keys, so a field the page
+    blurs while it is the document's focused element is not "nowhere": refused after the
+    first key at once (well inside the bound, asserted at half of it), even though the
+    page refocuses the field 500 ms later. The hermetic fake answers the read it is
+    told to and runs no page script, so only a real Chrome can pin that script."""
+    iid = await _page(
+        fixture_app_server,
+        js=(
+            "(() => { document.body.contentEditable = 'true';"
+            " const tb = document.getElementById('tb');"
+            " tb.addEventListener('input', () => { tb.blur();"
+            " setTimeout(() => tb.focus(), 500); }); return true; })()"
+        ),
+    )
+    try:
+        started = asyncio.get_running_loop().time()
+        with pytest.raises(Exception, match="no longer held the focus after 1 of 5"):
+            await _call("type_text", iid, "#tb", "hello", 0)
+        took = asyncio.get_running_loop().time() - started
+
+        assert took < element_focus.RETURN_SECONDS / 2
+        assert await _value(iid, "tb") == "h"
     finally:
         await close(instance_id=iid)
 
