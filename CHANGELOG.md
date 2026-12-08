@@ -21,6 +21,25 @@ Now:
 
 Limits: only a proxy that is silent, hangs up, refuses the login or the connection, answers 0xFF or an unoffered method, or answers with each of the three address types was tested, against stand-in proxies on this computer, on Windows; not a real SOCKS5 proxy. The HTTP path still waits only 5 s for the proxy's answer to its CONNECT and does not log a timeout; this change leaves both as they were.
 
+### A re-resolve no longer acts on a different element when the page removed the one it resolved (T-24648)
+
+`click_element` (T-10034) and `select_option`, `upload_file` and `get_element_state` (T-23749) resolve a selector and then use the element. When the page removes or replaces it before anything is sent, they resolve the selector again. Resolution takes the FIRST match, so when the page REMOVED that element (not replaced it) and the selector matches several, the second resolution took the NEXT match, which is another element: it was clicked, written to, given the file or read, and the call answered as success.
+
+Measured on `3c4b4fef` (2.1.77), headless Chrome on Windows, a page of three buttons, two selects and two file inputs written by the test, the first match removed by the page right after the tool resolved it:
+
+- `click_element(selector="button")` clicked the second button (`b2`) and returned a record with `dispatch: coordinate`; `select_option(selector="select", value="b")` changed the second select (`selected_index: 1, changed: true`); `upload_file(selector="input[type=file]")` attached the file to the second input (`attached: 1`); `get_element_state(selector="select")` returned the state of the second select. The call without the race acts on the first match, so each of these acted on an element the call did not resolve.
+
+Now:
+
+- **The re-run may not land on a node that was already on the page.** `element_lineage` (new) remembers, per selector, the element each attempt resolved and the document snapshot it came from (`Element.tree`, which resolving already fetched: no extra round trip, and it is searched only after a departure). A re-run whose element is IN that snapshot, and is not the attempt's own element, is refused before anything is sent to it: "'button' left the page after it was resolved, and what it names now is a different element that was already on the page; nothing was done to it. Query the elements again, or name the one you mean with a more specific selector". The tools wrap it in their usual "Failed to click element: ..." style.
+- **Identity is by age, not by what the node looks like or where it sits.** The first match is also what the next one becomes when the first is removed, so its position never differs; the page replaces an element with a node it creates AFTER the resolution (`replaceWith(clone)`, a re-render), however its label changed, and that node is not in the snapshot. A re-render's successor still lands, with one match or several.
+- **The one mechanism is unchanged.** The check is a context `retry_detached` opens around its attempts (`same_element=True`) and `resolve_element` applies, so all four tools get it and no tool has a second path. `type_text` passes `same_element=False`: it gates its successor itself (`known` nodes and `look`).
+- **Pinned** in `tests/test_reresolve_identity.py` (hermetic: each tool refuses the next match and lands on a successor the page created; an element the page took out and put back is itself; no snapshot passes; the check ends with its run; opting out) and `tests/test_e2e_reresolve_identity.py` (real Chrome, all four tools: removed with several matches refused, the same page replacing with a clone, with a node whose label changed, and a single match, all still land).
+
+Changed for callers: a re-resolve that used to succeed is now refused when it would land on a node that was already on the page when the first attempt resolved, which includes a selector that matched ONE element and now names a hidden node the page showed after removing the first (`.on` moving from one button to another). The call fails with the sentence above instead of acting; naming the element more specifically fixes it.
+
+What is left, and not hidden: a snapshot older than the departure cannot hold a node the page created between the resolution and the departure (a milliseconds window), so such a node is taken as the successor. `click_element(text_match=...)` resolves by text and is not checked. `type_text` and the sealed login keep their own gates (not re-measured for this defect). Only Windows and headless were run.
+
 ## 2.1.77
 
 ### The sealed login's Enter and its submit are judged where they happen, not by a check made just before them (T-24787)
