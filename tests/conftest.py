@@ -775,6 +775,12 @@ def pytest_configure(config):
 
     config.pluginmanager.register(exit_hang_watchdog, "exit-hang-watchdog")
 
+    # T-26082: a Python-level dump of every thread, under the GIL, per test; the
+    # C-level faulthandler dump walks frames without it and crashed once.
+    import hang_stack_watchdog
+
+    config.pluginmanager.register(hang_stack_watchdog, "hang-stack-watchdog")
+
 
 @pytest.fixture(autouse=True)
 def _no_account_key_store(monkeypatch):
