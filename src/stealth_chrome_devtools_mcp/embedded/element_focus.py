@@ -54,6 +54,17 @@ field anyway. The text tools keep that limit. The sealed login does not: it need
 page that stops EVERY event gets refused at the second key, which is the price (such a
 page also never runs its own input handlers).
 
+**A field the page blurred (T-25326).** A page that blurs the field on ``input`` and
+focuses it again from ``setTimeout(0)`` has the focus back a few milliseconds after
+the key, so a question asked right after a key (``delay_ms=0``) can find the body
+holding it. :func:`returns` waits for the SAME node to hold the focus again,
+:data:`RETURN_SECONDS` at most, by reading only. Measured (headless Chrome on
+Windows, 50 calls of 18 keys, ``delay_ms=0``): that page's timer ran 9 ms after the
+key at the median and 17.8 ms at the most (856 timers), and the wait took 11 ms at
+the median and 27 ms at the most. The 1 s bound is 55 times the slowest timer and
+as long as the late timers of T-24787 (up to about 1 s on a loaded runner): a longer
+bound only lengthens the refusal of a page that does not give the focus back.
+
 :func:`fingerprint` is what a successor is compared with (see ``text_entry.Entry``): a
 page that replaces the field before the first key may have left a DIFFERENT element
 matching the caller's selector, and only one that looks like the field is typed into.
