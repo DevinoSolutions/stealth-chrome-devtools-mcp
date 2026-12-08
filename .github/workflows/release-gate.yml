@@ -271,7 +271,8 @@ jobs:
       # can still be read; tests/hang_stack_watchdog.py prints every thread at 240 s.
       # T-26082: faulthandler's C-level dump walks frames without the GIL and
       # crashed the interpreter once, so it sits 30 s above --timeout and starts
-      # only when pytest-timeout's handler could not run (the GIL is held).
+      # only when pytest-timeout's handler could not run (the GIL is held) or the
+      # teardown after a timeout runs over 30 s.
       - name: Run unit tests with coverage floor
         # CI path form of --cov (NOT the module form: the module form mis-resolves
         # the editable install to a false ~53%). Same reviewed floor on every OS;
@@ -424,7 +425,7 @@ jobs:
         # that was pure consequence (F-859 §7.2; same class as F-780). The
         # transport cell already runs at 300.
         #
-        # -o faulthandler_timeout=300: pytest-timeout's default method on POSIX is
+        # -o faulthandler_timeout=330: pytest-timeout's default method on POSIX is
         # `signal`, and its dump skips the CURRENT thread, which in that mode is
         # the main one, so a 2.1.64 macOS hang (T-19366) printed every thread but
         # the one that was stuck. faulthandler prints ALL threads, the main one
@@ -433,7 +434,8 @@ jobs:
         # segfaulted mid-dump once (exit 139, no summary). tests/hang_stack_watchdog.py
         # now prints every thread's stack under the GIL at 240 s, and 330 is 30 s
         # above --timeout=300, so the C-level dump starts only when pytest-timeout's
-        # handler could not run (the GIL is held).
+        # handler could not run (the GIL is held) or the teardown after a timeout
+        # runs over 30 s.
         shell: bash
         run: >-
           uv run pytest

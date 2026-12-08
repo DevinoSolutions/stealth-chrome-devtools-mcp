@@ -126,7 +126,8 @@ def pytest_argv(
         f"--timeout={test_timeout}",
         "-o",
         # Above --timeout, so the C-level dump starts only if pytest-timeout's
-        # handler could not run (T-26082, tests/hang_stack_watchdog.py).
+        # handler could not run, or the teardown after a timeout runs over 30 s
+        # (T-26082, tests/hang_stack_watchdog.py).
         f"faulthandler_timeout={test_timeout + 30}",
         f"--junitxml={junit}",
         "-o",
