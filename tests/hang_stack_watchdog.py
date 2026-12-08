@@ -13,11 +13,17 @@ So the dump that matters is made here, in Python, under the GIL: a daemon
 ``threading.Timer`` per test writes the test's node id and every thread's stack to
 the REAL stderr (``sys.__stderr__``, which a capture plugin does not swap). It
 never fails or ends the test, and it is cancelled when the test ends. The C-level
-dump (``-o faulthandler_timeout=300`` in the workflow) stays only as a later
+dump (``faulthandler_timeout`` = each cell's ``--timeout`` + 30) stays only as a
 fallback for a hang that holds the GIL, where this timer thread cannot run.
+
+Known limit: the dump suspends and resumes pytest's global capture from the timer
+thread; if the main thread suspends capture itself at that instant (a phase
+boundary), the dump can resume it early. That affects only the captured text of
+that moment, and a test past 240 s is already the case being diagnosed.
 """
 
 import contextlib
+import os
 import sys
 import threading
 import traceback
@@ -40,9 +46,15 @@ def dump(nodeid, seconds, stream=None, capman=None):
     pytest's capture manager: its ``global_and_fixture_disabled`` puts the real
     fd back for the write.
     """
-    out = stream if stream is not None else sys.__stderr__
-    with capman.global_and_fixture_disabled() if capman else contextlib.nullcontext():
-        _write(out, nodeid, seconds)
+    try:
+        out = stream if stream is not None else sys.__stderr__
+        with (
+            capman.global_and_fixture_disabled() if capman else contextlib.nullcontext()
+        ):
+            _write(out, nodeid, seconds)
+    except BaseException as exc:  # noqa: BLE001  PERMANENT(T-26082: a timer thread must never raise; one line says the dump failed)
+        with contextlib.suppress(BaseException):
+            os.write(2, f"hang-stack-watchdog: dump failed: {exc!r}\n".encode())
 
 
 def _write(out, nodeid, seconds):
