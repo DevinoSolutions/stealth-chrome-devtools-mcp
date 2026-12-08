@@ -2,6 +2,12 @@
 
 ## 2.1.77
 
+### A login tab the seal kept is dropped when Chrome closes it, instead of staying sealed until the backend restarts (T-25399)
+
+- **Defect.** A tab the backend could not close (a login cancelled while its tab was being armed, whose stray Chrome had not closed after three tries; a login's tab that stayed open; a popup whose close failed) is kept sealed in `login_seal._unclosed`. The only remover was a popup's own close check, so such an entry outlived its tab: `any_sealing()` stayed true, every tool call paid `bind_partial` and `refuse_if_sealed`, and a tab Chrome never closed stayed hidden for the life of the backend.
+- **Changed.** The guard's `targetDestroyed` handler calls `login_seal.release(target)` (the one remover; it now also drops the target's internal and WebUI marks), and `close_instance` and the dead-instance discard call the new `login_seal.release_instance(instance)`. The seal is still never lifted while the tab is open: only Chrome's own `targetDestroyed` for that target id, or the instance leaving the backend, drops an entry; a close that was only tried does not. `login_flow._close_tab` answers "closed" at once for a browser this backend already closed, and `login_seal` adds nothing to its kept set for an instance that left while a login was still running in it (`_gone`, one `_keep_locked`), so a cleanup that reports its tab unclosed just after the close cannot leave an entry. The "stays hidden" note now says until Chrome closes it or the browser is closed.
+- **Pinned** in `tests/test_login_seal_release.py` (no browser; each pin fails without the change) and, with real Chrome, in `tests/test_login_flow.py::test_a_tab_kept_after_a_cancelled_arming_is_released_when_chrome_closes_it`.
+
 ### The sealed login's Enter and its submit are judged where they happen, not by a check made just before them (T-24787)
 
 Since T-24770 the sealed login focused the checked field with `DOM.focus` and read the form's action and the focus in one script right before Enter, and Enter was dispatched as the next message. A script on the allowed page that moved the focus to a submit button of the same form, one that posts to another host, between that read and the key still got the key, and the username or password went to the other host.

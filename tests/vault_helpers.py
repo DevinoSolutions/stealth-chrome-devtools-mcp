@@ -88,6 +88,7 @@ def reset():
     login_seal._ports.clear()
     login_seal._tabs.clear()
     login_seal._unclosed.clear()
+    login_seal._gone.clear()
     login_seal._holds.clear()
     login_seal._barred.clear()
     login_seal._internal.clear()
@@ -101,6 +102,7 @@ def sealed_state():
     names = (
         "_depth",
         "_unclosed",
+        "_gone",
         "_holds",
         "_barred",
         "_internal",

@@ -27,8 +27,11 @@ it is safe in a ``finally``.
 
 **A tab that would not close stays sealed.** :func:`end` takes the target the
 login could not close (``unclosed``): it is kept sealed after the login is over,
-so an agent still cannot read it, and the flow says so. It is dropped from here
-only by the backend restarting.
+so an agent still cannot read it, and the flow says so. It is dropped when Chrome
+says the target is destroyed (:func:`release`, from the guard's
+``targetDestroyed``), or when its instance leaves the backend
+(:func:`release_instance`): never because a close was tried, so it is not
+unsealed while the tab is open (T-25399).
 
 **The creation window.** The login's tab exists in Chrome (and in nodriver's
 target list) a moment before the flow has its id and seals it. :func:`hold_new`
@@ -96,6 +99,11 @@ _depth: dict[str, int] = {}
 _ports: dict[str, int | None] = {}
 _tabs: dict[str, set[str]] = {}
 _unclosed: dict[str, set[str]] = {}
+#: Instances that left the backend (:func:`release_instance`) while a login was
+#: still running or opening its tab in them. That login's cleanup still ends through
+#: :func:`end` and may report a tab it could not close; nothing is kept for a browser
+#: that is gone. Dropped when a new login begins in an instance of that id.
+_gone: set[str] = set()
 #: Per instance, one frozenset of the targets that existed before each login tab
 #: was being opened (:func:`hold_new`), until the tab is sealed.
 _holds: dict[str, list[frozenset[str]]] = {}
@@ -123,6 +131,7 @@ def begin(instance_id: str, port: int | None = None) -> None:
     its browser's debug port, which is how the guard of THAT browser (and no other)
     learns a login is running; a login begun with none counts for every browser."""
     with _lock:
+        _gone.discard(instance_id)
         _depth[instance_id] = _depth.get(instance_id, 0) + 1
         _tabs.setdefault(instance_id, set())
         _ports[instance_id] = port
@@ -143,7 +152,7 @@ def end(instance_id: str, unclosed: str | None = None) -> None:
     ``unclosed`` is a sealed target the login could not close: it stays sealed."""
     with _lock:
         if unclosed is not None:
-            _unclosed.setdefault(instance_id, set()).add(str(unclosed))
+            _keep_locked(instance_id, str(unclosed))
         depth = _depth.get(instance_id, 0) - 1
         if depth > 0:
             _depth[instance_id] = depth
@@ -194,7 +203,7 @@ def seal_popup(opener_id: str, popup_id: str) -> bool:
             if opener in _tabs.get(instance_id, ()) or opener in _unclosed.get(
                 instance_id, ()
             ):
-                _unclosed.setdefault(instance_id, set()).add(str(popup_id))
+                _keep_locked(instance_id, str(popup_id))
                 return True
     return False
 
@@ -231,14 +240,32 @@ async def wait_popup_released(target_id: str, seconds: float) -> None:
 
 
 def release(target_id: str) -> None:
-    """``target_id`` is gone from the browser: it no longer needs sealing."""
+    """``target_id`` is gone from the browser: it no longer needs sealing, and every
+    mark it had goes with it (kept after a login, popup, internal, WebUI). Call it
+    only on Chrome's word that the target is gone (``targetDestroyed``, or a target
+    list that no longer has it), never because a close was tried. It is by target id
+    and not by instance: Chrome's target ids are random 128-bit tokens, so one
+    browser's event cannot name another browser's tab."""
     target = str(target_id)
     with _lock:
         _released.discard(target)
+        _internal.discard(target)
+        _webui.discard(target)
         for instance_id in list(_unclosed):
             _unclosed[instance_id].discard(target)
             if not _unclosed[instance_id]:
                 del _unclosed[instance_id]
+
+
+def release_instance(instance_id: str) -> None:
+    """``instance_id`` has left the backend (closed, or its browser died): no tool
+    can name a tab of it any more, so the tabs it kept sealed are dropped. A login
+    still running in it ends through :func:`end` as always, but a tab it then could
+    not close is not kept (T-25399): the browser it was in is gone."""
+    with _lock:
+        _unclosed.pop(instance_id, None)
+        if instance_id in _depth or _holds.get(instance_id):
+            _gone.add(instance_id)
 
 
 def owns(target_id: str, opener_id: str | None = None) -> bool:
@@ -312,10 +339,19 @@ def login_in_flight_on(port: int) -> bool:
 
 
 def keep(instance_id: str, target_id: str) -> None:
-    """Keep ``target_id`` sealed for good in ``instance_id``: a tab the backend
-    opened and could not close, that no login holds any more."""
+    """Keep ``target_id`` sealed in ``instance_id`` until Chrome reports it
+    destroyed (:func:`release`) or the instance leaves the backend
+    (:func:`release_instance`): a tab the backend opened and could not close, that
+    no login holds any more."""
     with _lock:
-        _unclosed.setdefault(instance_id, set()).add(str(target_id))
+        _keep_locked(instance_id, str(target_id))
+
+
+def _keep_locked(instance_id: str, target: str) -> None:
+    """The one place a target joins ``_unclosed``, under ``_lock``: not for an
+    instance that has left the backend, whose browser (and tab) is gone."""
+    if instance_id not in _gone:
+        _unclosed.setdefault(instance_id, set()).add(target)
 
 
 def sealing(instance_id: str) -> bool:

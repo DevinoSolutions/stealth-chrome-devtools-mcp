@@ -18,6 +18,7 @@ import threading
 import urllib.parse
 
 import pytest
+from nodriver import cdp
 
 from e2e_helpers import (
     eval_js,
@@ -1190,6 +1191,59 @@ async def test_a_cancel_after_chrome_makes_the_login_tab_leaves_no_blank_tab(
         now = {str(t.target.target_id) for t in browser.tabs}
         assert now - known == set(), "the login's tab was left behind"
         assert not set(await _tab_ids(iid)) - known
+
+
+async def test_a_tab_kept_after_a_cancelled_arming_is_released_when_chrome_closes_it(
+    site, tmp_path, monkeypatch
+):
+    """T-25399: a login cancelled while its tab is being armed, whose stray tab Chrome
+    will not close, keeps that tab sealed (``login_seal.keep``). Nothing removed it, so
+    the seal outlived the tab for the life of the backend. It must stay while the tab
+    is open (hidden, refused) and go the moment Chrome says the tab is destroyed."""
+    unlocked_vault({"work": _entry(site)})
+    real_open, real_send = tab_open.open_tab, tab_open.send
+    refusing = True
+
+    async def open_then_cancelled(*args, **kwargs):
+        await real_open(*args, **kwargs)
+        raise asyncio.CancelledError
+
+    async def send(browser, command, *args):
+        if refusing and getattr(command, "__name__", "") == "close_target":
+            raise RuntimeError("Chrome refused")
+        return await real_send(browser, command, *args)
+
+    async with _browser(tmp_path) as iid:
+        browser = await runtime.browser_manager.get_browser(iid)
+        await login_persistence.settle_session_restore(browser)
+        await tab_open.update_targets(browser)
+        known = {str(t.target.target_id) for t in browser.tabs}
+        monkeypatch.setattr(tab_open, "open_tab", open_then_cancelled)
+        monkeypatch.setattr(tab_open, "send", send)
+        monkeypatch.setattr(login_flow, "_CLOSE_RETRY_S", 0.01)
+        with pytest.raises(asyncio.CancelledError):
+            await _run(iid)
+        await asyncio.gather(*login_flow._STRAYS)
+        (kept,) = login_seal._unclosed.get(iid, set()) - known
+        # Open in Chrome, so sealed: hidden from the tools and refused by id.
+        await tab_open.update_targets(browser)
+        assert tab_open.find(browser, kept) is not None
+        assert login_seal.is_sealed(iid, kept)
+        assert kept not in await _tab_ids(iid)
+        with pytest.raises(ToolError):
+            await get_fn("execute_script")(
+                instance_id=iid, tab_id=kept, script="location.href"
+            )
+        # Chrome closes it late: the seal goes with it, and only then.
+        refusing = False
+        await tab_open.send(browser, cdp.target.close_target, cdp.target.TargetID(kept))
+        end = asyncio.get_running_loop().time() + 30
+        while login_seal.is_sealed(iid, kept):
+            assert asyncio.get_running_loop().time() < end, "the seal outlived the tab"
+            await asyncio.sleep(0.05)
+        assert kept not in login_seal._unclosed.get(iid, set())
+        await tab_open.update_targets(browser)
+        assert tab_open.find(browser, kept) is None
 
 
 async def test_a_login_the_browser_stops_answering_is_a_bounded_refusal(
