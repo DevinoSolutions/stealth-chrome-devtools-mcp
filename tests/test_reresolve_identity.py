@@ -33,6 +33,7 @@ from fakes import (
 )
 from stealth_chrome_devtools_mcp.embedded.dom_handler import DOMHandler
 from stealth_chrome_devtools_mcp.embedded.element_resolution import (
+    resolve_by_text,
     resolve_element,
     retry_detached,
 )
@@ -67,10 +68,16 @@ def _number(*elements) -> None:
             element.numbered = True
 
 
-def _page_holding(*elements) -> SimpleNamespace:
-    """The document snapshot of a page that holds exactly these elements."""
+def _page_holding(*elements, root_id=None, url=None) -> SimpleNamespace:
+    """The document snapshot of a page that holds exactly these elements.
+
+    ``root_id`` and ``url`` are the document node's ``backend_node_id`` and
+    ``document_url``, which is what says WHICH document a snapshot is of.
+    """
     _number(*elements)
     return SimpleNamespace(
+        backend_node_id=root_id,
+        document_url=url,
         children=[
             SimpleNamespace(
                 backend_node_id=element.backend_node_id, children=[], shadow_roots=None
@@ -269,6 +276,98 @@ async def test_get_element_state_reads_a_successor_the_page_created():
     state = await _bounded(DOMHandler.get_element_state(tab, "li"))
 
     assert state["attributes"] == {"id": "new"}
+
+
+# ---------------------------------------------------------------------------
+# click_element(text_match=...): the text path asks the same question
+# ---------------------------------------------------------------------------
+
+
+class _TextTab:
+    """A page answering ``find_element_by_text`` from a queue; the last one stays."""
+
+    def __init__(self, *elements) -> None:
+        self._elements = list(elements)
+
+    async def find_element_by_text(self, text, best_match=True):
+        if len(self._elements) > 1:
+            return self._elements.pop(0)
+        return self._elements[0]
+
+
+async def _resolve_by_text_twice(tab, first_departs: bool):
+    runs = []
+
+    async def attempt(budget):
+        found = await resolve_by_text(tab, "Save", timeout=budget)
+        runs.append(found)
+        if len(runs) == 1 and first_departs:
+            raise left_the_document()
+        return found
+
+    return await _bounded(retry_detached("by text", attempt, 1.0)), runs
+
+
+async def test_the_text_path_refuses_the_next_match_of_a_removed_element():
+    """RED before the fix: ``click_element(text_match=...)`` re-resolved to the next
+    element holding that text and clicked it."""
+    gone, next_match = FakeClickTarget(), FakeClickTarget()
+    _resolved_from(_page_holding(gone, next_match), gone, next_match)
+
+    with pytest.raises(ToolError, match=REFUSAL):
+        await _resolve_by_text_twice(_TextTab(gone, next_match), True)
+
+
+async def test_the_text_path_lands_on_a_successor_the_page_created():
+    gone, successor = FakeClickTarget(), FakeClickTarget()
+    _resolved_from(_page_holding(gone), gone, successor)
+
+    answer, runs = await _resolve_by_text_twice(_TextTab(gone, successor), True)
+
+    assert answer is successor and runs == [gone, successor]
+
+
+# ---------------------------------------------------------------------------
+# one document only: node ids count per renderer process
+# ---------------------------------------------------------------------------
+
+
+async def test_an_id_the_old_document_holds_is_no_match_after_a_cross_process_navigation():
+    """Backend node ids restart in a new renderer process, so a node of the page the
+    tab navigated to can carry an id the OLD snapshot holds. The documents differ
+    (another origin), so the old snapshot is not searched and the click lands."""
+    gone = FakeClickTarget(detached=True)
+    other = FakeClickTarget()
+    landed = FakeClickTarget()
+    _number(gone, other, landed)
+    landed.backend_node_id = other.backend_node_id  # the collision
+    _resolved_from(
+        _page_holding(gone, other, root_id=1, url="http://127.0.0.1:1/a"), gone
+    )
+    _resolved_from(_page_holding(landed, root_id=1, url="http://localhost:1/a"), landed)
+    tab = _ReplacingTab(gone, landed)
+
+    await _bounded(DOMHandler.click_element(tab, SELECTOR))
+
+    assert len(_presses(landed)) == 1
+
+
+async def test_a_route_change_of_one_document_is_still_that_document():
+    """``pushState`` changes the path, not the origin: the old snapshot is searched."""
+    gone, next_match = FakeClickTarget(detached=True), FakeClickTarget()
+    _number(gone, next_match)
+    _resolved_from(
+        _page_holding(gone, next_match, root_id=1, url="http://x.test/list"), gone
+    )
+    _resolved_from(
+        _page_holding(next_match, root_id=1, url="http://x.test/other"), next_match
+    )
+    tab = _ReplacingTab(gone, next_match)
+
+    with pytest.raises(ToolError, match=REFUSAL):
+        await _bounded(DOMHandler.click_element(tab, SELECTOR))
+
+    assert _presses(next_match) == []
 
 
 # ---------------------------------------------------------------------------
