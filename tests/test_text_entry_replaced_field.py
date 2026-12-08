@@ -365,6 +365,11 @@ class _Away(_Field):
         self.polls = 0
         #: an edit at another element that the read after the return reports
         self.late_outside = 0
+        #: the poll from which what holds the focus is a frame (None: never)
+        self.frame_at = None
+        #: gives the focus away again right after it came back
+        self.leave_again = False
+        self.returned = False
 
     def take(self, **counts):
         self.focused, self.away = False, True
@@ -375,9 +380,13 @@ class _Away(_Field):
     def watch_reading(self, js_function):
         if self.away and "if (true && watch" not in js_function:
             self.polls += 1
+            if self.frame_at is not None and self.polls >= self.frame_at:
+                self.framed = True
             if self.back_at is not None and self.polls >= self.back_at:
-                self.focused, self.away = True, False
+                self.focused, self.away, self.returned = True, False, True
                 self.events.append("back")
+        elif self.leave_again and self.returned:
+            self.focused, self.returned = False, False
         reading = super().watch_reading(js_function)
         if self.focused and self.late_outside and "if (true && watch" in js_function:
             reading["outside"] = self.late_outside
@@ -471,6 +480,86 @@ async def test_a_field_that_returns_with_a_key_elsewhere_still_stops_the_call(
     with pytest.raises(ToolError, match="took number 1 to another element"):
         await _bounded(DOMHandler.type_text(tab, SELECTOR, "abc", delay_ms=0))
     assert _typed(tab) == "a"
+
+
+async def test_a_focus_in_a_frame_is_refused_at_once_not_after_the_bound(monkeypatch):
+    """The watch is armed in the field's frame only: a key typed into another document
+    is invisible to it, and a page that gives the focus back from the frame shortly
+    after would get every key. Refused on the first read, the bound (30 s) never
+    started, and nothing more was sent."""
+    monkeypatch.setattr(element_focus, "RETURN_SECONDS", 30.0)
+    events = []
+    field = _Away(events, back_at=1)
+    tab = _Page(field, events)
+    tab.after[2] = lambda: field.take(framed=True)
+
+    with pytest.raises(ToolError, match="no longer held the focus after 1 of 3"):
+        await _bounded(DOMHandler.type_text(tab, SELECTOR, "abc", delay_ms=0))
+
+    assert field.polls == 0
+    assert _typed(tab) == "a"
+
+
+async def test_a_focus_that_goes_into_a_frame_while_it_waits_ends_the_wait(
+    monkeypatch,
+):
+    """Blurred first (nothing holds the focus), then in a frame at the 3rd read: the
+    wait ends there, at once, instead of running to its bound (30 s)."""
+    monkeypatch.setattr(element_focus, "RETURN_SECONDS", 30.0)
+    monkeypatch.setattr(element_focus, "RETURN_POLL_SECONDS", 0.0)
+    events = []
+    field = _Away(events, back_at=99)
+    field.frame_at = 3
+    tab = _Page(field, events)
+    tab.after[2] = field.take
+
+    with pytest.raises(ToolError, match="no longer held the focus after 1 of 3"):
+        await _bounded(DOMHandler.type_text(tab, SELECTOR, "abc", delay_ms=0))
+
+    assert field.polls == 3
+    assert _typed(tab) == "a"
+
+
+async def test_the_last_key_waits_for_the_focus_too_and_a_success_needs_it_held(
+    monkeypatch,
+):
+    """The wait is also the last key's (``after_keys``): a field the page blurred after
+    its only key is a success when the focus comes back, and a refusal when it is away
+    again on the read that follows the wait."""
+    monkeypatch.setattr(element_focus, "RETURN_SECONDS", 30.0)
+    monkeypatch.setattr(element_focus, "RETURN_POLL_SECONDS", 0.0)
+    for leave_again in (False, True):
+        events = []
+        field = _Away(events, back_at=3)
+        field.leave_again = leave_again
+        tab = _Page(field, events)
+        tab.after[2] = field.take
+        call = DOMHandler.type_text(tab, SELECTOR, "a", delay_ms=0)
+
+        if leave_again:
+            with pytest.raises(
+                ToolError, match="no longer held the focus after 1 of 1"
+            ):
+                await _bounded(call)
+        else:
+            assert await _bounded(call) is True
+            assert field.value == "a"
+        assert field.polls == 3
+        assert _typed(tab) == "a"
+
+
+async def test_the_wait_reads_at_least_once_even_with_no_time_to_wait():
+    """``instant_element_wait`` zeroes the bound; the code path still runs: one read."""
+    events = []
+    field = _Away(events)
+    tab = _Page(field, events)
+    tab.after[2] = field.take
+
+    with pytest.raises(ToolError, match="no longer held the focus after 1 of 2"):
+        await _bounded(DOMHandler.type_text(tab, SELECTOR, "ab", delay_ms=0))
+
+    assert element_focus.RETURN_SECONDS == 0.0
+    assert field.polls == 1
 
 
 async def test_the_sentences_never_carry_the_text():

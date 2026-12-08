@@ -75,10 +75,29 @@ milliseconds after the key, and ``delay_ms=0`` asks before the timer ran. So the
 gets :data:`element_focus.RETURN_SECONDS` to have it back
 (:func:`element_focus.returns`, reads only: no key and no ``DOM.focus`` while it
 waits, and only THIS node getting the focus ends it). A key whose text the watch saw
-arrive at another element is refused
-without waiting, and a field that is not given the focus back is refused after the bound
-with the sentence it always had, so a page that takes the focus for good costs a call
-at most that bound, once. A field that holds the focus costs no wait at all.
+arrive at another element is refused without waiting, and so is a focus that sits in a
+FRAME (an ``iframe``, ``frame``, ``object`` or ``embed`` holds it): the watch is armed
+in the field's own frame, a key typed into another document is invisible to it, and
+before this wait the held-focus question was what stopped such a page after one key. A
+field that is not given the focus back is refused after the bound with the sentence it
+always had. The cost, in the worst case: a page that takes the focus for good adds the
+bound to the one call it refuses, once; a page that gives the focus back late after
+EVERY key adds up to the bound to every key (``RETURN_SECONDS`` is 2 s: 5 keys, 10 s).
+A field that holds the focus costs no wait at all.
+
+What the wait lets through, and the held-focus question no longer stops, is a page
+that does BOTH of these: hides the events from the watch (a capturing listener on the
+field's own ``window``, registered before the watch, that calls
+``stopImmediatePropagation``) AND moves the focus to another element of the field's
+own document and back within the bound. Its text for that key is at the other
+element, the read-back sees the field change by the keys that stayed (so ``True``,
+when only some moved) or not change at all (a refusal, when every one moved), and the
+call stops only at a focus that is still away after the bound. Pinned as it is in
+``test_e2e_key_target.py``. A focus that moves from a field inside an iframe to the
+PARENT document is not told from a blur either: the field's own document then has no
+focused element, and the one question that would tell (whether the document has the
+focus) is not asked, because it is also false for a window nobody focused, where an
+honest page's refocus would be refused again. That was not measured.
 
 A key's text goes to whatever holds the focus AFTER ``keydown``, and the next check
 cannot see a focus that was moved away and given back in between (on ``keyup``, on
@@ -569,15 +588,25 @@ class Entry:
         :data:`element_focus.RETURN_SECONDS` to have it back (T-25326: a page that blurs
         on ``input`` and focuses the field again from a timer). Nothing is sent while
         it waits, a page that gave the focus to something else and keeps it there is
-        refused after the bound as before, and a key whose text reached another element
-        is refused at once, whoever holds the focus."""
+        refused after the bound as before, and a field that is not holding it again on
+        the read that follows the wait is refused too. Two things are refused at once,
+        without the wait: a key whose text reached another element, whoever holds the
+        focus, and a focus that sits in a FRAME (:attr:`element_focus.Reading.framed`),
+        because the watch is armed in the field's frame only and a key typed into
+        another document is invisible to it: a page that moves the focus into an
+        iframe and gives it back within the bound would otherwise get every key."""
+        lost = "another element holds the page's focus"
         reading = await element_focus.read(element)
         if not reading.held:
             if last and reading.inside and not reading.outside:
                 return
-            if reading.outside or not await element_focus.returns(element):
-                raise NotHeldError("another element holds the page's focus")
+            if reading.outside or reading.framed:
+                raise NotHeldError(lost)
+            if not await element_focus.returns(element):
+                raise NotHeldError(lost)
             reading = await element_focus.read(element)
+            if not reading.held:
+                raise NotHeldError(lost)
         if reading.outside:
             raise self.elsewhere()
 
