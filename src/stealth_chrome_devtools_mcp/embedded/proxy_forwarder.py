@@ -187,8 +187,18 @@ class _SocksClientRequestError(Exception):
 
 
 class _ClientSilentError(TimeoutError):
-    """The CLIENT sent nothing, or not all of its request, before our wait ran out
-    (HTTP path; the SOCKS5 path's client reads are told apart by where they are)."""
+    """The CLIENT has said nothing since it connected: our wait for its FIRST read
+    (the SOCKS5 greeting, the HTTP request line) ran out. A browser's idle spare
+    socket. Silence later in a request is an ordinary `TimeoutError`: it is a parser
+    of ours waiting for bytes the client never owed."""
+
+
+def _first_read_silence(error: TimeoutError) -> TimeoutError:
+    """`error`, a wait for the client's first read that ended: `_ClientSilentError`
+    when it is our own wait running out, itself when it is the OS's (errno set)."""
+    if error.errno is not None:
+        return error
+    return _ClientSilentError(*error.args)
 
 
 class _ClientHungUpError(Exception):
@@ -557,7 +567,7 @@ class AuthenticatedProxyForwarder:
                     f"the client closed in the middle of its SOCKS5 request: {error}"
                 ) from error
             except TimeoutError as error:
-                self._log_failure(error, client=True)
+                self._log_failure(error, client=isinstance(error, _ClientSilentError))
                 return
             except _SocksClientRequestError as error:
                 self._log_failure(error)
@@ -671,9 +681,11 @@ class AuthenticatedProxyForwarder:
         """The client's greeting: its version, which must be 5, and the methods it
         offers (whatever they are, the forwarder answers "no authentication": the
         credentials are the upstream's)."""
-        version, num_methods = unpack(
-            "!BB", await cls._socks_read(reader, 2, "greeting from the client")
-        )
+        try:
+            first = await cls._socks_read(reader, 2, "greeting from the client")
+        except TimeoutError as error:
+            raise _first_read_silence(error) from error
+        version, num_methods = unpack("!BB", first)
         if version != _SOCKS5_VERSION:
             raise _SocksClientRequestError(
                 f"SOCKS client greeting has version {version}, not 5", None
@@ -770,8 +782,14 @@ class AuthenticatedProxyForwarder:
                     break
                 writer.write(data)
                 await writer.drain()
-            except TimeoutError:
-                continue
+            except TimeoutError as error:
+                if error.errno is None:
+                    continue  # our own 1 s wait: look at `event` again
+                # The OS's timeout (ETIMEDOUT, WinError 10060) is a stored stream
+                # error: `read` raises it again at once, without suspending, so
+                # continuing would spin and starve the whole event loop.
+                debug_logger.log_error("proxy_forwarder", "pipe", error)
+                break
             except Exception as e:  # noqa: BLE001  DEBT(F-181)
                 debug_logger.log_debug("proxy_forwarder", "pipe", str(e))
                 break
@@ -818,9 +836,9 @@ class AuthenticatedProxyForwarder:
                 reader.readline(),
             )
         except TimeoutError as error:
-            if error.errno is not None:
-                raise
-            raise _ClientSilentError(*error.args) from error
+            if what == "request line":
+                raise _first_read_silence(error) from error
+            raise
         except ConnectionError as error:
             raise _ClientHungUpError(
                 f"the client closed in the middle of its request ({what}): {error}"
