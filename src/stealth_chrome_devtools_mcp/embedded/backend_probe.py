@@ -532,7 +532,10 @@ async def await_ready(
     ) as client:
         while (left := deadline - time.monotonic()) > 0:
             if attempted and left < _POLL_MIN_ATTEMPT_SECONDS:
-                break  # too little left for a proof: the wait ends on what it saw
+                # Too little left for a proof: the wait ends on what it saw, but
+                # at its deadline, not up to that much before it.
+                await anyio.sleep(left)
+                break
             attempted = True
             refused = False
             attempt = min(_POLL_ATTEMPT_SECONDS, left)  # never past the deadline
