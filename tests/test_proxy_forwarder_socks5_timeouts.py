@@ -34,6 +34,11 @@ from stealth_chrome_devtools_mcp.embedded.proxy_forwarder import (
     AuthenticatedProxyForwarder,
 )
 
+#: A runaway fails by name, fast and small. The thread method is the one that fires
+#: when the event loop is starved (a loop that never awaits blocks every asyncio
+#: timeout), and the only one Windows has.
+pytestmark = pytest.mark.timeout(20, method="thread")
+
 _SHORT = 0.3
 #: The connect reply's bound in the tests: well above `_SHORT`, so a failure that comes
 #: after ~2 s was governed by it and not by the read bound, and a failure at `_SHORT`

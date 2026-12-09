@@ -39,6 +39,15 @@ UPSTREAM_CONNECT_TIMEOUT_SECONDS = 30.0
 UPSTREAM_TUNNEL_TIMEOUT_SECONDS = 30.0
 _HTTP_REQUEST_LINE_MIN_PARTS = 3
 _MAX_PORT = 65535
+#: The most one line of a request may be (the client's request line and headers).
+_MAX_LINE_BYTES = 8192
+#: The most header lines, and the most bytes in all of them, one message head may have,
+#: from the client or from the upstream's answer to CONNECT: Apache's own default count
+#: (`LimitRequestFields` 100) and a total (64 KiB) an order of magnitude above what a
+#: browser's CONNECT carries. A head past either is refused, so no peer that keeps
+#: sending well-formed lines can make the forwarder hold them without limit.
+_MAX_HEADER_LINES = 100
+_MAX_HEAD_BYTES = 65536
 _SOCKS5_AUTH_NONE = 0
 _SOCKS5_AUTH_USERNAME_PASSWORD = 2
 _SOCKS5_VERSION = 5
@@ -155,6 +164,12 @@ async def _bounded(limit: float, what: str, awaitable: Awaitable[_T]) -> _T:
             return await awaitable
     except TimeoutError as error:
         raise _named_timeout(error, what, limit) from error
+
+
+def _head_is_full(lines: int, size: int, line: bytes) -> bool:
+    """True iff keeping `line` as one more of a message head's header lines would
+    pass `_MAX_HEADER_LINES` or `_MAX_HEAD_BYTES` (`lines` and `size`: what is held)."""
+    return lines >= _MAX_HEADER_LINES or size + len(line) > _MAX_HEAD_BYTES
 
 
 class _SocksUpstreamRefusalError(Exception):
@@ -344,7 +359,7 @@ class AuthenticatedProxyForwarder:
             )
             await self._close_writer(writer)
 
-    async def _handle_http_request(  # noqa: C901,PLR0912,PLR0915  PERMANENT(stable-but-complex per stage0/metrics)
+    async def _handle_http_request(  # noqa: C901,PLR0911,PLR0912,PLR0915  PERMANENT(stable-but-complex per stage0/metrics)
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
@@ -356,14 +371,13 @@ class AuthenticatedProxyForwarder:
             reader (asyncio.StreamReader): Local client reader.
             writer (asyncio.StreamWriter): Local client writer.
         """
-        max_line_length = 8192
         remote_writer: asyncio.StreamWriter | None = None
         pipe_tasks: list[asyncio.Task] = []
         header_lines: list[bytes] = []
 
         try:
             request_line = await self._http_read_client_line(reader, "request line")
-            if len(request_line) > max_line_length:
+            if len(request_line) > _MAX_LINE_BYTES:
                 await self._write_and_close(
                     writer,
                     b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n",
@@ -396,17 +410,24 @@ class AuthenticatedProxyForwarder:
                 if not host or port < 1 or port > _MAX_PORT:
                     raise ValueError(f"Invalid target endpoint: {target_host_port}")  # noqa: TRY301  plan_M4ph1
 
+            head_bytes = len(request_line)
             while True:
                 header = await self._http_read_client_line(reader, "headers")
-                if len(header) > max_line_length:
+                if not header:
+                    # EOF never continues this loop, whatever the helper checked.
+                    raise _ClientHungUpError("the client closed inside its headers")  # noqa: TRY301  PERMANENT(caught by handle_request, the one place a hang-up is logged)
+                if header in {b"\r\n", b"\n"}:
+                    break
+                if len(header) > _MAX_LINE_BYTES or _head_is_full(
+                    len(header_lines), head_bytes, header
+                ):
                     await self._write_and_close(
                         writer,
                         b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n",
                     )
                     return
-                if header in {b"\r\n", b"\n"}:
-                    break
                 header_lines.append(header)
+                head_bytes += len(header)
 
             connection_args = {"host": self.fw_host, "port": self.fw_port}
             if self.use_ssl:
@@ -450,6 +471,7 @@ class AuthenticatedProxyForwarder:
                     )
                     return
 
+                reply_lines, reply_bytes = 0, len(response_line)
                 while True:
                     header = await _bounded(
                         REQUEST_TIMEOUT_SECONDS,
@@ -458,6 +480,13 @@ class AuthenticatedProxyForwarder:
                     )
                     if not header or header in {b"\r\n", b"\n"}:
                         break
+                    if _head_is_full(reply_lines, reply_bytes, header):
+                        await self._write_and_close(
+                            writer, b"HTTP/1.1 502 Bad Gateway\r\n\r\n"
+                        )
+                        return
+                    reply_lines += 1
+                    reply_bytes += len(header)
 
                 response_text = response_line.decode("utf-8", errors="ignore")
                 if "200" not in response_text:

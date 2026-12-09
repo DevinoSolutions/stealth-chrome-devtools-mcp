@@ -38,6 +38,11 @@ from stealth_chrome_devtools_mcp.embedded.proxy_forwarder import (
     AuthenticatedProxyForwarder,
 )
 
+#: A runaway fails by name, fast and small. The thread method is the one that fires
+#: when the event loop is starved (a loop that never awaits blocks every asyncio
+#: timeout), and the only one Windows has.
+pytestmark = pytest.mark.timeout(20, method="thread")
+
 _SHORT = 0.3
 _TUNNEL = 2.0
 _BUDGET = 5.0
@@ -128,13 +133,17 @@ async def _forwarding_to(upstream, scheme: str):
 
 
 async def _settled(records: list[logging.LogRecord]) -> None:
-    """Wait (bounded) until the handler has logged how the connection ended."""
-    async with asyncio.timeout(_BUDGET):
-        while not any(
+    """Wait until the handler has logged how the connection ended: at most 250 looks,
+    20 ms apart (a deadline of its own, and a count that does not depend on the
+    clock or on the loop's timers)."""
+    for _ in range(250):
+        if any(
             ("client_hung_up" in m or "handle_request" in m or "failure" in m)
             for m in (r.getMessage() for r in records)
         ):
-            await asyncio.sleep(0.02)
+            return
+        await asyncio.sleep(0.02)
+    pytest.fail("the handler never logged how the connection ended")
 
 
 async def _hang_up(
@@ -423,6 +432,144 @@ async def test_http_a_client_that_stops_inside_its_headers_is_a_debug_line(
     assert upstream.connections == 0
 
 
+# --- The request head is bounded: a count of header lines and a total of bytes -------
+
+_HEAD_LINES = proxy_forwarder._MAX_HEADER_LINES  # noqa: SLF001  PERMANENT(the cap under test)
+_HEAD_BYTES = proxy_forwarder._MAX_HEAD_BYTES  # noqa: SLF001  PERMANENT(the cap under test)
+_PAD_LINE = 4000
+
+
+def _headers(count: int) -> bytes:
+    """`count` small, well-formed header lines: a FINITE head, never a generator."""
+    assert 0 <= count <= 1000
+    return b"".join(f"X-{n}: v\r\n".encode() for n in range(count))
+
+
+def _head_of_size(total: int) -> bytes:
+    """A request line and header lines that are `total` bytes together, every line well
+    under the per-line limit (a few, never more than `total` / 4000 + 2)."""
+    assert 0 < total <= 2 * _HEAD_BYTES
+    head, left = _CONNECT_LINE, total - len(_CONNECT_LINE)
+    for number in range(total // _PAD_LINE + 2):
+        if left <= 0:
+            break
+        size = min(_PAD_LINE, left)
+        line = f"X-Pad-{number}: ".encode()
+        head += line + b"a" * (size - len(line) - 2) + b"\r\n"
+        left -= size
+    assert len(head) == total, (len(head), total)
+    return head
+
+
+async def _answer_to_head(
+    forwarder: AuthenticatedProxyForwarder, head: bytes, *, end: bool = True
+) -> bytes:
+    """Send `head` and, with `end`, the blank line that ends it; the first line the
+    forwarder answers with (a 431's whole answer: it closes after it). A head that is
+    refused is sent without its blank line: the forwarder refuses at the line that
+    passes the cap, so nothing is left unread when it closes (a close with unread
+    bytes may be a reset that takes the answer with it)."""
+    reader, writer = await asyncio.open_connection(forwarder.host, forwarder.port)
+    try:
+        async with asyncio.timeout(_BUDGET):
+            writer.write(head + (b"\r\n" if end else b""))
+            answer = await reader.readline()
+            if answer.startswith(b"HTTP/1.1 431"):
+                answer += await reader.read()
+            return answer
+    finally:
+        writer.close()
+
+
+_TOO_LARGE = b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n"
+
+
+@pytest.mark.asyncio
+async def test_http_exactly_the_most_header_lines_is_still_forwarded():
+    with FakeHttpProxyUpstream() as upstream:
+        async with _forwarding_to(upstream, "http") as forwarder:
+            answer = await _answer_to_head(
+                forwarder, _CONNECT_LINE + _headers(_HEAD_LINES)
+            )
+    assert answer == _ESTABLISHED
+    assert upstream.connections == 1
+    assert len([n for n, _v in upstream.headers if n.startswith("x-")]) == _HEAD_LINES
+
+
+@pytest.mark.asyncio
+async def test_http_one_header_line_too_many_is_a_431_and_nothing_is_dialled():
+    with FakeHttpProxyUpstream() as upstream:
+        async with _forwarding_to(upstream, "http") as forwarder:
+            answer = await _answer_to_head(
+                forwarder, _CONNECT_LINE + _headers(_HEAD_LINES + 1), end=False
+            )
+    assert answer == _TOO_LARGE
+    assert upstream.connections == 0
+
+
+@pytest.mark.asyncio
+async def test_http_a_head_of_exactly_the_most_bytes_is_still_forwarded():
+    with FakeHttpProxyUpstream() as upstream:
+        async with _forwarding_to(upstream, "http") as forwarder:
+            answer = await _answer_to_head(forwarder, _head_of_size(_HEAD_BYTES))
+    assert answer == _ESTABLISHED
+    assert upstream.connections == 1
+
+
+@pytest.mark.asyncio
+async def test_http_a_head_one_byte_over_the_most_bytes_is_a_431_and_nothing_is_dialled():
+    with FakeHttpProxyUpstream() as upstream:
+        async with _forwarding_to(upstream, "http") as forwarder:
+            answer = await _answer_to_head(
+                forwarder, _head_of_size(_HEAD_BYTES + 1), end=False
+            )
+    assert answer == _TOO_LARGE
+    assert upstream.connections == 0
+
+
+@pytest.mark.asyncio
+async def test_http_an_end_of_stream_never_continues_the_header_loop(monkeypatch):
+    # Whatever the line reader decided, a b"" (EOF) it hands back ends the head: a
+    # reader that returns it for ever is stopped here after 1000 calls and fails the
+    # test, instead of being let spin (a loop that never awaits starves the event loop,
+    # so no timeout can end it, and every pass kept a line: that grew to 62 GB).
+    calls = 0
+
+    async def endless_eof(_reader, _what):
+        nonlocal calls
+        calls += 1
+        assert calls < 1000, "the header loop kept reading after an end of stream"
+        return _CONNECT_LINE if calls == 1 else b""
+
+    monkeypatch.setattr(
+        AuthenticatedProxyForwarder, "_http_read_client_line", staticmethod(endless_eof)
+    )
+    forwarder = AuthenticatedProxyForwarder("http://user:pass@127.0.0.1:9")
+    writer = _GoneWriter()
+    async with asyncio.timeout(_BUDGET):
+        await forwarder.handle_request(asyncio.StreamReader(), writer)
+    assert calls == 2  # the request line, then the end of stream
+    assert writer.closed
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        (_HEAD_LINES, b"HTTP/1.1 200 Connection Established"),
+        (_HEAD_LINES + 1, b"HTTP/1.1 502 Bad Gateway"),
+    ],
+    ids=["at_the_most", "one_too_many"],
+)
+@pytest.mark.asyncio
+async def test_http_the_upstreams_answer_to_connect_has_the_same_cap(extra, expected):
+    # A finite, small answer: the status line, `extra` header lines, the blank line.
+    reply = b"HTTP/1.1 200 OK\r\n" + _headers(extra) + b"\r\n"
+    with FakeHttpProxyUpstream(connect_reply=reply) as upstream:
+        async with _forwarding_to(upstream, "http") as forwarder:
+            answer = await _answer_to_head(forwarder, _CONNECT_LINE)
+    assert answer.startswith(expected)
+
+
 # --- Item 2: the HTTP path waits as long for the CONNECT answer as the SOCKS5 path ----
 
 
@@ -571,7 +718,13 @@ async def _greet_then(
             assert await reader.readexactly(2) == b"\x05\x00"
             writer.write(request)
             data = b""
-            while len(data) < size and (chunk := await reader.read(size - len(data))):
+            # At most `size` bytes, and `read` returns b"" at EOF, which ends the loop;
+            # the count caps it too, so a stand-in that trickles cannot hold it.
+            for _ in range(size):
+                if len(data) >= size or not (
+                    chunk := await reader.read(size - len(data))
+                ):
+                    break
                 data += chunk
             return data
     finally:
