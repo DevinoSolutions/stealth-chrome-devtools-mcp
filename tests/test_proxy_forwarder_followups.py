@@ -604,7 +604,7 @@ async def test_http_the_upstreams_answer_to_connect_has_the_same_cap(extra, expe
     assert answer.startswith(expected)
 
 
-# --- The relay: only OUR OWN 1 s wait continues; the OS's timeout ends it -----------
+# --- The relay: only OUR OWN 1 s wait continues; any other timeout ends it ----------
 
 
 @pytest.mark.parametrize(
@@ -629,7 +629,7 @@ async def test_pipe_a_timeout_stored_in_the_stream_ends_the_pipe_at_once(stored)
     async def counted(n=-1):
         nonlocal calls
         calls += 1
-        assert calls < 50, "the pipe kept reading a stored OS timeout"
+        assert calls < 50, "the pipe kept reading a stored timeout"
         return await real_read(n)
 
     reader.read = counted
