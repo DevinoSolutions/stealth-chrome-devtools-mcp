@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.79
 
 ### `spawn_browser` no longer fails in a container with a current Chrome: the launch stops adding `--single-process`
 

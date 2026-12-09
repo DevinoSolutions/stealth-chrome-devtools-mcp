@@ -1851,7 +1851,7 @@ wheels = [
 
 [[package]]
 name = "stealth-chrome-devtools-mcp"
-version = "2.1.78"
+version = "2.1.79"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
