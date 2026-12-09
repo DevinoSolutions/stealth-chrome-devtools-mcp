@@ -92,6 +92,23 @@ class TestRequiredSandboxArgs:
         args = get_required_sandbox_args()
         assert "--disable-dev-shm-usage" in args and "--no-sandbox" in args
 
+    def test_container_does_not_ask_for_single_process(self, monkeypatch):
+        # Chromium 156 crashes in single-process mode once a client attaches, and
+        # nothing in a container needs it: --no-sandbox is what lets root start.
+        monkeypatch.setattr(platform_utils, "is_running_as_root", lambda: True)
+        monkeypatch.setattr(platform_utils, "is_running_in_container", lambda: True)
+        assert "--single-process" not in get_required_sandbox_args()
+        combined, _ = merge_browser_args([])
+        assert "--single-process" not in combined
+
+    def test_container_still_strips_a_callers_single_process(self, monkeypatch):
+        monkeypatch.setattr(platform_utils, "is_running_as_root", lambda: True)
+        monkeypatch.setattr(platform_utils, "is_running_in_container", lambda: True)
+        combined, warnings = merge_browser_args(["--single-process", "--lang=en-US"])
+        assert "--single-process" not in combined
+        assert "--lang=en-US" in combined
+        assert len(warnings) == 1
+
 
 class TestMergeBrowserArgs:
     def test_strips_stealth_flags_but_keeps_benign(self, monkeypatch):

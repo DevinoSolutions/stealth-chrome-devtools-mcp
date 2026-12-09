@@ -85,6 +85,15 @@ def get_required_sandbox_args() -> list[str]:
     Get the required browser arguments for sandbox handling based on current
     environment.
 
+    ``--single-process`` is deliberately NOT here. It was part of the container set
+    from the first vendored copy of this file, with no reason recorded, and nothing
+    in a container needs it: ``--no-sandbox`` and ``--disable-setuid-sandbox`` are
+    what let Chrome start as root without user namespaces. Measured on Chromium
+    156 in a container: with the flag Chrome logs "Cannot use V8 Proxy resolver in
+    single process mode" and crashes (SIGSEGV) once a client is attached, so
+    ``spawn_browser`` failed; without it the same launch works. A caller-supplied
+    ``--single-process`` is still stripped by ``filter_stealth_args``.
+
     Returns:
         List[str]: List of browser arguments needed for current environment
     """
@@ -100,7 +109,6 @@ def get_required_sandbox_args() -> list[str]:
                 "--disable-setuid-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
-                "--single-process",
             ]
         )
 
