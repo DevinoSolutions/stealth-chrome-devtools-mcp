@@ -1,6 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### `spawn_browser` no longer fails in a container with a current Chrome: the launch stops adding `--single-process`
+
+- **Defect.** Inside Docker (or Kubernetes, or as root) the backend added `--single-process` to Chrome's command line, from the container set in `platform_utils.get_required_sandbox_args()`. With Chromium 156 (Playwright image `v1.64.1-noble`, root, no wrapper, the PyPI 2.1.77 package) Chrome logs "Cannot use V8 Proxy resolver in single process mode" and dies with a SIGSEGV once the client is attached: `spawn_browser` answered "Failed to connect to browser" three times and gave up, and in another run it returned and Chrome's log showed the same SIGSEGV shortly after. Every container user with a current Chrome hit it.
+- **Cause.** The flag was part of the container set from the first vendored copy of the file (`73749a21`), with no reason recorded in the code, a test or any doc. Nothing in a container needs it: `--no-sandbox` and `--disable-setuid-sandbox`, which stay, are what let Chrome start as root without user namespaces.
+- **Changed.** `get_required_sandbox_args()` no longer returns `--single-process`. A caller-supplied `--single-process` is still stripped by `filter_stealth_args`, as before.
+- **Measured** on the same image after the change, source tree installed, no wrapper: `spawn_browser` returns, `navigate` to `https://example.com` answers "Example Domain", and `take_screenshot` returns an image.
+- **Not covered.** The crash was measured on Chromium 156 only; a bare launch with the flag also started on 139 and 149, so it is not known where it began to fail through the backend. Sandboxes that forbid `clone` altogether (gVisor, some serverless runtimes) were not tried, so whether one of those still wants single-process mode is not known.
+- **Pinned** in `tests/test_platform_utils.py` (`TestRequiredSandboxArgs`: a container asks for no `--single-process`, and a caller's is still stripped); each pin fails without the change.
+
+### `spawn_browser` accepts an explicit `null` for `browser_args`, `block_resources` and `extra_headers`
+
+- **Defect.** The three arguments were annotated `list[str] = None` and `dict[str, str] = None`, so the published input schema said `"default": null` while the type allowed no null. A client that sent the schema's own default for an argument it had not set (the MCP Inspector sends `null` for every untouched field) was refused with "Input should be a valid list" / "valid dictionary". Leaving the arguments out worked; sending `null` did not.
+- **Changed.** The annotations are `list[str] | None` and `dict[str, str] | None`, as `proxy`, `session` and the other optional arguments already were. `null` means "use the default", the same as leaving the argument out. A value of the wrong type is still refused. The published schema for the three now lists `null`, and `tests/goldens/tool_surface.json` was regenerated for that and for the docstring's `Optional[...]` (nothing else changed in it).
+- **Pinned** in `tests/test_spawn_browser_null_arguments.py` (the schema allows null; a call with the three set to `null`, to one of them, or to values reaches the tool body just as an omitted call does; a wrong type is still refused); the first two fail without the change.
+
 ## 2.1.78
+
+2.1.78 was tagged but never published: its release gate failed because the macOS/ARM64 wheel install-smoke cell was queued for 16 minutes without ever getting a runner and was cancelled, and the aggregate then failed closed (every other cell passed). Everything listed here first ships in 2.1.79.
 
 ### A login tab the seal kept is dropped when Chrome closes it, instead of staying sealed until the backend restarts (T-25399)
 
