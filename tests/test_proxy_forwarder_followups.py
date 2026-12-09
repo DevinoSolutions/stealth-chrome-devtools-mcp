@@ -566,7 +566,7 @@ async def test_http_an_end_of_stream_never_continues_the_header_loop(monkeypatch
     # so no timeout can end it, and every pass kept a line: that grew to 62 GB).
     calls = 0
 
-    async def endless_eof(_reader, _what):
+    async def endless_eof(_reader, _what, *, first_read=False):  # the real signature
         nonlocal calls
         calls += 1
         assert calls < 1000, "the header loop kept reading after an end of stream"
@@ -581,6 +581,9 @@ async def test_http_an_end_of_stream_never_continues_the_header_loop(monkeypatch
         await forwarder.handle_request(asyncio.StreamReader(), writer)
     assert calls == 2  # the request line, then the end of stream
     assert writer.closed
+    # It ended as a hang-up (a debug line, no error): not through a TypeError from a
+    # stub that no longer matches the real signature, or an assertion in the stub.
+    assert _logged_errors() == "[]"
 
 
 @pytest.mark.parametrize(
