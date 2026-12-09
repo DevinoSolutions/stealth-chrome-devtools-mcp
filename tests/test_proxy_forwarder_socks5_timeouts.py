@@ -209,7 +209,9 @@ async def test_socks5_a_client_that_never_sends_its_request_is_bounded_and_close
     assert answer == b""
     assert _SHORT - 0.05 <= elapsed < _BUDGET - 1, elapsed
     assert upstream.connections == 0
-    assert "request from the client" in _logged_warnings()
+    # The client's own silence is a debug line (T-26241), not a warning.
+    assert "request from the client" not in _logged_warnings()
+    assert "request from the client" not in _logged_errors()
 
 
 @pytest.mark.asyncio
