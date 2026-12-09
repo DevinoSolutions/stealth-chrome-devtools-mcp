@@ -15,7 +15,7 @@
 
 - **Defect.** The three arguments were annotated `list[str] = None` and `dict[str, str] = None`, so the published input schema said `"default": null` while the type allowed no null. A client that sent the schema's own default for an argument it had not set (the MCP Inspector sends `null` for every untouched field) was refused with "Input should be a valid list" / "valid dictionary". Leaving the arguments out worked; sending `null` did not.
 - **Changed.** The annotations are `list[str] | None` and `dict[str, str] | None`, as `proxy`, `session` and the other optional arguments already were. `null` means "use the default", the same as leaving the argument out. A value of the wrong type is still refused. The published schema for the three now lists `null`, and `tests/goldens/tool_surface.json` was regenerated for that and for the docstring's `Optional[...]` (nothing else changed in it).
-- **Pinned** in `tests/test_spawn_browser_null_arguments.py` (the schema allows null; a call with the three set to `null`, to one of them, or to values reaches the tool body just as an omitted call does; a wrong type is still refused); the first two fail without the change.
+- **Pinned** in `tests/test_spawn_browser_null_arguments.py` (the schema allows null; a call with the three set to `null`, to one of them, or to values reaches the tool body just as an omitted call does; a wrong type is still refused); the schema pin and the four null cases fail without the change, the rest pin what must not move.
 
 ## 2.1.78
 
