@@ -496,7 +496,7 @@ machine, or another OS user: anything that could reach the port could `initializ
   | answered the proof wrongly but answers an anonymous request with OUR 401 (a token or secret rotated under a backend) | `unauthorized` | as before (T-6550): alive, refusing only us, never replaced for that |
   | no proof route (404, or the 401 of 2.1.40 to 2.1.70), or this shell has no secret | as before | a backend from before the proof is judged by the request alone; a program that mimics one is not told apart |
   | bytes that are not HTTP | `dead` | the request after the proof raises before the verdict is judged; only `await_ready` names it, after its grace |
-  | too slow to prove itself, never answers, resets or closes the connection | `dead`, as before | NO verdict about whose it is: the proof raises; "answered too slowly" is kept for `refusal_for`, "dropped the connection" only for `backend_trust.seen_for` (a reset is no refusal, so the proxy's queued calls keep waiting through it), nothing is condemned for it |
+  | too slow to prove itself, never answers, resets or closes the connection | `dead`, as before | NO verdict about whose it is: the proof raises; "answered too slowly" is kept for `refusal_for` (only for a proof that had its whole budget; one the wait's own deadline cut short is "did not finish proving itself", T-26254), "dropped the connection" and that late sentence only for `backend_trust.seen_for` (a reset is no refusal, so the proxy's queued calls keep waiting through it), nothing is condemned for it |
   | proves itself | `alive` | the token goes |
 
   A slow answer is never a stranger: a proof that does not finish in its budget is a timeout, and timeouts are what a backend at

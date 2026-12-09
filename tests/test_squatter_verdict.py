@@ -238,12 +238,15 @@ def test_the_readiness_wait_names_a_listener_that_resets_the_connection(listen, 
 
 
 def test_the_readiness_wait_names_a_listener_that_never_answers(listen, caplog):
+    """T-26254: a 3 s wait gives its one proof 3 s, less than the proof is entitled to,
+    so what it ends naming is that the proof did not finish in the time left (not "too
+    slowly", which is the listener's and is pinned below with a budget nothing cut)."""
     seat = listen(never_answers)
     started = time.monotonic()
     assert asyncio.run(backend_probe.await_ready(seat.url, 3.0)) is False
     assert time.monotonic() - started < 8.0
     said = _errors(caplog)
-    assert f"port {seat.port}" in said and "too slowly" in said
+    assert f"port {seat.port}" in said and "did not finish proving itself" in said
 
 
 def test_a_listener_that_dropped_us_and_then_proves_itself_is_not_refused(listen):
@@ -584,3 +587,205 @@ def test_a_timeout_on_a_budget_cut_short_does_not_replace_the_drop_it_followed(l
     with pytest.raises(httpx.TimeoutException):
         backend_trust.vouch_url(seat.url, seconds=0.05)  # nobody cut it short
     assert "too slowly" in (backend_trust.refusal_for(seat.url) or "")
+
+
+# --------------------------- a listener that is only LATE is not a listener that is slow
+
+
+_LATE = "did not finish proving itself"
+
+
+def test_a_timeout_on_a_budget_cut_short_is_logged_but_is_no_refusal_of_the_listener(
+    listen,
+):
+    """T-26254 (found by reading, not reproduced under load): for most of a heal nothing
+    listens, the backend binds in its last seconds, and its proof then runs on a budget
+    the wait's deadline cut below ``PROOF_SECONDS``. That listener was LATE, not slow: it
+    never had a whole proof budget. ``vouch`` recorded "answered too slowly" for it in
+    ``refusal_for``, and the proxy answered the client's queued calls with that (and the
+    CLI raised it), telling them to ``stealthy restart``. It is seen (``seen_for``, which
+    the wait ends by naming) and it is not a refusal."""
+    import httpx
+
+    seat = listen(never_answers)
+    with pytest.raises(httpx.TimeoutException):
+        backend_trust.vouch_url(seat.url, seconds=0.05, cut_short=True)
+    assert backend_trust.refusal_for(seat.url) is None
+    seen = backend_trust.seen_for(seat.url) or ""
+    assert _LATE in seen and f"port {seat.port}" in seen, seen
+    assert "too slowly" not in seen and "`stealthy restart`" not in seen
+    assert seat.tokens == []
+
+
+def test_the_same_timeout_on_a_budget_nobody_cut_short_is_still_the_listeners(listen):
+    """The unchanged half: ``probe(url, 0.4)`` (a heartbeat or watchdog that chose its own
+    short budget) and a poll that had its whole budget record "too slowly" as before."""
+    import httpx
+
+    seat = listen(never_answers)
+    with pytest.raises(httpx.TimeoutException):
+        backend_trust.vouch_url(seat.url, seconds=0.05)
+    assert "too slowly" in (backend_trust.refusal_for(seat.url) or "")
+    assert backend_probe.probe(listen(never_answers).url, 0.4) == "dead"
+
+
+def test_a_cut_short_timeout_leaves_a_full_budget_refusal_as_it_was(listen):
+    """A proof that had its whole budget and did not finish is the listener's word; a
+    later poll the deadline cut short, timing out too, is no better evidence and must
+    not write its own number over it."""
+    import httpx
+
+    seat = listen(never_answers)
+    with pytest.raises(httpx.TimeoutException):
+        backend_trust.vouch_url(seat.url, seconds=0.05)
+    too_slow = backend_trust.refusal_for(seat.url)
+    assert too_slow and "too slowly" in too_slow
+    with pytest.raises(httpx.TimeoutException):
+        backend_trust.vouch_url(seat.url, seconds=0.02, cut_short=True)
+    assert backend_trust.refusal_for(seat.url) == too_slow
+    assert backend_trust.seen_for(seat.url) == too_slow
+
+
+def test_a_cut_short_timeout_after_a_late_one_leaves_the_first_sentence(listen):
+    import httpx
+
+    seat = listen(never_answers)
+    for seconds in (0.05, 0.02):
+        with pytest.raises(httpx.TimeoutException):
+            backend_trust.vouch_url(seat.url, seconds=seconds, cut_short=True)
+        assert _LATE in (backend_trust.seen_for(seat.url) or "")
+    assert "0.05" in (backend_trust.seen_for(seat.url) or "")
+    assert backend_trust.refusal_for(seat.url) is None
+
+
+def test_a_late_listener_that_then_proves_itself_leaves_nothing_seen(listen):
+    """It was late, it is up: the note goes with the first proof that holds."""
+    import httpx
+
+    state = {"behave": never_answers}
+
+    def behave(conn, request, listener):
+        state["behave"](conn, request, listener)
+
+    seat = listen(behave)
+    with pytest.raises(httpx.TimeoutException):
+        backend_trust.vouch_url(seat.url, seconds=0.05, cut_short=True)
+    assert _LATE in (backend_trust.seen_for(seat.url) or "")
+    state["behave"] = backend_like(SECRET, TOKEN)
+    assert backend_probe.probe(seat.url, 5.0) == "alive"
+    assert backend_trust.seen_for(seat.url) is None
+    assert backend_trust.refusal_for(seat.url) is None
+
+
+def test_a_full_budget_poll_in_the_readiness_wait_still_ends_naming_too_slowly(
+    listen, caplog, monkeypatch
+):
+    """The pin that ``test_the_readiness_wait_names_a_listener_that_never_answers`` was:
+    with a proof budget that fits inside the wait (here 0.5 s, made the whole budget so
+    the test is quick) nothing cut the poll short, so the listener is the slow one and
+    the wait says so, as a refusal."""
+    monkeypatch.setattr(bt, "PROOF_SECONDS", 0.5)
+    monkeypatch.setattr(backend_probe, "_POLL_ATTEMPT_SECONDS", 0.5)
+    seat = listen(never_answers)
+    assert asyncio.run(backend_probe.await_ready(seat.url, 2.0)) is False
+    said = _errors(caplog)
+    assert f"port {seat.port}" in said and "too slowly" in said
+    assert "too slowly" in (backend_trust.refusal_for(seat.url) or "")
+
+
+def test_the_wait_a_late_bind_ends_names_it_and_refuses_nothing(listen, caplog):
+    """The deadline cut the only poll short (3 s is less than a proof is given): the wait
+    still ends by saying what it saw, in words that do not call the listener slow or ask
+    for a restart, and nothing is left for the proxy or the CLI to answer with."""
+    seat = listen(never_answers)
+    assert asyncio.run(backend_probe.await_ready(seat.url, 3.0)) is False
+    said = _errors(caplog)
+    assert f"port {seat.port}" in said and _LATE in said
+    assert "too slowly" not in said and "`stealthy restart`" not in said
+    assert backend_trust.refusal_for(seat.url) is None
+
+
+def test_the_cli_is_not_told_to_restart_a_backend_that_was_only_late(
+    listen, monkeypatch
+):
+    """``cli_call.await_ready`` raises ``refusal_for``'s sentence when there is one. A
+    late bind leaves none, so what it raises is its own plain "did not become ready"."""
+    from stealth_chrome_devtools_mcp import cli_call
+
+    seat = listen(never_answers)
+
+    async def short_wait(url, deadline_seconds=1.0):
+        return await backend_probe.await_ready(url, 1.0)
+
+    monkeypatch.setattr(singleton, "_await_backend_http", short_wait)
+    with pytest.raises(cli_call.NoBackendError) as raised:
+        asyncio.run(cli_call.await_ready(seat.url))
+    assert "did not become ready" in str(raised.value)
+    assert "too slowly" not in str(raised.value)
+    assert "stealthy restart" not in str(raised.value)
+
+
+def test_the_proxy_does_not_refuse_a_queued_call_for_a_listener_that_was_only_late(
+    listen, isolated_state, monkeypatch
+):
+    """The heal waits on a listener whose every proof the deadline cuts short; it ends,
+    the proxy waits its retry delay and heals again, and the call that was queued is
+    never answered with "answered too slowly ... `stealthy restart`": it waits for the
+    heal that finds the backend up (the next one gives its proof the whole budget)."""
+    import anyio
+
+    from stealth_chrome_devtools_mcp import observability
+    from stealth_chrome_devtools_mcp.embedded import proxy_selfheal
+
+    seat = listen(never_answers)
+
+    async def never_returns(_port, **_kw):
+        await anyio.sleep_forever()
+
+    async def short_wait(url, deadline_seconds=1.0):
+        return await backend_probe.await_ready(url, 1.0)
+
+    monkeypatch.setattr(observability, "capture_lifecycle", lambda *a, **k: True)
+    monkeypatch.setattr(singleton, "ensure_server_running", lambda *a, **k: seat.port)
+    monkeypatch.setattr(singleton, "_same_identity_backend_ready", lambda _p: False)
+    monkeypatch.setattr(singleton, "_watch_backend_liveness", never_returns)
+    monkeypatch.setattr(singleton, "_await_backend_http", short_wait)
+    monkeypatch.setattr(proxy_selfheal, "HEAL_BACKOFF_SECONDS", 0.01)
+    monkeypatch.setattr(proxy_selfheal, "RETRY_BASE_SECONDS", 0.5)
+    monkeypatch.setattr(proxy_selfheal, "RETRY_MAX_SECONDS", 0.5)
+
+    async def run() -> list[str]:
+        c2p_tx, c2p_rx = anyio.create_memory_object_stream(50)
+        p2c_tx, p2c_rx = anyio.create_memory_object_stream(50)
+        errors: list[str] = []
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(singleton._proxy_streams, c2p_rx, p2c_tx, seat.port)
+            await c2p_tx.send(
+                _request_message(
+                    1,
+                    "initialize",
+                    {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "t", "version": "1"},
+                    },
+                )
+            )
+            await c2p_tx.send(
+                _request_message(2, "tools/call", {"name": "list_instances"})
+            )
+            with anyio.move_on_after(6):  # several heals' worth, bounded
+                while True:
+                    inner = (await p2c_rx.receive()).message.root
+                    error = getattr(inner, "error", None)
+                    if error is not None:
+                        errors.append(error.message)
+            tg.cancel_scope.cancel()
+        return errors
+
+    errors = asyncio.run(run())
+    assert not [e for e in errors if "too slowly" in e], errors
+    assert not [e for e in errors if "stealthy restart" in e], errors
+    assert backend_trust.refusal_for(seat.url) is None
+    assert _LATE in (backend_trust.seen_for(seat.url) or "")
+    assert seat.tokens == []

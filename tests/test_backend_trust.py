@@ -1098,9 +1098,12 @@ def test_the_cold_start_poll_is_capped_at_its_deadline_and_says_why_it_failed(
     assert time.monotonic() - started < 4.5
     from stealth_chrome_devtools_mcp.embedded import backend_trust
 
-    sentence = backend_trust.refusal_for(one.url)
-    assert sentence and "too slowly" in sentence
-    assert f"port {one.port}" in sentence and "`stealthy restart`" in sentence
+    # T-26254: 3 s is less than a proof is given, so a listener that did not finish in it
+    # is seen (the wait ends naming it) and is not refused: it may only be late.
+    assert backend_trust.refusal_for(one.url) is None
+    sentence = backend_trust.seen_for(one.url)
+    assert sentence and "did not finish proving itself" in sentence
+    assert f"port {one.port}" in sentence and "too slowly" not in sentence
 
 
 def test_a_proof_that_cannot_be_made_leaves_the_chain_to_the_backends_own_401(
