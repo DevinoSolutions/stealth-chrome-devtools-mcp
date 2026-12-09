@@ -5,11 +5,13 @@ What it sends is what a real proxy would check, so the tests that pin it read th
 an upstream received on a real socket and not what the forwarder says it sent:
 
 * :class:`FakeHttpProxyUpstream` - answers a ``CONNECT`` with ``200`` and records every
-  header it received (``Proxy-Authorization`` above all), then echoes the tunnel;
+  header it received (``Proxy-Authorization`` above all), then echoes the tunnel; it can
+  instead answer late, say something else, or never answer (T-26241);
 * :class:`FakeSocks5Upstream` - negotiates username/password (RFC 1929) and records the
   ULEN, UNAME, PLEN and PASSWD bytes exactly as they arrived, then echoes the tunnel; it
   can instead answer "no acceptable method", fall silent at any stage, or fail the
-  CONNECT (T-24790), and keeps every byte the client sent.
+  CONNECT (T-24790), or answer the greeting with a wrong version byte (T-26241), and
+  keeps every byte the client sent.
 
 Both listen on ``127.0.0.1`` on an ephemeral port, serve each connection on its own
 daemon thread, and bound every wait (socket timeouts, a serving cap), because the suite
@@ -112,11 +114,31 @@ class _LoopbackUpstream:
             conn.sendall(data)
 
 
-class FakeHttpProxyUpstream(_LoopbackUpstream):
-    """An HTTP proxy that accepts any request, records its headers, and tunnels."""
+#: What an HTTP proxy answers a CONNECT it has carried out with.
+HTTP_CONNECT_ESTABLISHED = b"HTTP/1.1 200 Connection Established\r\n\r\n"
 
-    def __init__(self) -> None:
+
+class FakeHttpProxyUpstream(_LoopbackUpstream):
+    """An HTTP proxy that accepts any request, records its headers, and tunnels.
+
+    More ways to behave, each a thing a real upstream does (T-26241): ``answer_delay``
+    is how long it takes, in seconds, to answer the CONNECT (a proxy that is still
+    reaching the site); ``silent`` makes it never answer, and keep the connection open
+    until the listener stops; ``connect_reply`` is what it answers with instead of
+    ``HTTP_CONNECT_ESTABLISHED``.
+    """
+
+    def __init__(
+        self,
+        *,
+        answer_delay: float = 0.0,
+        silent: bool = False,
+        connect_reply: bytes = HTTP_CONNECT_ESTABLISHED,
+    ) -> None:
         super().__init__()
+        self.answer_delay = answer_delay
+        self.silent = silent
+        self.connect_reply = connect_reply
         self.request_line = ""
         #: Every header as received: ``(lower-cased name, value)``, in order.
         self.headers: list[tuple[str, str]] = []
@@ -148,7 +170,12 @@ class FakeHttpProxyUpstream(_LoopbackUpstream):
             name, _, value = line.partition(":")
             self.headers.append((name.strip().lower(), value.strip()))
         self._served.set()
-        conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        if self.silent:
+            self._stop.wait(_SERVE_SECONDS)
+            return
+        if self.answer_delay:
+            self._stop.wait(self.answer_delay)
+        conn.sendall(self.connect_reply)
         self._echo(conn)
 
 
@@ -180,6 +207,9 @@ class FakeSocks5Upstream(_LoopbackUpstream):
       a domain or an IPv6 address are the other two ATYPs a real proxy answers with);
       ``after_reply`` is what it sends in the same write right behind that answer.
 
+    * ``greeting_version`` is the VER byte of its answer to the greeting (5, as RFC 1928
+      says; anything else is a proxy that does not speak SOCKS5).
+
     ``received`` is every byte the client sent on the connection, in order.
     """
 
@@ -193,6 +223,7 @@ class FakeSocks5Upstream(_LoopbackUpstream):
         connect_status: int = 0,
         connect_tail: bytes = b"\x01" + bytes(6),
         after_reply: bytes = b"",
+        greeting_version: int = 5,
     ) -> None:
         super().__init__()
         assert silent_at is None or silent_at in SILENT_STAGES, silent_at
@@ -203,6 +234,7 @@ class FakeSocks5Upstream(_LoopbackUpstream):
         self.connect_status = connect_status
         self.connect_tail = connect_tail
         self.after_reply = after_reply
+        self.greeting_version = greeting_version
         self.received = bytearray()
         self.auth_version: int | None = None
         self.declared_username_length: int | None = None
@@ -235,7 +267,7 @@ class FakeSocks5Upstream(_LoopbackUpstream):
         self._take(conn, method_count)
         if self.silent_at == "greeting":
             return self._hang()
-        conn.sendall(bytes([5, self.method]))
+        conn.sendall(bytes([self.greeting_version, self.method]))
         if self.method == 2:
             self._authenticate(conn)
             if self.auth_status != 0 or self.silent_at == "auth":
