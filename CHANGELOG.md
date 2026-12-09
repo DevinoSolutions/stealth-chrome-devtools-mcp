@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.78
 
 ### A login tab the seal kept is dropped when Chrome closes it, instead of staying sealed until the backend restarts (T-25399)
 
