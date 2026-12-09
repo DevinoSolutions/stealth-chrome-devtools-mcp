@@ -74,7 +74,12 @@ is refused with ``backend_token.prove``'s sentence, which names the port and
 (and is refused anyway) or ignores it (so withholding costs nothing). A listener that
 answers the proof too slowly is refused with a sentence that says so. The refusal is
 remembered (:func:`refusal_for`) so the client that cannot go on, the stdio proxy, can
-answer a call with the sentence instead of waiting.
+answer a call with the sentence instead of waiting. A listener that is only LATE is not
+slow (T-26254): a proof whose budget the caller's own deadline cut below
+``backend_token.PROOF_SECONDS`` that times out is seen (:func:`seen_for`) and is no
+refusal, so a backend that bound in the last seconds of a wait is not answered to
+the client's queued calls as one to restart; they wait for the next wait, which gives
+its proof the whole budget.
 
 **Whose listener it is, and what is no evidence of it (T-24097).** A refusal says the
 token was not sent; whether the listener is ANOTHER PROGRAM is a narrower question, and
@@ -177,9 +182,11 @@ _vouched: dict[tuple[str, int], _Pin] = {}
 #: ``(host, port)`` -> the sentence its last check ended on, while it keeps failing.
 _refused: dict[tuple[str, int], str] = {}
 #: ``(host, port)`` -> the sentence for a connection the listener took and dropped
-#: without answering, while that is the last thing seen there. NOT a refusal: it is no
-#: evidence about whose listener it is (our own backend, dying or restarting, ends the
-#: proof the same way), so :func:`refusal_for` never gives it; :func:`seen_for` does.
+#: without answering, or (T-26254) for a proof that a budget its caller's deadline cut
+#: short could not finish in, while that is the last thing seen there. NOT a refusal: it
+#: is no evidence about whose listener it is (our own backend, dying or restarting, ends
+#: the proof the same way; one that bound late has not had the time), so
+#: :func:`refusal_for` never gives it; :func:`seen_for` does.
 _dropped: dict[tuple[str, int], str] = {}
 _lock = threading.Lock()
 
@@ -314,7 +321,8 @@ def refusal_for(url: str) -> str | None:
 
 def seen_for(url: str) -> str | None:
     """What the last :func:`vouch` of ``url`` saw, for a wait that is ending and names
-    it: the dropped connection if that is the latest, else :func:`refusal_for`'s."""
+    it: the dropped connection or the proof a cut-short budget could not finish if
+    that is the latest, else :func:`refusal_for`'s."""
     key = _origin(url)
     if key is None:
         return None
@@ -357,8 +365,10 @@ def _refuse(key: tuple[str, int], sentence: str) -> str:
 
 
 def _drop(key: tuple[str, int], sentence: str) -> None:
-    """Remember a connection dropped without an answer for :func:`seen_for` only; a
-    refusal an earlier check left stays exactly as it was (:func:`refusal_for`)."""
+    """Remember what was seen at a listener that is no verdict about it (a connection
+    dropped without an answer, a proof a cut-short budget could not finish) for
+    :func:`seen_for` only; a refusal an earlier check left stays exactly as it was
+    (:func:`refusal_for`)."""
     with _lock:
         said = _dropped.get(key) == sentence
         _dropped[key] = sentence
@@ -449,7 +459,9 @@ def vouch(
     stalled one leaves a sentence for :func:`refusal_for`, a dropped one for
     :func:`seen_for`, which say what was seen). ``cut_short`` says ``seconds`` is less
     than the proof is entitled to because the caller's deadline is near: a timeout of it
-    does not replace a drop already seen (it is no verdict about the listener)."""
+    is no verdict about the listener, so it is only seen (:func:`seen_for`, never
+    :func:`refusal_for`), and it does not replace a drop or a refusal already seen
+    there."""
     if vouched(base_url):
         return Ticket(base_url, once=False)
     key = _origin(base_url)
@@ -467,13 +479,24 @@ def vouch(
         import httpx
 
         if isinstance(exc, httpx.TimeoutException):
-            with _lock:
-                seen_a_drop = key in _dropped
-            if cut_short and seen_a_drop:
-                # T-26229: a budget the caller's own deadline cut short that a proof
-                # could not finish in is no better evidence than the drop this listener
-                # was already seen making, and "too slowly" would replace it and be
-                # sent to the client's queued calls. Left as it was.
+            if cut_short:
+                with _lock:
+                    seen = key in _dropped or key in _refused
+                if not seen:
+                    # T-26254: a listener that bound in the last seconds of the wait
+                    # never had a whole proof budget, so it is LATE, not slow: seen, and
+                    # not a refusal, or the proxy answers its client's queued calls (and
+                    # the CLI raises) "answered too slowly ... `stealthy restart`".
+                    _drop(
+                        key,
+                        f"{who} did not finish proving itself in the {seconds:g} s "
+                        "its caller's deadline left for it (less than the "
+                        f"{backend_token.PROOF_SECONDS:g} s a proof is given), so it "
+                        "may only have started listening late; nothing was sent to it "
+                        "and nothing here shows it slow or another program's",
+                    )
+                # T-26229: whatever was seen there already (a drop, a refusal) is better
+                # evidence than a budget the deadline cut short, and is left as it was.
                 raise
             _refuse(
                 key,
