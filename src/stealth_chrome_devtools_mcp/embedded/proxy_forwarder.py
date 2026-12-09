@@ -10,6 +10,7 @@ import socket
 import ssl
 from ssl import SSLContext
 from struct import pack, unpack
+from typing import TYPE_CHECKING, TypeVar
 from urllib.parse import urlparse
 
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
@@ -18,24 +19,29 @@ from stealth_chrome_devtools_mcp.embedded.proxy_utils import (
     decode_userinfo,
 )
 
+if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
+_T = TypeVar("_T")
+
 #: How long `close` waits for the listener's connections to end.
 CLOSE_BUDGET_SECONDS = 2.0
 #: How long any ONE read of a request (from the client or from the upstream proxy)
 #: may wait before the forwarder answers for it: the HTTP path's 504, the SOCKS5
-#: path's failure reply (the upstream's answer to a SOCKS5 CONNECT excepted, below).
+#: path's failure reply (the upstream's answer to a CONNECT excepted, below).
 REQUEST_TIMEOUT_SECONDS = 5.0
 #: How long opening the connection to the upstream proxy may take.
 UPSTREAM_CONNECT_TIMEOUT_SECONDS = 30.0
-#: How long a SOCKS5 upstream may take to answer the CONNECT request. It answers only
-#: after it has reached the site, so this is the proxy's own dial, not a read. Kept
-#: apart from `UPSTREAM_CONNECT_TIMEOUT_SECONDS` (OUR dial of the proxy): two waits
-#: that can be tuned apart. The HTTP path's wait for the same answer is
-#: `REQUEST_TIMEOUT_SECONDS`, unchanged here.
+#: How long an upstream (SOCKS5 or HTTP) may take to answer the CONNECT request. It
+#: answers only after it has reached the site, so this is the proxy's own dial, not a
+#: read. Kept apart from `UPSTREAM_CONNECT_TIMEOUT_SECONDS` (OUR dial of the proxy):
+#: two waits that can be tuned apart.
 UPSTREAM_TUNNEL_TIMEOUT_SECONDS = 30.0
 _HTTP_REQUEST_LINE_MIN_PARTS = 3
 _MAX_PORT = 65535
 _SOCKS5_AUTH_NONE = 0
 _SOCKS5_AUTH_USERNAME_PASSWORD = 2
+_SOCKS5_VERSION = 5
 #: RFC 1928: the upstream's METHOD answer "none of the methods you offered".
 _SOCKS5_NO_ACCEPTABLE_METHOD = 0xFF
 _SOCKS5_ATYP_IPV4 = 0x01
@@ -45,6 +51,9 @@ _SOCKS5_ATYP_IPV6 = 0x04
 #: 0.0.0.0:0): what a client is told when the forwarder cannot get it a tunnel. SOCKS5
 #: carries no text, so which stage failed is in the log, not in the reply.
 _SOCKS5_FAILURE_REPLY = pack("!BBBB", 5, 1, 0, _SOCKS5_ATYP_IPV4) + bytes(6)
+#: The same with REP 8 "address type not supported": what a client is told when its
+#: request names an ATYP that RFC 1928 does not define.
+_SOCKS5_ADDRESS_TYPE_REPLY = pack("!BBBB", 5, 8, 0, _SOCKS5_ATYP_IPV4) + bytes(6)
 
 
 def _free_port() -> int:
@@ -126,18 +135,46 @@ def bindable_port(preferred: int, *, force_new: bool = False) -> int:
 
 
 def _named_timeout(error: TimeoutError, what: str, limit: float) -> TimeoutError:
-    """The `TimeoutError` to raise for a SOCKS5 wait that ended with `error`: it
-    names the stage (`what`) either way. Our own `asyncio.timeout` running out has no
-    errno and says how long it waited; the OS's own timeout (ETIMEDOUT, WinError
-    10060) has one, keeps its text and the errno that makes the log an error, not a
-    warning, because the connection failed rather than idled."""
+    """The `TimeoutError` to raise for a wait that ended with `error`: it names the
+    stage (`what`, protocol first: "SOCKS5 greeting reply") either way. Our own
+    `asyncio.timeout` running out has no errno and says how long it waited; the OS's
+    own timeout (ETIMEDOUT, WinError 10060) has one, keeps its text and the errno that
+    makes the log an error, not a warning, because the connection failed rather than
+    idled."""
     if error.errno is not None:
-        return TimeoutError(error.errno, f"SOCKS5 {what}: {error.strerror}")
-    return TimeoutError(f"SOCKS5 {what}: nothing within {limit:g}s")
+        return TimeoutError(error.errno, f"{what}: {error.strerror}")
+    return TimeoutError(f"{what}: nothing within {limit:g}s")
+
+
+async def _bounded(limit: float, what: str, awaitable: Awaitable[_T]) -> _T:
+    """Await `awaitable` for at most `limit` seconds, or raise the `TimeoutError`
+    `_named_timeout` makes of it: the one bounded wait, for the HTTP path and the
+    SOCKS5 path alike."""
+    try:
+        async with asyncio.timeout(limit):
+            return await awaitable
+    except TimeoutError as error:
+        raise _named_timeout(error, what, limit) from error
 
 
 class _SocksUpstreamRefusalError(Exception):
     """The upstream SOCKS5 proxy answered in a way that ends this tunnel."""
+
+
+class _SocksClientRequestError(Exception):
+    """The client's SOCKS5 greeting or request cannot be served. `reply` is what the
+    client is told before the connection ends: None where RFC 1928 has no reply to
+    give (the greeting is not SOCKS5 at all)."""
+
+    def __init__(self, message: str, reply: bytes | None) -> None:
+        super().__init__(message)
+        self.reply = reply
+
+
+class _ClientHungUpError(Exception):
+    """The client closed or reset its connection before we were done with it (before
+    its request was whole, or before we could answer it). Neither the upstream nor we
+    failed, so this is not an error: both listeners end it with one debug line."""
 
 
 class AuthenticatedProxyForwarder:
@@ -289,6 +326,12 @@ class AuthenticatedProxyForwarder:
                 return
 
             raise ValueError(f"Unsupported proxy scheme: {self.scheme}")  # noqa: TRY301  plan_M4ph1
+        except _ClientHungUpError as error:
+            # A browser drops its spare connections before it uses them: nothing failed.
+            debug_logger.log_debug(
+                "proxy_forwarder", "client_hung_up", f"{self.scheme}: {error}"
+            )
+            await self._close_writer(writer)
         except Exception as error:  # noqa: BLE001  DEBT(F-181)
             debug_logger.log_error(
                 "proxy_forwarder",
@@ -298,7 +341,7 @@ class AuthenticatedProxyForwarder:
             )
             await self._close_writer(writer)
 
-    async def _handle_http_request(  # noqa: C901,PLR0911,PLR0912,PLR0915  PERMANENT(stable-but-complex per stage0/metrics)
+    async def _handle_http_request(  # noqa: C901,PLR0912,PLR0915  PERMANENT(stable-but-complex per stage0/metrics)
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
@@ -316,11 +359,7 @@ class AuthenticatedProxyForwarder:
         header_lines: list[bytes] = []
 
         try:
-            async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
-                request_line = await reader.readline()
-            if not request_line:
-                await self._close_writer(writer)
-                return
+            request_line = await self._http_read_client_line(reader, "request line")
             if len(request_line) > max_line_length:
                 await self._write_and_close(
                     writer,
@@ -355,15 +394,14 @@ class AuthenticatedProxyForwarder:
                     raise ValueError(f"Invalid target endpoint: {target_host_port}")  # noqa: TRY301  plan_M4ph1
 
             while True:
-                async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
-                    header = await reader.readline()
+                header = await self._http_read_client_line(reader, "headers")
                 if len(header) > max_line_length:
                     await self._write_and_close(
                         writer,
                         b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n",
                     )
                     return
-                if not header or header in {b"\r\n", b"\n"}:
+                if header in {b"\r\n", b"\n"}:
                     break
                 header_lines.append(header)
 
@@ -373,10 +411,11 @@ class AuthenticatedProxyForwarder:
                     self.ssl_context or ssl.create_default_context()
                 )
 
-            async with asyncio.timeout(UPSTREAM_CONNECT_TIMEOUT_SECONDS):
-                remote_reader, remote_writer = await asyncio.open_connection(
-                    **connection_args
-                )
+            remote_reader, remote_writer = await _bounded(
+                UPSTREAM_CONNECT_TIMEOUT_SECONDS,
+                "HTTP connect to upstream",
+                asyncio.open_connection(**connection_args),
+            )
 
             credentials = f"{self.username}:{self.password}"
             encoded_credentials = base64.b64encode(credentials.encode()).decode("ascii")
@@ -395,8 +434,12 @@ class AuthenticatedProxyForwarder:
             await remote_writer.drain()
 
             if method == "CONNECT":
-                async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
-                    response_line = await remote_reader.readline()
+                # The upstream answers only after it has reached the site.
+                response_line = await _bounded(
+                    UPSTREAM_TUNNEL_TIMEOUT_SECONDS,
+                    "HTTP CONNECT reply from upstream",
+                    remote_reader.readline(),
+                )
                 if not response_line:
                     await self._write_and_close(
                         writer,
@@ -405,8 +448,11 @@ class AuthenticatedProxyForwarder:
                     return
 
                 while True:
-                    async with asyncio.timeout(REQUEST_TIMEOUT_SECONDS):
-                        header = await remote_reader.readline()
+                    header = await _bounded(
+                        REQUEST_TIMEOUT_SECONDS,
+                        "HTTP CONNECT reply headers from upstream",
+                        remote_reader.readline(),
+                    )
                     if not header or header in {b"\r\n", b"\n"}:
                         break
 
@@ -419,8 +465,9 @@ class AuthenticatedProxyForwarder:
                     )
                     return
 
-                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                await writer.drain()
+                await self._answer_client(
+                    writer, b"HTTP/1.1 200 Connection Established\r\n\r\n"
+                )
 
             event = asyncio.Event()
             pipe_tasks = [
@@ -428,7 +475,10 @@ class AuthenticatedProxyForwarder:
                 asyncio.create_task(self.pipe(reader, remote_writer, event)),
             ]
             await asyncio.gather(*pipe_tasks)
-        except TimeoutError:
+        except TimeoutError as error:
+            # 504 for every wait that ran out, the client's own silence included: the
+            # stage and its limit are in the log, which the reply has no room for.
+            self._log_failure(error)
             await self._write_and_close(writer, b"HTTP/1.1 504 Gateway Timeout\r\n\r\n")
         except Exception:
             raise
@@ -454,7 +504,11 @@ class AuthenticatedProxyForwarder:
         client has its request in, an upstream that times out, refuses, hangs up or
         answers off-protocol is answered with `_SOCKS5_FAILURE_REPLY`. When the
         client itself is the one that is silent there is nothing to answer, and the
-        connection just ends. The stage is in the log either way.
+        connection just ends; so does one whose greeting is not SOCKS5 (RFC 1928 has
+        no reply to give it). A request it cannot serve is answered: a version that
+        is not 5 with REP 1, an address type RFC 1928 does not define with REP 8. A
+        client that hangs up is `_ClientHungUpError`, not a failure. The stage is in
+        the log either way.
 
         Args:
             reader (asyncio.StreamReader): Local client reader.
@@ -463,15 +517,20 @@ class AuthenticatedProxyForwarder:
         remote_writer: asyncio.StreamWriter | None = None
         try:
             try:
-                version, num_methods = unpack(
-                    "!BB", await self._socks_read(reader, 2, "greeting from the client")
-                )
-                await self._socks_read(reader, num_methods, "methods from the client")
-                writer.write(pack("!BB", version, 0))
-                await writer.drain()
+                await self._socks_read_greeting(reader)
+                await self._answer_client(writer, pack("!BB", _SOCKS5_VERSION, 0))
                 request = await self._socks_read_request(reader)
+            except (asyncio.IncompleteReadError, ConnectionError) as error:
+                raise _ClientHungUpError(
+                    f"the client closed in the middle of its SOCKS5 request: {error}"
+                ) from error
             except TimeoutError as error:
-                self._log_socks_failure(error)
+                self._log_failure(error)
+                return
+            except _SocksClientRequestError as error:
+                self._log_failure(error)
+                if error.reply is not None:
+                    await self._answer_client(writer, error.reply)
                 return
 
             try:
@@ -486,13 +545,11 @@ class AuthenticatedProxyForwarder:
                 asyncio.IncompleteReadError,
                 ValueError,
             ) as error:
-                self._log_socks_failure(error)
-                writer.write(_SOCKS5_FAILURE_REPLY)
-                await writer.drain()
+                self._log_failure(error)
+                await self._answer_client(writer, _SOCKS5_FAILURE_REPLY)
                 return
 
-            writer.write(reply)
-            await writer.drain()
+            await self._answer_client(writer, reply)
             if reply[1] != 0:
                 return
 
@@ -504,32 +561,29 @@ class AuthenticatedProxyForwarder:
         finally:
             await self._close_writer(remote_writer, writer)
 
-    def _log_socks_failure(self, error: Exception) -> None:
-        """Our own wait running out is a normal condition (a slow site, an idle
-        socket): a warning, as the HTTP path's 504 is not an error. Anything else
-        that ends the handshake, an OS-level timeout included, is an error."""
+    def _log_failure(self, error: Exception) -> None:
+        """What ends a connection's setup, for both listeners. Our own wait running
+        out is a normal condition (a slow site, an idle socket): a warning, and the
+        HTTP path answers it with a 504. Anything else, an OS-level timeout
+        included, is an error."""
         context = {"scheme": self.scheme}
         # Our own wait running out has no errno; the OS's timeout (a failed dial) has.
         if isinstance(error, TimeoutError) and error.errno is None:
             debug_logger.log_warning(
-                "proxy_forwarder", "socks_timeout", str(error), context, error=error
+                "proxy_forwarder", "timeout", str(error), context, error=error
             )
         else:
-            debug_logger.log_error("proxy_forwarder", "socks_failure", error, context)
+            debug_logger.log_error("proxy_forwarder", "failure", error, context)
 
     async def _socks_open_upstream(
         self,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         """Dial the upstream proxy within `UPSTREAM_CONNECT_TIMEOUT_SECONDS`."""
-        try:
-            async with asyncio.timeout(UPSTREAM_CONNECT_TIMEOUT_SECONDS):
-                return await asyncio.open_connection(
-                    host=self.fw_host, port=self.fw_port
-                )
-        except TimeoutError as error:
-            raise _named_timeout(
-                error, "connect to upstream", UPSTREAM_CONNECT_TIMEOUT_SECONDS
-            ) from error
+        return await _bounded(
+            UPSTREAM_CONNECT_TIMEOUT_SECONDS,
+            "SOCKS5 connect to upstream",
+            asyncio.open_connection(host=self.fw_host, port=self.fw_port),
+        )
 
     @staticmethod
     async def _socks_read(
@@ -542,11 +596,7 @@ class AuthenticatedProxyForwarder:
         `REQUEST_TIMEOUT_SECONDS`), or raise a `TimeoutError` that names what was
         being waited for."""
         limit = REQUEST_TIMEOUT_SECONDS if bound is None else bound
-        try:
-            async with asyncio.timeout(limit):
-                return await stream.readexactly(size)
-        except TimeoutError as error:
-            raise _named_timeout(error, what, limit) from error
+        return await _bounded(limit, f"SOCKS5 {what}", stream.readexactly(size))
 
     @classmethod
     async def _socks_read_address(
@@ -568,11 +618,35 @@ class AuthenticatedProxyForwarder:
         return address + await cls._socks_read(stream, 2, what)
 
     @classmethod
+    async def _socks_read_greeting(cls, reader: asyncio.StreamReader) -> None:
+        """The client's greeting: its version, which must be 5, and the methods it
+        offers (whatever they are, the forwarder answers "no authentication": the
+        credentials are the upstream's)."""
+        version, num_methods = unpack(
+            "!BB", await cls._socks_read(reader, 2, "greeting from the client")
+        )
+        if version != _SOCKS5_VERSION:
+            raise _SocksClientRequestError(
+                f"SOCKS client greeting has version {version}, not 5", None
+            )
+        await cls._socks_read(reader, num_methods, "methods from the client")
+
+    @classmethod
     async def _socks_read_request(cls, reader: asyncio.StreamReader) -> bytes:
         """The client's whole CONNECT request, as it arrived."""
         what = "request from the client"
         head = await cls._socks_read(reader, 4, what)
-        return head + await cls._socks_read_address(reader, head[3], what)
+        if head[0] != _SOCKS5_VERSION:
+            raise _SocksClientRequestError(
+                f"SOCKS client request has version {head[0]}, not 5",
+                _SOCKS5_FAILURE_REPLY,
+            )
+        try:
+            return head + await cls._socks_read_address(reader, head[3], what)
+        except ValueError as error:
+            raise _SocksClientRequestError(
+                str(error), _SOCKS5_ADDRESS_TYPE_REPLY
+            ) from error
 
     async def _socks_upstream_exchange(
         self,
@@ -585,7 +659,11 @@ class AuthenticatedProxyForwarder:
         read = self._socks_read
         remote_writer.write(pack("!BBB", request[0], 1, _SOCKS5_AUTH_USERNAME_PASSWORD))
         await remote_writer.drain()
-        _, method = unpack("!BB", await read(remote_reader, 2, "greeting reply"))
+        version, method = unpack("!BB", await read(remote_reader, 2, "greeting reply"))
+        if version != _SOCKS5_VERSION:
+            raise _SocksUpstreamRefusalError(
+                f"SOCKS upstream answered the greeting with version {version}, not 5"
+            )
         if method == _SOCKS5_NO_ACCEPTABLE_METHOD:
             raise _SocksUpstreamRefusalError(
                 "SOCKS upstream accepts none of the methods offered "
@@ -662,9 +740,43 @@ class AuthenticatedProxyForwarder:
             writer (asyncio.StreamWriter): Stream writer to close.
             payload (bytes): Response payload to write before closing.
         """
-        writer.write(payload)
-        await writer.drain()
+        await AuthenticatedProxyForwarder._answer_client(writer, payload)
         await AuthenticatedProxyForwarder._close_writer(writer)
+
+    @staticmethod
+    async def _answer_client(writer: asyncio.StreamWriter, payload: bytes) -> None:
+        """Write `payload` to the client. One that has already gone (a reset, a broken
+        pipe) is `_ClientHungUpError`: the answer had nowhere to go, nothing failed."""
+        try:
+            writer.write(payload)
+            await writer.drain()
+        except ConnectionError as error:
+            raise _ClientHungUpError(
+                f"the client closed before it could be answered: {error}"
+            ) from error
+
+    @staticmethod
+    async def _http_read_client_line(reader: asyncio.StreamReader, what: str) -> bytes:
+        """One whole line of the client's request, within `REQUEST_TIMEOUT_SECONDS`.
+        `readline` hands back what it has when the client closes, so a line with no
+        newline is a client that hung up in the middle of its request (nothing at
+        all is one that hung up before it): `_ClientHungUpError`, never a request
+        to forward to the upstream."""
+        try:
+            line = await _bounded(
+                REQUEST_TIMEOUT_SECONDS,
+                f"HTTP {what} from the client",
+                reader.readline(),
+            )
+        except ConnectionError as error:
+            raise _ClientHungUpError(
+                f"the client closed in the middle of its request ({what}): {error}"
+            ) from error
+        if not line.endswith(b"\n"):
+            raise _ClientHungUpError(
+                f"the client closed in the middle of its request ({what})"
+            )
+        return line
 
     @staticmethod
     async def _close_writer(*writers: asyncio.StreamWriter | None) -> None:
