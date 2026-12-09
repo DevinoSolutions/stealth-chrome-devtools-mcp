@@ -33,7 +33,11 @@ _SERVE_SECONDS = 20.0
 _IO_SECONDS = 3.0
 #: How often a tunnel that is only echoing looks up to see whether the listener stopped.
 _POLL_SECONDS = 0.1
-_MAX_HEADER_BYTES = 65536
+_MAX_HEADER_BYTES = 131072
+#: Hard caps next to the deadlines: the most connections a listener accepts, and the
+#: most bytes one connection may echo or be recorded reading, however long it runs.
+_MAX_CONNECTIONS = 100
+_MAX_CONNECTION_BYTES = 1 << 20
 
 
 def _read_exactly(conn: socket.socket, size: int) -> bytes:
@@ -78,7 +82,11 @@ class _LoopbackUpstream:
 
     def _accept_loop(self) -> None:
         deadline = time.monotonic() + _SERVE_SECONDS
-        while not self._stop.is_set() and time.monotonic() < deadline:
+        while (
+            not self._stop.is_set()
+            and time.monotonic() < deadline
+            and self.connections < _MAX_CONNECTIONS
+        ):
             try:
                 conn, _ = self._listener.accept()
             except TimeoutError:
@@ -104,13 +112,19 @@ class _LoopbackUpstream:
     def _echo(self, conn: socket.socket) -> None:
         """Send back what arrives until the peer closes or the listener stops."""
         conn.settimeout(_POLL_SECONDS)
-        while not self._stop.is_set():
+        deadline, echoed = time.monotonic() + _SERVE_SECONDS, 0
+        while (
+            not self._stop.is_set()
+            and time.monotonic() < deadline
+            and echoed < _MAX_CONNECTION_BYTES
+        ):
             try:
                 data = conn.recv(4096)
             except TimeoutError:
                 continue
             if not data:
                 return
+            echoed += len(data)
             conn.sendall(data)
 
 
@@ -257,7 +271,9 @@ class FakeSocks5Upstream(_LoopbackUpstream):
 
     def _read_until_closed(self, conn: socket.socket) -> None:
         try:
-            while chunk := conn.recv(4096):
+            while len(self.received) < _MAX_CONNECTION_BYTES and (
+                chunk := conn.recv(4096)
+            ):
                 self.received += chunk
         finally:
             self._served.set()
