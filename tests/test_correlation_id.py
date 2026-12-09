@@ -59,6 +59,10 @@ from stealth_chrome_devtools_mcp.embedded.logging_setup import (
 # was across all 94 tools (94 flags, zero other diffs). fastmcp 3 would also
 # copy each ``Args:`` line into its parameter's schema; ``section_tool`` keeps
 # that text in the description alone, where fastmcp 2 put it.
+# ``spawn_browser``'s ``browser_args``, ``block_resources`` and ``extra_headers`` now
+# accept ``null`` (``anyOf`` the type or null): they were annotated without ``| None``
+# while publishing a ``null`` default, so a client sending the default was refused.
+# The same three properties moved, and nothing else, in the HARD golden.
 # F-962 adds ONE property, on purpose, to every PAGE tool: ``tab_id`` (the
 # tab to act on; ``tab_binding.scoped``, applied by ``section_tool``). The five
 # page tools below carry it; the six instance-level ones are unchanged.
@@ -69,9 +73,9 @@ _GOLDEN_SCHEMA_JSON = r"""
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
-        "block_resources": {"default": null, "items": {"type": "string"}, "type": "array"},
-        "browser_args": {"default": null, "items": {"type": "string"}, "type": "array"},
-        "extra_headers": {"additionalProperties": {"type": "string"}, "default": null, "type": "object"},
+        "block_resources": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}], "default": null},
+        "browser_args": {"anyOf": [{"items": {"type": "string"}, "type": "array"}, {"type": "null"}], "default": null},
+        "extra_headers": {"anyOf": [{"additionalProperties": {"type": "string"}, "type": "object"}, {"type": "null"}], "default": null},
         "headless": {"default": false, "type": "boolean"},
         "idle_timeout_seconds": {"anyOf": [{"type": "integer"}, {"type": "null"}], "default": null},
         "proxy": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
