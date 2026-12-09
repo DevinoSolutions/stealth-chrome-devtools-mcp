@@ -604,15 +604,23 @@ async def test_http_the_upstreams_answer_to_connect_has_the_same_cap(extra, expe
 # --- The relay: only OUR OWN 1 s wait continues; the OS's timeout ends it -----------
 
 
+@pytest.mark.parametrize(
+    "stored",
+    [
+        TimeoutError(110, "Connection timed out"),
+        TimeoutError("SSL shutdown timed out"),  # asyncio's own, no errno (sslproto.py)
+    ],
+    ids=["os_timeout_with_errno", "asyncio_timeout_without_errno"],
+)
 @pytest.mark.asyncio
-async def test_pipe_an_os_timeout_stored_in_the_stream_ends_the_pipe_at_once():
+async def test_pipe_a_timeout_stored_in_the_stream_ends_the_pipe_at_once(stored):
     # `StreamReader.set_exception` stores what the transport failed with, and `read`
     # raises it again at once, without suspending (asyncio/streams.py `read`: `if
     # self._exception is not None: raise self._exception`). A pipe that `continue`d on
     # it would never yield: a spin that starves every task. The reader is a real one;
     # a count stops a regression after 50 reads (it fails the test, it cannot hang it).
     reader = asyncio.StreamReader()
-    reader.set_exception(TimeoutError(110, "Connection timed out"))
+    reader.set_exception(stored)
     real_read, calls = reader.read, 0
 
     async def counted(n=-1):
@@ -627,7 +635,7 @@ async def test_pipe_an_os_timeout_stored_in_the_stream_ends_the_pipe_at_once():
         await AuthenticatedProxyForwarder.pipe(reader, _GoneWriter(), event)
     assert calls == 1
     assert event.is_set()
-    assert "Connection timed out" in _logged_errors()
+    assert str(stored) in _logged_errors()
 
 
 @pytest.mark.asyncio
