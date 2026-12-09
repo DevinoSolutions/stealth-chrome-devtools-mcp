@@ -730,8 +730,8 @@ def test_the_proxy_does_not_refuse_a_queued_call_for_a_listener_that_was_only_la
 ):
     """The heal waits on a listener whose every proof the deadline cuts short; it ends,
     the proxy waits its retry delay and heals again, and the call that was queued is
-    never answered with "answered too slowly ... `stealthy restart`": it waits for the
-    heal that finds the backend up (the next one gives its proof the whole budget)."""
+    never answered with "answered too slowly ... `stealthy restart`". (Every heal here
+    is 1 s, so none gets a full proof budget: this shows only that no refusal is sent.)"""
     import anyio
 
     from stealth_chrome_devtools_mcp import observability

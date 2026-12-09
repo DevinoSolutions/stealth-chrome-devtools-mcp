@@ -79,7 +79,9 @@ slow (T-26254): a proof whose budget the caller's own deadline cut below
 ``backend_token.PROOF_SECONDS`` that times out is seen (:func:`seen_for`) and is no
 refusal, so a backend that bound in the last seconds of a wait is not answered to
 the client's queued calls as one to restart; they wait for the next wait, which gives
-its proof the whole budget.
+its proof the whole budget when that wait's deadline is at least
+``PROOF_SECONDS`` (the production waits are: 45 s for a heal, 120 s for startup and
+the CLI).
 
 **Whose listener it is, and what is no evidence of it (T-24097).** A refusal says the
 token was not sent; whether the listener is ANOTHER PROGRAM is a narrower question, and
@@ -187,6 +189,8 @@ _refused: dict[tuple[str, int], str] = {}
 #: is no evidence about whose listener it is (our own backend, dying or restarting, ends
 #: the proof the same way; one that bound late has not had the time), so
 #: :func:`refusal_for` never gives it; :func:`seen_for` does.
+#: In short: what was seen without a verdict (a reset, or a proof cut short by its
+#: caller's deadline), not only resets.
 _dropped: dict[tuple[str, int], str] = {}
 _lock = threading.Lock()
 
