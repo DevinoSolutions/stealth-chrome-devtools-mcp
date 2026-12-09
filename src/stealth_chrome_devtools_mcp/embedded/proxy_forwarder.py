@@ -386,7 +386,9 @@ class AuthenticatedProxyForwarder:
         header_lines: list[bytes] = []
 
         try:
-            request_line = await self._http_read_client_line(reader, "request line")
+            request_line = await self._http_read_client_line(
+                reader, "request line", first_read=True
+            )
             if len(request_line) > _MAX_LINE_BYTES:
                 await self._write_and_close(
                     writer,
@@ -776,18 +778,21 @@ class AuthenticatedProxyForwarder:
         """
         while not event.is_set():
             try:
-                async with asyncio.timeout(1):
+                async with asyncio.timeout(1) as wait:
                     data = await reader.read(2**16)
                 if not data:
                     break
                 writer.write(data)
                 await writer.drain()
             except TimeoutError as error:
-                if error.errno is None:
+                if wait.expired():
                     continue  # our own 1 s wait: look at `event` again
-                # The OS's timeout (ETIMEDOUT, WinError 10060) is a stored stream
-                # error: `read` raises it again at once, without suspending, so
-                # continuing would spin and starve the whole event loop.
+                # Any other TimeoutError is the stream's (an OS timeout, ETIMEDOUT or
+                # WinError 10060, or asyncio's own "SSL shutdown timed out"), stored
+                # there: `read` raises it again at once, without suspending, so
+                # continuing would spin and starve the whole event loop. If it is
+                # raised just as our own wait expires, this pass continues and the
+                # next one, whose wait is new and not expired, ends here.
                 debug_logger.log_error("proxy_forwarder", "pipe", error)
                 break
             except Exception as e:  # noqa: BLE001  DEBT(F-181)
@@ -823,7 +828,9 @@ class AuthenticatedProxyForwarder:
             ) from error
 
     @staticmethod
-    async def _http_read_client_line(reader: asyncio.StreamReader, what: str) -> bytes:
+    async def _http_read_client_line(
+        reader: asyncio.StreamReader, what: str, *, first_read: bool = False
+    ) -> bytes:
         """One whole line of the client's request, within `REQUEST_TIMEOUT_SECONDS`.
         `readline` hands back what it has when the client closes, so a line with no
         newline is a client that hung up in the middle of its request (nothing at
@@ -836,7 +843,7 @@ class AuthenticatedProxyForwarder:
                 reader.readline(),
             )
         except TimeoutError as error:
-            if what == "request line":
+            if first_read:
                 raise _first_read_silence(error) from error
             raise
         except ConnectionError as error:
