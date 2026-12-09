@@ -481,12 +481,12 @@ def test_the_proxy_keeps_a_queued_call_waiting_when_the_listener_resets(
 
 def _wait_on_a_clock_that_only_the_wait_moves(
     monkeypatch, deadline: float, cost: float
-) -> tuple[bool, list[float]]:
+) -> tuple[bool, list[float], float]:
     """``await_ready(deadline)`` over a listener whose every proof is dropped without
     an answer and costs ``cost`` s: the clock, the sleeps and the proof budget it is
     given are all the test's, so what the wait does with the end of its deadline does
-    not depend on how loaded the machine is. Returns the verdict and each proof's
-    budget."""
+    not depend on how loaded the machine is. Returns the verdict, each proof's
+    budget and the clock's reading when the wait returned."""
     import anyio
 
     now = [0.0]
@@ -515,7 +515,7 @@ def _wait_on_a_clock_that_only_the_wait_moves(
     monkeypatch.setattr(anyio, "sleep", sleep)
     monkeypatch.setattr(backend_trust, "avouch", dropped)
     ready = asyncio.run(backend_probe.await_ready("http://127.0.0.1:1/mcp/", deadline))
-    return ready, budgets
+    return ready, budgets, now[0]
 
 
 @pytest.mark.parametrize(
@@ -537,19 +537,22 @@ def test_no_proof_is_started_with_a_sliver_of_the_deadline_to_finish_in(
     that had only been dropping the connection, ``vouch`` recorded "answered too slowly
     to prove itself (the proof did not finish in 0.0118611 s)" in place of the drop
     (``seen_for``), and the wait ended naming that."""
-    ready, budgets = _wait_on_a_clock_that_only_the_wait_moves(
+    ready, budgets, ended = _wait_on_a_clock_that_only_the_wait_moves(
         monkeypatch, deadline=1.5, cost=cost
     )
     assert ready is False
     assert len(budgets) > 3, budgets  # it polled; it did not give up at once
     assert min(budgets) >= backend_probe._POLL_MIN_ATTEMPT_SECONDS, budgets
+    # ...and starting no last proof is not returning early: a wait is its deadline
+    # (Linux CI, PR #479: 1.37 s of a 1.5 s wait on a port nothing listened on)
+    assert ended >= 1.5, ended
 
 
 def test_a_deadline_shorter_than_one_attempt_still_gets_its_one_attempt(monkeypatch):
     """The floor is for the attempts after the first: a caller that asks for a short wait
     gets the proof it asked for, with the whole of its budget (nothing about a short
     ``patience`` changes)."""
-    ready, budgets = _wait_on_a_clock_that_only_the_wait_moves(
+    ready, budgets, _ended = _wait_on_a_clock_that_only_the_wait_moves(
         monkeypatch, deadline=0.05, cost=0.0
     )
     assert ready is False
