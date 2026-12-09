@@ -26,6 +26,7 @@ import contextlib
 import logging
 import socket
 import struct
+import sys
 import time
 
 import pytest
@@ -174,12 +175,24 @@ _HTTP_HANG_UPS = {
 }
 
 
+def _skip_reset_before_accept(stage: str, reset: bool) -> None:
+    """BSD (macOS) may drop a connection that is reset before it is accepted, so the
+    handler never runs; the cases where nothing was sent first are not portable."""
+    if (
+        reset
+        and stage in {"before_the_greeting", "before_the_request"}
+        and sys.platform == "darwin"
+    ):
+        pytest.skip("macOS can drop a connection reset before accept: no handler runs")
+
+
 @pytest.mark.parametrize("reset", [False, True], ids=["fin", "rst"])
 @pytest.mark.parametrize("stage", list(_SOCKS_HANG_UPS))
 @pytest.mark.asyncio
 async def test_socks5_a_client_that_hangs_up_is_a_debug_line_not_an_error(
     forwarder_records, stage, reset
 ):
+    _skip_reset_before_accept(stage, reset)
     with FakeSocks5Upstream() as upstream:
         async with _forwarding_to(upstream, "socks5") as forwarder:
             await _hang_up(forwarder, _SOCKS_HANG_UPS[stage], reset=reset)
@@ -197,6 +210,7 @@ async def test_socks5_a_client_that_hangs_up_is_a_debug_line_not_an_error(
 async def test_http_a_client_that_hangs_up_is_a_debug_line_and_nothing_is_forwarded(
     forwarder_records, stage, reset
 ):
+    _skip_reset_before_accept(stage, reset)
     # A request that was cut off is not a request: it is not sent to the upstream.
     with FakeHttpProxyUpstream() as upstream:
         async with _forwarding_to(upstream, "http") as forwarder:
@@ -347,6 +361,68 @@ async def test_http_a_tunnel_answer_to_a_client_that_is_gone_is_a_hang_up_not_an
     assert _logged_errors() == "[]"
 
 
+_SOCKS_SILENCES = {
+    "never_greets": ([], "greeting from the client"),
+    "never_finishes_the_greeting": ([b"\x05"], "greeting from the client"),
+    "never_sends_its_request": ([_GREETING, "reply"], "request from the client"),
+    "stops_inside_its_request": (
+        [_GREETING, "reply", _REQUEST[:6]],
+        "request from the client",
+    ),
+}
+
+
+@pytest.mark.parametrize("stage", list(_SOCKS_SILENCES))
+@pytest.mark.asyncio
+async def test_socks5_a_client_that_goes_silent_is_a_debug_line_not_a_warning(
+    short_waits, forwarder_records, stage
+):
+    steps, named = _SOCKS_SILENCES[stage]
+    with FakeSocks5Upstream() as upstream:
+        async with _forwarding_to(upstream, "socks5") as forwarder:
+            reader, writer = await asyncio.open_connection(
+                forwarder.host, forwarder.port
+            )
+            try:
+                async with asyncio.timeout(_BUDGET):
+                    for step in steps:
+                        if step == "reply":
+                            assert await reader.readexactly(2) == b"\x05\x00"
+                        else:
+                            writer.write(step)
+                    await reader.read()  # until the forwarder gives up and closes
+            finally:
+                writer.close()
+    assert any(named in line for line in _hang_up_lines(forwarder_records))
+    assert _loud_lines(forwarder_records) == []
+    assert _logged_warnings() == "[]"
+    assert _logged_errors() == "[]"
+    assert upstream.connections == 0
+
+
+@pytest.mark.asyncio
+async def test_http_a_client_that_stops_inside_its_headers_is_a_debug_line(
+    short_waits, forwarder_records
+):
+    with FakeHttpProxyUpstream() as upstream:
+        async with _forwarding_to(upstream, "http") as forwarder:
+            reader, writer = await asyncio.open_connection(
+                forwarder.host, forwarder.port
+            )
+            try:
+                async with asyncio.timeout(_BUDGET):
+                    writer.write(_CONNECT_LINE + b"Host: example.test:443\r\n")
+                    answer = await reader.read()
+            finally:
+                writer.close()
+    assert answer == _GATEWAY_TIMEOUT
+    assert any(
+        "headers from the client" in m for m in _hang_up_lines(forwarder_records)
+    )
+    assert _loud_lines(forwarder_records) == []
+    assert upstream.connections == 0
+
+
 # --- Item 2: the HTTP path waits as long for the CONNECT answer as the SOCKS5 path ----
 
 
@@ -431,8 +507,8 @@ async def test_http_an_upstream_that_never_accepts_the_connection_is_a_named_war
 
 
 @pytest.mark.asyncio
-async def test_http_a_client_that_goes_silent_is_a_504_and_a_named_warning(
-    short_waits,
+async def test_http_a_client_that_goes_silent_is_a_504_and_a_debug_line(
+    short_waits, forwarder_records
 ):
     with FakeHttpProxyUpstream() as upstream:
         async with _forwarding_to(upstream, "http") as forwarder:
@@ -444,10 +520,14 @@ async def test_http_a_client_that_goes_silent_is_a_504_and_a_named_warning(
                     answer = await reader.read()
             finally:
                 writer.close()
-    assert answer == _GATEWAY_TIMEOUT
-    assert (
-        "HTTP request line from the client: nothing within 0.3s" in _logged_warnings()
+    assert answer == _GATEWAY_TIMEOUT  # unchanged: the browser is still answered
+    # The client's own silence is not ours to warn about: one debug line, no more.
+    assert _loud_lines(forwarder_records) == []
+    assert any(
+        "HTTP request line from the client: nothing within 0.3s" in line
+        for line in _hang_up_lines(forwarder_records)
     )
+    assert _logged_warnings() == "[]"
     assert upstream.connections == 0
 
 
@@ -523,7 +603,9 @@ async def test_socks5_an_address_type_rfc_1928_does_not_define_is_answered_with_
     # The reply, whole, and then the end of the connection (read to EOF).
     assert answer == _ADDRESS_TYPE_REPLY
     assert upstream.connections == 0
-    assert "Unsupported SOCKS address type: 7" in _logged_errors()
+    # The client's fault, not the upstream's: a warning, not an error.
+    assert "Unsupported SOCKS address type: 7" in _logged_warnings()
+    assert _logged_errors() == "[]"
     assert _hang_up_lines(forwarder_records) == []
 
 
@@ -538,9 +620,8 @@ async def test_socks5_a_greeting_that_is_not_version_5_is_closed_without_a_reply
             answer = await _socks_exchange(forwarder, b"\x04\x01\x00\x50", 100)
     assert answer == b""
     assert upstream.connections == 0
-    errors = _logged_errors()
-    assert "greeting has version 4, not 5" in errors
-    assert "request from the client" not in _logged_warnings()
+    assert "greeting has version 4, not 5" in _logged_warnings()
+    assert _logged_errors() == "[]"
 
 
 @pytest.mark.asyncio
@@ -552,7 +633,8 @@ async def test_socks5_a_request_that_is_not_version_5_gets_the_failure_reply():
             answer = await _greet_then(forwarder, wrong, 100)
     assert answer == _FAILURE_REPLY
     assert upstream.connections == 0
-    assert "request has version 4, not 5" in _logged_errors()
+    assert "request has version 4, not 5" in _logged_warnings()
+    assert _logged_errors() == "[]"
 
 
 @pytest.mark.asyncio

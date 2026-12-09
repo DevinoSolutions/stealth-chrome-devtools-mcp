@@ -171,6 +171,11 @@ class _SocksClientRequestError(Exception):
         self.reply = reply
 
 
+class _ClientSilentError(TimeoutError):
+    """The CLIENT sent nothing, or not all of its request, before our wait ran out
+    (HTTP path; the SOCKS5 path's client reads are told apart by where they are)."""
+
+
 class _ClientHungUpError(Exception):
     """The client closed or reset its connection before we were done with it (before
     its request was whole, or before we could answer it). Neither the upstream nor we
@@ -328,9 +333,7 @@ class AuthenticatedProxyForwarder:
             raise ValueError(f"Unsupported proxy scheme: {self.scheme}")  # noqa: TRY301  plan_M4ph1
         except _ClientHungUpError as error:
             # A browser drops its spare connections before it uses them: nothing failed.
-            debug_logger.log_debug(
-                "proxy_forwarder", "client_hung_up", f"{self.scheme}: {error}"
-            )
+            self._log_client_gone(error)
             await self._close_writer(writer)
         except Exception as error:  # noqa: BLE001  DEBT(F-181)
             debug_logger.log_error(
@@ -478,7 +481,7 @@ class AuthenticatedProxyForwarder:
         except TimeoutError as error:
             # 504 for every wait that ran out, the client's own silence included: the
             # stage and its limit are in the log, which the reply has no room for.
-            self._log_failure(error)
+            self._log_failure(error, client=isinstance(error, _ClientSilentError))
             await self._write_and_close(writer, b"HTTP/1.1 504 Gateway Timeout\r\n\r\n")
         except Exception:
             raise
@@ -525,7 +528,7 @@ class AuthenticatedProxyForwarder:
                     f"the client closed in the middle of its SOCKS5 request: {error}"
                 ) from error
             except TimeoutError as error:
-                self._log_failure(error)
+                self._log_failure(error, client=True)
                 return
             except _SocksClientRequestError as error:
                 self._log_failure(error)
@@ -561,16 +564,33 @@ class AuthenticatedProxyForwarder:
         finally:
             await self._close_writer(remote_writer, writer)
 
-    def _log_failure(self, error: Exception) -> None:
-        """What ends a connection's setup, for both listeners. Our own wait running
-        out is a normal condition (a slow site, an idle socket): a warning, and the
-        HTTP path answers it with a 504. Anything else, an OS-level timeout
-        included, is an error."""
+    def _log_client_gone(self, error: Exception) -> None:
+        """A client that hung up, or never finished its request: one debug line. A
+        browser opens spare connections to the proxy and leaves them idle or drops
+        them, so nothing here failed."""
+        debug_logger.log_debug(
+            "proxy_forwarder", "client_hung_up", f"{self.scheme}: {error}"
+        )
+
+    def _log_failure(self, error: Exception, *, client: bool = False) -> None:
+        """What ends a connection's setup, for both listeners; `client` says the
+        wait was for the client. The client's own silence (our wait running out) is
+        `_log_client_gone`, and a request it sent that cannot be served is a warning.
+        An UPSTREAM wait running out is a warning too (a slow site), and the HTTP path
+        answers it with a 504. Anything else, an OS-level timeout included, is an
+        error."""
         context = {"scheme": self.scheme}
         # Our own wait running out has no errno; the OS's timeout (a failed dial) has.
-        if isinstance(error, TimeoutError) and error.errno is None:
+        timed_out = isinstance(error, TimeoutError) and error.errno is None
+        if client and timed_out:
+            self._log_client_gone(error)
+        elif timed_out:
             debug_logger.log_warning(
                 "proxy_forwarder", "timeout", str(error), context, error=error
+            )
+        elif isinstance(error, _SocksClientRequestError):
+            debug_logger.log_warning(
+                "proxy_forwarder", "client_request", str(error), context
             )
         else:
             debug_logger.log_error("proxy_forwarder", "failure", error, context)
@@ -768,6 +788,10 @@ class AuthenticatedProxyForwarder:
                 f"HTTP {what} from the client",
                 reader.readline(),
             )
+        except TimeoutError as error:
+            if error.errno is not None:
+                raise
+            raise _ClientSilentError(*error.args) from error
         except ConnectionError as error:
             raise _ClientHungUpError(
                 f"the client closed in the middle of its request ({what}): {error}"
