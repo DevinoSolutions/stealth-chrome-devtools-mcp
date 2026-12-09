@@ -34,10 +34,10 @@ from stealth_chrome_devtools_mcp.embedded.proxy_forwarder import (
     AuthenticatedProxyForwarder,
 )
 
-#: A runaway fails by name, fast and small. The thread method is the one that fires
-#: when the event loop is starved (a loop that never awaits blocks every asyncio
-#: timeout), and the only one Windows has.
-pytestmark = pytest.mark.timeout(20, method="thread")
+#: A runaway fails by name, and only that test. pytest-timeout's default method:
+#: SIGALRM on POSIX (its handler raises inside a loop that never awaits, which no
+#: asyncio timeout can), the thread method on Windows, which has no SIGALRM.
+pytestmark = pytest.mark.timeout(20)
 
 _SHORT = 0.3
 #: The connect reply's bound in the tests: well above `_SHORT`, so a failure that comes
@@ -214,9 +214,7 @@ async def test_socks5_a_client_that_never_sends_its_request_is_bounded_and_close
     assert answer == b""
     assert _SHORT - 0.05 <= elapsed < _BUDGET - 1, elapsed
     assert upstream.connections == 0
-    # The client's own silence is a debug line (T-26241), not a warning.
-    assert "request from the client" not in _logged_warnings()
-    assert "request from the client" not in _logged_errors()
+    assert "request from the client" in _logged_warnings()
 
 
 @pytest.mark.asyncio

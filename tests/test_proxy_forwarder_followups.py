@@ -38,10 +38,10 @@ from stealth_chrome_devtools_mcp.embedded.proxy_forwarder import (
     AuthenticatedProxyForwarder,
 )
 
-#: A runaway fails by name, fast and small. The thread method is the one that fires
-#: when the event loop is starved (a loop that never awaits blocks every asyncio
-#: timeout), and the only one Windows has.
-pytestmark = pytest.mark.timeout(20, method="thread")
+#: A runaway fails by name, and only that test. pytest-timeout's default method:
+#: SIGALRM on POSIX (its handler raises inside a loop that never awaits, which no
+#: asyncio timeout can), the thread method on Windows, which has no SIGALRM.
+pytestmark = pytest.mark.timeout(20)
 
 _SHORT = 0.3
 _TUNNEL = 2.0
@@ -370,9 +370,14 @@ async def test_http_a_tunnel_answer_to_a_client_that_is_gone_is_a_hang_up_not_an
     assert _logged_errors() == "[]"
 
 
-_SOCKS_SILENCES = {
+#: Silence BEFORE the client has said anything (its first read): a browser's idle
+#: spare socket, a debug line. Later silence is a parser of ours waiting for bytes the
+#: client never owed: a warning, as before.
+_SOCKS_FIRST_READ_SILENCES = {
     "never_greets": ([], "greeting from the client"),
     "never_finishes_the_greeting": ([b"\x05"], "greeting from the client"),
+}
+_SOCKS_LATER_SILENCES = {
     "never_sends_its_request": ([_GREETING, "reply"], "request from the client"),
     "stops_inside_its_request": (
         [_GREETING, "reply", _REQUEST[:6]],
@@ -381,12 +386,7 @@ _SOCKS_SILENCES = {
 }
 
 
-@pytest.mark.parametrize("stage", list(_SOCKS_SILENCES))
-@pytest.mark.asyncio
-async def test_socks5_a_client_that_goes_silent_is_a_debug_line_not_a_warning(
-    short_waits, forwarder_records, stage
-):
-    steps, named = _SOCKS_SILENCES[stage]
+async def _socks_silence(steps: list) -> None:
     with FakeSocks5Upstream() as upstream:
         async with _forwarding_to(upstream, "socks5") as forwarder:
             reader, writer = await asyncio.open_connection(
@@ -402,15 +402,23 @@ async def test_socks5_a_client_that_goes_silent_is_a_debug_line_not_a_warning(
                     await reader.read()  # until the forwarder gives up and closes
             finally:
                 writer.close()
-    assert any(named in line for line in _hang_up_lines(forwarder_records))
-    assert _loud_lines(forwarder_records) == []
-    assert _logged_warnings() == "[]"
-    assert _logged_errors() == "[]"
     assert upstream.connections == 0
 
 
+@pytest.mark.parametrize("stage", list(_SOCKS_LATER_SILENCES))
 @pytest.mark.asyncio
-async def test_http_a_client_that_stops_inside_its_headers_is_a_debug_line(
+async def test_socks5_a_client_that_goes_silent_inside_its_request_is_a_warning(
+    short_waits, forwarder_records, stage
+):
+    steps, named = _SOCKS_LATER_SILENCES[stage]
+    await _socks_silence(steps)
+    assert named in _logged_warnings()
+    assert _hang_up_lines(forwarder_records) == []
+    assert _logged_errors() == "[]"
+
+
+@pytest.mark.asyncio
+async def test_http_a_client_that_stops_inside_its_headers_is_a_warning(
     short_waits, forwarder_records
 ):
     with FakeHttpProxyUpstream() as upstream:
@@ -425,10 +433,33 @@ async def test_http_a_client_that_stops_inside_its_headers_is_a_debug_line(
             finally:
                 writer.close()
     assert answer == _GATEWAY_TIMEOUT
-    assert any(
-        "headers from the client" in m for m in _hang_up_lines(forwarder_records)
-    )
+    assert "headers from the client: nothing within 0.3s" in _logged_warnings()
+    assert _hang_up_lines(forwarder_records) == []
+    assert upstream.connections == 0
+
+
+@pytest.mark.parametrize("stage", list(_SOCKS_FIRST_READ_SILENCES))
+@pytest.mark.asyncio
+async def test_socks5_a_client_that_goes_silent_is_a_debug_line_not_a_warning(
+    short_waits, forwarder_records, stage
+):
+    steps, named = _SOCKS_FIRST_READ_SILENCES[stage]
+    with FakeSocks5Upstream() as upstream:
+        async with _forwarding_to(upstream, "socks5") as forwarder:
+            reader, writer = await asyncio.open_connection(
+                forwarder.host, forwarder.port
+            )
+            try:
+                async with asyncio.timeout(_BUDGET):
+                    for step in steps:
+                        writer.write(step)
+                    await reader.read()  # until the forwarder gives up and closes
+            finally:
+                writer.close()
+    assert any(named in line for line in _hang_up_lines(forwarder_records))
     assert _loud_lines(forwarder_records) == []
+    assert _logged_warnings() == "[]"
+    assert _logged_errors() == "[]"
     assert upstream.connections == 0
 
 
@@ -568,6 +599,50 @@ async def test_http_the_upstreams_answer_to_connect_has_the_same_cap(extra, expe
         async with _forwarding_to(upstream, "http") as forwarder:
             answer = await _answer_to_head(forwarder, _CONNECT_LINE)
     assert answer.startswith(expected)
+
+
+# --- The relay: only OUR OWN 1 s wait continues; the OS's timeout ends it -----------
+
+
+@pytest.mark.asyncio
+async def test_pipe_an_os_timeout_stored_in_the_stream_ends_the_pipe_at_once():
+    # `StreamReader.set_exception` stores what the transport failed with, and `read`
+    # raises it again at once, without suspending (asyncio/streams.py `read`: `if
+    # self._exception is not None: raise self._exception`). A pipe that `continue`d on
+    # it would never yield: a spin that starves every task. The reader is a real one;
+    # a count stops a regression after 50 reads (it fails the test, it cannot hang it).
+    reader = asyncio.StreamReader()
+    reader.set_exception(TimeoutError(110, "Connection timed out"))
+    real_read, calls = reader.read, 0
+
+    async def counted(n=-1):
+        nonlocal calls
+        calls += 1
+        assert calls < 50, "the pipe kept reading a stored OS timeout"
+        return await real_read(n)
+
+    reader.read = counted
+    event = asyncio.Event()
+    async with asyncio.timeout(_BUDGET):
+        await AuthenticatedProxyForwarder.pipe(reader, _GoneWriter(), event)
+    assert calls == 1
+    assert event.is_set()
+    assert "Connection timed out" in _logged_errors()
+
+
+@pytest.mark.asyncio
+async def test_pipe_its_own_one_second_wait_still_continues():
+    # Guard: an idle tunnel is not an error. Data that arrives after the 1 s wait ran
+    # out once is still relayed.
+    reader = asyncio.StreamReader()
+    loop = asyncio.get_running_loop()
+    loop.call_later(1.3, reader.feed_data, b"late")
+    loop.call_later(1.4, reader.feed_eof)
+    writer = _GoneWriter(answers_before=5)
+    async with asyncio.timeout(_BUDGET):
+        await AuthenticatedProxyForwarder.pipe(reader, writer, asyncio.Event())
+    assert writer.written == b"late"
+    assert _logged_errors() == "[]"
 
 
 # --- Item 2: the HTTP path waits as long for the CONNECT answer as the SOCKS5 path ----
