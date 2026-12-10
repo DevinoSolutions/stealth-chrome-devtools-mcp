@@ -1403,7 +1403,21 @@ async def test_a_browser_with_no_known_port_refuses_the_login():
 
 
 @pytest.fixture
-def mode_on(tmp_path, monkeypatch):
+def no_profile_walk(monkeypatch):
+    """The first ``vault_mode.download_pin`` of a folder runs ``refuse_write_path``,
+    whose ``_profile_rule`` globs ``Profile */...`` in EVERY ancestor of the folder,
+    ``%TEMP%`` included: measured at 1.3 s for that one glob on this PC's ``%TEMP%``
+    (``tmp_path`` lies there), and several seconds on a loaded one. A test that waits
+    for the keep loop's FIRST pin after the vault appears was waiting on that walk,
+    not on the loop (the flake behind ``never pinned``). What the walk decides is
+    pinned in ``test_tool_written_files_are_not_code.py``, not here."""
+    from stealth_chrome_devtools_mcp.embedded import path_confinement
+
+    monkeypatch.setattr(path_confinement, "_profile_rule", lambda _real: None)
+
+
+@pytest.fixture
+def mode_on(tmp_path, monkeypatch, no_profile_walk):
     """A vault file exists: vault mode is on, and its download folder is the test's."""
     from stealth_chrome_devtools_mcp.embedded import vault_mode, vault_store
 
@@ -1484,7 +1498,7 @@ async def test_a_pin_that_cannot_be_made_refuses_the_browser(mode_on):
 
 
 async def test_a_vault_made_after_the_browser_pins_it_within_one_pass(
-    endpoint, tmp_path, monkeypatch
+    endpoint, tmp_path, monkeypatch, no_profile_walk
 ):
     from stealth_chrome_devtools_mcp.embedded import vault_mode, vault_store
 
@@ -1538,7 +1552,7 @@ async def test_a_file_page_is_left_alone_with_no_vault(endpoint):
 
 
 async def test_a_file_page_already_open_when_the_vault_appears_is_blanked(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, no_profile_walk
 ):
     from stealth_chrome_devtools_mcp.embedded import vault_mode, vault_store
 
