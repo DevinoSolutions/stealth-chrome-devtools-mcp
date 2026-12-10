@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### `execute_cdp_command` and `call_javascript_function` accept an explicit null for their optional `params` / `args`
+
+- **Defect.** `params` was annotated `dict[str, Any] = None` and `args` `list[Any] = None`. FastMCP published the `null` default in each tool's input schema, but the annotation allowed no null, so a client that sends the schema's own default for an argument it did not set (the MCP Inspector sends `null` for every untouched field) was refused with "Input should be a valid dictionary" / "a valid list" before the tool ran. Leaving the argument out worked; an explicit `null` did not. Found in review: `spawn_browser`'s `browser_args`, `block_resources` and `extra_headers` have the same defect and are fixed on their own branch (PR #484); these are the other two in the tool surface.
+- **Changed.** Both are annotated `| None`. The input schema of each now reads `anyOf` the type or `null`, default `null` (`tests/goldens/tool_surface.json`: those two properties moved and nothing else). The bodies already treated `None` as empty (`params or {}`, `args or []`).
+- **Pinned** in `tests/test_cdp_functions_null_arguments.py` (no browser: the body is stopped at `_require_tab`): the schema allows `null`, a call with `null` reaches the body as an omitted one does (both fail without the change), and a value of the wrong type is still refused.
+
 ### Two vault-mode guard tests no longer wait on the profile-directory walk of `%TEMP%` (test-only)
 
 - **Symptom.** In the full pre-push unit lanes on a heavily loaded Windows PC, `tests/test_debug_port_guard.py::test_a_vault_made_after_the_browser_pins_it_within_one_pass` failed with `never pinned` in 2 of 3 failed lanes, and `::test_a_file_page_already_open_when_the_vault_appears_is_blanked` failed with `Page.navigate never arrived: [...]` in the third. Both start the guard with no vault, then create the vault and wait for the keep loop's next pass. Run alone they passed.
