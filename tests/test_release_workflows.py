@@ -580,9 +580,10 @@ def test_the_pre_push_lane_is_bounded_like_the_unit_cell(gate_jobs):
 
     It ran plain pytest, so a test that stalls mid-run (the 21-minute pre-push
     hang in conftest's sse_starlette note) held the push with no test named,
-    where CI ends it at 600 s naming the node. And the contract drift check the
-    `quality` job runs was in neither hook, so a stale RELEASE_CONTRACT.md was
-    found only by CI.
+    where CI ends it at 600 s naming the node. (The contract drift check needs
+    no line of its own: `tests/test_release_contract.py` runs it in this lane,
+    with a diff.) `--timeout` is pytest-timeout's, from the `test` extra, so the
+    hook's setup hint names the extras.
     """
     hook = (Path(__file__).resolve().parent.parent / ".husky" / "pre-push").read_text(
         encoding="utf-8"
@@ -596,9 +597,7 @@ def test_the_pre_push_lane_is_bounded_like_the_unit_cell(gate_jobs):
     ):
         assert flag in unit, (flag, unit)
         assert flag in hook, (flag, hook)
-    drift = "tools/gen_release_contract.py --check"
-    assert any(drift in s for s in _all_run_steps(gate_jobs["quality"]))
-    assert drift in hook
+    assert "uv sync --extra test --extra dev" in hook
 
 
 def test_every_emitting_job_uploads_what_it_emitted(gate_jobs):
