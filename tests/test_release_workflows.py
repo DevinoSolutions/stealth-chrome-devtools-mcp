@@ -575,6 +575,32 @@ def test_the_integration_lane_runs_no_stealth_and_no_live_test(gate_jobs):
     assert '-m "stealth and not online"' in _pytest_step(gate_jobs["offline-stealth"])
 
 
+def test_the_pre_push_lane_is_bounded_like_the_unit_cell(gate_jobs):
+    """The pre-push hook runs the unit cell's suite under the unit cell's bounds.
+
+    It ran plain pytest, so a test that stalls mid-run (the 21-minute pre-push
+    hang in conftest's sse_starlette note) held the push with no test named,
+    where CI ends it at 600 s naming the node. And the contract drift check the
+    `quality` job runs was in neither hook, so a stale RELEASE_CONTRACT.md was
+    found only by CI.
+    """
+    hook = (Path(__file__).resolve().parent.parent / ".husky" / "pre-push").read_text(
+        encoding="utf-8"
+    )
+    (unit,) = [s for s in _all_run_steps(gate_jobs["unit-tests"]) if "pytest" in s]
+    unit = " ".join(unit.split())
+    for flag in (
+        '-m "not integration"',
+        "--timeout=600",
+        "-o faulthandler_timeout=630",
+    ):
+        assert flag in unit, (flag, unit)
+        assert flag in hook, (flag, hook)
+    drift = "tools/gen_release_contract.py --check"
+    assert any(drift in s for s in _all_run_steps(gate_jobs["quality"]))
+    assert drift in hook
+
+
 def test_every_emitting_job_uploads_what_it_emitted(gate_jobs):
     for name, job in gate_jobs.items():
         steps = job.get("steps", [])

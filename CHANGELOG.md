@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### The pre-push hook stops a stalled test at 600 s and checks the release contract, as CI does (contributors only)
+
+- **Defect.** `.husky/pre-push` ran plain `pytest -m "not integration"`, while the gate's unit cells pass `--timeout=600 -o faulthandler_timeout=630`. A test that stalls mid-run (the 21-minute pre-push hang `tests/conftest.py` records for `sse_starlette`'s sticky shutdown flag) held the push with no test named. And `tools/gen_release_contract.py --check`, which the gate's `quality` job runs, was in neither hook, so a stale `RELEASE_CONTRACT.md` was found only by CI.
+- **Changed.** The hook runs the contract check (about 15 s) and then the unit suite with the unit cell's two bounds. `CONTRIBUTING.md` shows the same command.
+- **Pinned** in `tests/test_release_workflows.py::test_the_pre_push_lane_is_bounded_like_the_unit_cell`, which reads the hook and the `unit-tests` and `quality` jobs, so the two cannot drift apart again.
+
 ### Every browser is watched for a captcha from the moment it is usable, and an idle tab costs next to nothing (T-26615)
 
 - **Defect.** The captcha monitor was started only by `enable_captcha_auto_click`. Nothing on a spawn or a re-attach started it, so after `spawn_browser` and `navigate` to a Turnstile page `get_captcha_status` said `active: false` and nothing was clicked, and a widget that showed up 30 seconds in was never seen. Detection and the click were fine; nothing started the watcher.

@@ -10,4 +10,8 @@ else
   exit 1
 fi
 
-"$PY" -m pytest -m "not integration" -q || exit 1
+# The quality job's one check that pre-commit does not run (about 15 s).
+"$PY" tools/gen_release_contract.py --check || exit 1
+# The unit cell's bounds (release-gate.yml): a test that stalls mid-run is ended
+# at 600 s with its name, instead of holding the push with no output.
+"$PY" -m pytest -m "not integration" -q --timeout=600 -o faulthandler_timeout=630 || exit 1
