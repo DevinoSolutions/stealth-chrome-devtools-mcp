@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### A browser that answers its websocket upgrade late is asked again, instead of being left without the Google rotation guard (T-26229)
+
+- **Defect.** `google_rotation_guard.RotationGuard.start` opened the guard's browser-level websocket once, with a 5 s timeout, and `arm` turned any failure into one warning and a clone with no guard. On a CI Windows runner starting six Chromes at once on four vCPUs, one clone got `could not guard the clone against Google cookie rotation: TimeoutError('timed out during opening handshake')` and the fleet test failed on that warning. A clone without the guard may rotate Google's `__Secure-1PSIDTS` cookies, which can end the signed-in session every clone was copied from. The same single attempt armed a browser at spawn, re-armed a re-attached one (`fleet_session.rearm_rotation_guard`), and was the only way any clone got the guard.
+- **Changed.** `RotationGuard.start` asks for the websocket up to `OPEN_ATTEMPTS` (3) times, each with the same 5 s `_OPEN_TIMEOUT_SECONDS`, and only a timeout is asked again (the retries are logged at info level, not warning). A refused connection or a bad status is an answer and is raised on the first attempt, as before. `arm` still never raises and still logs the one warning, now after the third timeout. The most this adds to a spawn is 10 s, only when the first two attempts time out, inside the 60 s post-launch phase budget.
+- **Not established.** The CI log cannot say whether Chrome answered the upgrade late (its UI thread serves it, the busiest thread of a cold start) or this process's own loop was held for more than 5 s, which also fires the timeout with the answer already on the socket. No synchronous work of that length was found on the spawn path, so nothing was moved off the loop. The retry covers both, and both are pinned.
+- **Pinned** in `tests/test_google_rotation_guard.py::TestAHandshakeThatAnswersLate` (a scripted browser and a short open timeout, no Chrome): a first upgrade answered after the timeout, a loop held past the timeout right after the connect began (which produces the exact `timed out during opening handshake` warning without the change), the attempts bounded at `OPEN_ATTEMPTS` with one warning, and a refused connection tried once.
+
 ## 2.1.79
 
 ### `spawn_browser` no longer fails in a container with a current Chrome: the launch stops adding `--single-process`

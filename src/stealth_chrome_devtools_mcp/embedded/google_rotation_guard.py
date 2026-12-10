@@ -115,7 +115,21 @@ BLOCKED_URL_PATTERNS = tuple(
 #: configured late, never skipped.
 SETTLE_TIMEOUT_SECONDS = 5.0
 
+#: How long ONE attempt to open the browser's websocket may take, the TCP connect and
+#: the upgrade together.
 _OPEN_TIMEOUT_SECONDS = 5.0
+
+#: How many attempts :meth:`RotationGuard.start` makes to open it (T-26229). A clone
+#: that never gets the guard may rotate Google's cookies and end the shared login, so
+#: an upgrade that merely answered late is asked for again, and only an answer that
+#: never comes in this many tries leaves the clone unguarded and says so. Two causes
+#: make a healthy browser miss one 5 s: Chrome serves the upgrade on its UI thread,
+#: the busiest of a cold start, and this process's own loop can be held by synchronous
+#: work, so the timer is due the moment the loop is free even though the answer is on
+#: the socket. Only a TIMEOUT is asked again; a refusal is an answer. The most this
+#: adds to a spawn is ``(OPEN_ATTEMPTS - 1) * _OPEN_TIMEOUT_SECONDS``, inside the
+#: ``POST_LAUNCH_BUDGET_SECONDS`` phase every caller runs in.
+OPEN_ATTEMPTS = 3
 
 #: The two commands whose refusal leaves a target unguarded.
 _BLOCKING_METHODS = frozenset({"Network.enable", "Network.setBlockedURLs"})
@@ -164,18 +178,38 @@ class RotationGuard:
         """Connect, attach to every existing and future target, and return once
         the targets that exist now are configured (bounded by
         :data:`SETTLE_TIMEOUT_SECONDS`)."""
-        ws = await websockets.asyncio.client.connect(
+        ws = await self._open(websocket_url)
+        self._ws = ws
+        _LIVE.add(self)
+        self._reader = asyncio.create_task(self._read(ws))
+        await self._send_auto_attach(None)
+        await self._wait_settled()
+
+    @staticmethod
+    async def _connect(websocket_url: str) -> ClientConnection:
+        return await websockets.asyncio.client.connect(
             websocket_url,
             max_size=None,
             ping_interval=None,
             open_timeout=_OPEN_TIMEOUT_SECONDS,
             proxy=None,  # a system proxy must never sit between us and loopback
         )
-        self._ws = ws
-        _LIVE.add(self)
-        self._reader = asyncio.create_task(self._read(ws))
-        await self._send_auto_attach(None)
-        await self._wait_settled()
+
+    async def _open(self, websocket_url: str) -> ClientConnection:
+        """The browser's websocket, asked for up to :data:`OPEN_ATTEMPTS` times when
+        the answer is late (a timeout); any other failure is raised at once, and so
+        is the timeout of the last attempt."""
+        for attempt in range(1, OPEN_ATTEMPTS):
+            try:
+                return await self._connect(websocket_url)
+            except TimeoutError:
+                debug_logger.log_info(
+                    "google_rotation_guard",
+                    "start",
+                    f"no websocket upgrade in {_OPEN_TIMEOUT_SECONDS:g} s "
+                    f"(attempt {attempt} of {OPEN_ATTEMPTS}); asking again",
+                )
+        return await self._connect(websocket_url)
 
     async def close(self) -> None:
         """Drop the connection. Chrome resumes anything still paused."""

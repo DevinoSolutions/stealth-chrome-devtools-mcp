@@ -12,10 +12,12 @@ Chrome is ``tests/test_e2e_google_rotation_guard.py``.
 
 import asyncio
 import json
+import time
 from fnmatch import fnmatchcase
 from types import SimpleNamespace
 
 import pytest
+import websockets.asyncio.client
 import websockets.asyncio.server
 from nodriver.cdp import network as cdp_network
 
@@ -156,16 +158,26 @@ class ScriptedChrome:
     """A browser-level CDP endpoint that attaches one page, which has an iframe, and
     with ``workers`` a service worker and a shared worker beside it."""
 
-    def __init__(self, workers=False):
+    def __init__(self, workers=False, slow_upgrades=0, upgrade_delay=0.0):
         self.workers = workers
         self.log: list[tuple[str | None, str, dict]] = []
         self.paused_reply: list[str] = []
         self._server = None
         self.port = 0
+        # How many websocket upgrades Chrome has been asked for, and how many of
+        # the first ones it answers only after ``upgrade_delay`` (T-26229).
+        self.upgrades = 0
+        self._slow_upgrades = slow_upgrades
+        self._upgrade_delay = upgrade_delay
+
+    async def _upgrade(self, connection, request):
+        self.upgrades += 1
+        if self.upgrades <= self._slow_upgrades:
+            await asyncio.sleep(self._upgrade_delay)
 
     async def __aenter__(self):
         self._server = await websockets.asyncio.server.serve(
-            self._handle, "127.0.0.1", 0
+            self._handle, "127.0.0.1", 0, process_request=self._upgrade
         )
         self.port = self._server.sockets[0].getsockname()[1]
         return self
@@ -385,6 +397,107 @@ class TestTheGuardConversation:
                 break
             await asyncio.sleep(0.02)
         assert guard not in google_rotation_guard._LIVE
+
+
+class TestAHandshakeThatAnswersLate:
+    """T-26229 — Windows CI, a fleet of six browsers cold-starting on four vCPUs: one
+    ``arm`` failed with ``TimeoutError('timed out during opening handshake')`` after
+    one 5 s attempt, and that clone was left unguarded (it may rotate Google's
+    cookies, which can end the shared login). Two things make a handshake miss its
+    5 s without anything being wrong with the browser: Chrome answers the upgrade
+    late (its UI thread, which serves it, is the busiest thread of a cold start), or
+    this process's own loop was held by synchronous work, so the timer fired the
+    moment the loop was free even though the answer was already on the socket. Both
+    are modelled here with a short ``_OPEN_TIMEOUT_SECONDS``; a late answer is a
+    reason to ask again, never to leave a clone unguarded."""
+
+    OPEN_TIMEOUT = 0.3
+
+    @pytest.fixture(autouse=True)
+    def short_open_timeout(self, monkeypatch):
+        monkeypatch.setattr(
+            google_rotation_guard, "_OPEN_TIMEOUT_SECONDS", self.OPEN_TIMEOUT
+        )
+
+    @pytest.fixture
+    def warnings(self, monkeypatch):
+        seen: list[str] = []
+        monkeypatch.setattr(
+            google_rotation_guard.debug_logger,
+            "log_warning",
+            lambda component, method, message: seen.append(message),
+        )
+        return seen
+
+    async def test_a_first_answer_later_than_the_timeout_is_asked_again(self, warnings):
+        async with ScriptedChrome(
+            slow_upgrades=1, upgrade_delay=2 * self.OPEN_TIMEOUT
+        ) as chrome:
+            guard = await google_rotation_guard.arm(
+                SimpleNamespace(websocket_url=chrome.url)
+            )
+            assert guard is not None, "the clone was left unguarded"
+            await _settle(chrome, "Runtime.runIfWaitingForDebugger", "frame-1")
+            await guard.close()
+        assert chrome.upgrades == 2
+        assert warnings == []
+
+    async def test_a_loop_held_past_the_timeout_is_not_a_failed_handshake(
+        self, warnings
+    ):
+        """Chrome (here the scripted one, on this same loop) is ready at once, but
+        the loop is held by synchronous work for longer than the open timeout, right
+        after the connect began: when it is free again the timer is due beside the
+        socket's readiness, and the timeout wins."""
+        async with ScriptedChrome() as chrome:
+            attempt = asyncio.ensure_future(
+                google_rotation_guard.arm(SimpleNamespace(websocket_url=chrome.url))
+            )
+            await asyncio.sleep(0)  # the connect has begun
+            # The defect under test is synchronous work on the loop thread.
+            time.sleep(2 * self.OPEN_TIMEOUT)  # noqa: ASYNC251  PERMANENT(the pin needs the loop held past the open timeout, like a starved one)
+            guard = await attempt
+            assert guard is not None, "the clone was left unguarded"
+            await _settle(chrome, "Runtime.runIfWaitingForDebugger", "frame-1")
+            await guard.close()
+        assert warnings == []
+
+    async def test_asking_again_is_bounded_and_still_never_raises(self, warnings):
+        attempts = google_rotation_guard.OPEN_ATTEMPTS
+        assert attempts > 1
+        async with ScriptedChrome(
+            slow_upgrades=10 * attempts, upgrade_delay=2 * self.OPEN_TIMEOUT
+        ) as chrome:
+            started = time.monotonic()
+            guard = await google_rotation_guard.arm(
+                SimpleNamespace(websocket_url=chrome.url)
+            )
+            elapsed = time.monotonic() - started
+        assert guard is None
+        assert chrome.upgrades == attempts
+        assert elapsed < attempts * self.OPEN_TIMEOUT + 0.5, elapsed
+        assert len(warnings) == 1
+        assert "opening handshake" in warnings[0], warnings
+
+    async def test_an_answer_that_is_a_refusal_is_not_asked_again(
+        self, monkeypatch, warnings
+    ):
+        """Only a LATE answer is retried. A refused connection is an answer: the
+        browser is not there, and asking again three times would only delay the
+        warning."""
+        calls: list[str] = []
+
+        async def refused(url, **options):
+            calls.append(url)
+            raise ConnectionRefusedError("nothing listens")
+
+        monkeypatch.setattr(websockets.asyncio.client, "connect", refused)
+        guard = await google_rotation_guard.arm(
+            SimpleNamespace(websocket_url="ws://127.0.0.1:1/devtools/browser/x")
+        )
+        assert guard is None
+        assert len(calls) == 1
+        assert len(warnings) == 1
 
 
 _SESSION_GONE = {"code": -32001, "message": "Session with given id not found."}
