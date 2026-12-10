@@ -861,9 +861,12 @@ class CaptchaMonitor:
         watch.arm_browser(browser)
         met = set(watch.tabs)  # tabs seen before this sweep: the rest are new
         watch.forget(tabs)
-        polling = time.monotonic() >= watch.next_poll
+        interval = self._intervals.get(instance_id, MIN_INTERVAL)
+        # Due within half a sweep counts as due: sweeps come one interval apart, so
+        # a poll set for exactly one interval on (a long interval) would be missed
+        # by a clock tick and slip a whole sweep (Windows py3.11's is 15.6 ms).
+        polling = time.monotonic() + interval / 2 >= watch.next_poll
         if polling:
-            interval = self._intervals.get(instance_id, MIN_INTERVAL)
             watch.next_poll = time.monotonic() + max(IDLE_POLL, interval)
         answered: dict[str, set[str]] = {}
         # Scans that ended since the last sweep come off the books BEFORE new ones
