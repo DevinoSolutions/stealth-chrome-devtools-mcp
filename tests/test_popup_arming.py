@@ -49,6 +49,16 @@ class HangingTab(FakeTab):
         await asyncio.Event().wait()
 
 
+#: What the captcha watcher (on from every spawn, T-26615) sends a tab it watches.
+WATCHER_CDP = frozenset({"Page.enable", "Page.getFrameTree", "Target.getTargets"})
+
+
+def capture_handlers(tab):
+    """The handlers on *tab* that are network capture's: not the captcha watcher's
+    ``Page.frameNavigated`` one, which is added once per watched tab."""
+    return [h for h in tab.handlers if h[0] is not cdp.page.FrameNavigated]
+
+
 def focus_frames(tab: FakeTab) -> list[dict[str, Any]]:
     return [f for f in tab.cdp_frames if f.get("method") == FOCUS]
 
@@ -241,14 +251,23 @@ async def test_a_popup_that_vanished_before_it_could_be_armed_is_not_an_error(
     manager._tab_armers = (armer,)
     await spawn(manager, browser, main)
     wires = [browser, *browser.tabs]
-    sent = [len(wire.cdp_frames) for wire in wires]
+
+    def sent():
+        """The CDP each wire was sent, less the captcha watcher's own reads of a tab
+        it watches (on from the spawn, T-26615; ``Page.enable`` and the two lists)."""
+        return [
+            [f["method"] for f in wire.cdp_frames if f["method"] not in WATCHER_CDP]
+            for wire in wires
+        ]
+
+    before = sent()
 
     browser._deliver(created("T-gone"))
     await settle()
 
     assert not tab_open._POPUP_TASKS
     assert armed == []
-    assert [len(wire.cdp_frames) for wire in wires] == sent  # not one CDP frame
+    assert sent() == before  # not one CDP frame for the popup that vanished
 
 
 async def test_a_popup_that_never_answers_is_given_up_on_and_forgotten(
@@ -354,12 +373,14 @@ async def test_arming_a_popup_again_on_switch_tab_adds_no_second_capture_handler
 
     browser._deliver(created("T-popup"))
     await settle()
-    registered = len(popup.handlers)
+    # The captcha watcher (on from the spawn) listens for Page.frameNavigated on a
+    # tab it scans: its handler is not capture's, and is added once per tab.
+    registered = len(capture_handlers(popup))
     assert registered == 2  # RequestWillBeSent + ResponseReceived
 
     await manager._arm_tracked_tab(IID, popup)  # what switch_tab does
 
-    assert len(popup.handlers) == registered
+    assert len(capture_handlers(popup)) == registered
 
 
 async def test_a_failing_instance_lookup_is_logged_not_raised(
