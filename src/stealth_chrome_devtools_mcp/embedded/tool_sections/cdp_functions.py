@@ -53,7 +53,7 @@ async def list_cdp_commands() -> list[str]:
 
 
 async def execute_cdp_command(
-    instance_id: str, command: str, params: dict[str, Any] = None
+    instance_id: str, command: str, params: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     """
     Execute a raw CDP command by name — the low-level escape hatch beneath the
@@ -207,7 +207,7 @@ async def discover_object_methods(
 
 
 async def call_javascript_function(
-    instance_id: str, function_path: str, args: list[Any] = None
+    instance_id: str, function_path: str, args: list[Any] | None = None
 ) -> dict[str, Any]:
     """
     Invoke an already-defined JavaScript function by its dotted path — does not
