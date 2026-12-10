@@ -68,7 +68,7 @@ def test_every_c_level_dump_sits_above_the_python_dump_and_its_own_pytest_timeou
         for step in job.get("steps", [])
         if "faulthandler_timeout" in step.get("run", "")
     ]
-    assert len(commands) == 3, commands  # integration, unit, coverage
+    assert len(commands) == 4, commands  # integration, transport, unit, coverage
     sweep = " ".join(flake_sweep.pytest_argv("f.py", "m", Path("j.xml"), 300))
     for timeout, fault in [_timeouts(c) for c in [*commands, sweep]]:
         assert fault > hang_stack_watchdog.SECONDS
