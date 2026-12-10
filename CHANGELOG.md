@@ -19,7 +19,7 @@
 
 ## 2.1.78
 
-2.1.78 was tagged but never published: its release gate failed because the macOS/ARM64 wheel install-smoke cell was queued for 16 minutes without ever getting a runner and was cancelled, and the aggregate then failed closed (every other cell passed). Everything listed here first ships in 2.1.79.
+2.1.78 reached PyPI late (2026-12-10 00:47 UTC): its first two publish attempts failed the release gate (attempt 2: the macOS/ARM64 wheel install-smoke cell sat queued for 16 minutes without a runner and was cancelled, and the aggregate failed closed with every other cell green), and attempt 3 of the same run published it. It does not contain the changes below, which first ship in 2.1.79.
 
 ### A login tab the seal kept is dropped when Chrome closes it, instead of staying sealed until the backend restarts (T-25399)
 
