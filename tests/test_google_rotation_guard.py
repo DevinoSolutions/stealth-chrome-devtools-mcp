@@ -429,7 +429,19 @@ class TestAHandshakeThatAnswersLate:
         )
         return seen
 
-    async def test_a_first_answer_later_than_the_timeout_is_asked_again(self, warnings):
+    @pytest.fixture
+    def infos(self, monkeypatch):
+        seen: list[str] = []
+        monkeypatch.setattr(
+            google_rotation_guard.debug_logger,
+            "log_info",
+            lambda component, method, message, *_a, **_kw: seen.append(message),
+        )
+        return seen
+
+    async def test_a_first_answer_later_than_the_timeout_is_asked_again(
+        self, warnings, infos
+    ):
         async with ScriptedChrome(
             slow_upgrades=1, upgrade_delay=2 * self.OPEN_TIMEOUT
         ) as chrome:
@@ -439,8 +451,13 @@ class TestAHandshakeThatAnswersLate:
             assert guard is not None, "the clone was left unguarded"
             await _settle(chrome, "Runtime.runIfWaitingForDebugger", "frame-1")
             await guard.close()
-        assert chrome.upgrades == 2
+        # Not "== 2": a loaded runner may need the third try for a localhost upgrade.
+        assert chrome.upgrades >= 2
         assert warnings == []
+        # The retry says how long the attempt waited: about the timeout is a browser
+        # that answered late, well over it is a loop that was held.
+        assert len(infos) >= 1
+        assert infos[0].startswith("no websocket upgrade (attempt 1 of 3 waited 0.")
 
     async def test_a_loop_held_past_the_timeout_is_not_a_failed_handshake(
         self, warnings
@@ -475,9 +492,26 @@ class TestAHandshakeThatAnswersLate:
             elapsed = time.monotonic() - started
         assert guard is None
         assert chrome.upgrades == attempts
-        assert elapsed < attempts * self.OPEN_TIMEOUT + 0.5, elapsed
+        # The attempts count above is the bound; this only catches a wait that is
+        # not bounded at all, so it has room for a loaded runner.
+        assert elapsed < attempts * self.OPEN_TIMEOUT + 3.0, elapsed
         assert len(warnings) == 1
         assert "opening handshake" in warnings[0], warnings
+        assert f"attempt {attempts} of {attempts} waited" in warnings[0], warnings
+
+    async def test_a_caller_with_a_tighter_budget_asks_once(self, warnings):
+        """The re-attach path (``fleet_session.rearm_rotation_guard``) passes
+        ``attempts=1``: the guard makes exactly one try there."""
+        async with ScriptedChrome(
+            slow_upgrades=10, upgrade_delay=2 * self.OPEN_TIMEOUT
+        ) as chrome:
+            guard = await google_rotation_guard.arm(
+                SimpleNamespace(websocket_url=chrome.url), attempts=1
+            )
+        assert guard is None
+        assert chrome.upgrades == 1
+        assert len(warnings) == 1
+        assert "attempt 1 of 1 waited" in warnings[0], warnings
 
     async def test_an_answer_that_is_a_refusal_is_not_asked_again(
         self, monkeypatch, warnings
@@ -657,7 +691,7 @@ class TestTheSpawnArmsClonesOnly:
     def armed(self, monkeypatch):
         calls = []
 
-        async def fake_arm(browser, *args):
+        async def fake_arm(browser, *args, **_kw):
             calls.append(browser)
 
         monkeypatch.setattr(google_rotation_guard, "arm", fake_arm)

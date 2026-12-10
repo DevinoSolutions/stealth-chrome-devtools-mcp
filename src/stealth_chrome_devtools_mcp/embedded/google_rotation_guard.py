@@ -70,7 +70,9 @@ only ever needs the blocking, never a response or post body, and the default wou
 buffer every body of every page of the clone.
 Auto-clones are never re-adopted after a backend restart (the adoption rule only
 takes persistent profiles, ``auto_clone`` false), so a re-attached browser is a
-master or a named session, which is meant to rotate: no re-arm site exists. If this
+master or a named session. The master is meant to rotate; a named session whose jar
+came from a live hand-off is not, so ``fleet_session.rearm_rotation_guard`` is the
+one re-arm site (one open attempt, see :data:`OPEN_ATTEMPTS`). If this
 connection dies Chrome resumes every paused target, so a dead guard can never
 hang a tab.
 
@@ -82,6 +84,7 @@ import asyncio
 import contextlib
 import itertools
 import json
+import time
 from collections.abc import Sequence
 from typing import Protocol
 
@@ -126,9 +129,13 @@ _OPEN_TIMEOUT_SECONDS = 5.0
 #: make a healthy browser miss one 5 s: Chrome serves the upgrade on its UI thread,
 #: the busiest of a cold start, and this process's own loop can be held by synchronous
 #: work, so the timer is due the moment the loop is free even though the answer is on
-#: the socket. Only a TIMEOUT is asked again; a refusal is an answer. The most this
-#: adds to a spawn is ``(OPEN_ATTEMPTS - 1) * _OPEN_TIMEOUT_SECONDS``, inside the
-#: ``POST_LAUNCH_BUDGET_SECONDS`` phase every caller runs in.
+#: the socket. Only a TIMEOUT is asked again; a refusal is an answer. The default
+#: for a spawn, which adds at most ``(OPEN_ATTEMPTS - 1) * _OPEN_TIMEOUT_SECONDS`` to
+#: a phase bounded by ``POST_LAUNCH_BUDGET_SECONDS`` (60 s). A caller with a tighter
+#: bound passes ``attempts=`` to :func:`arm`: the re-attach of a named session runs
+#: inside ``browser_reattach.ATTACH_BUDGET_SECONDS`` (15 s, shared with the attach
+#: itself), where three attempts and the settle wait (up to 20 s) would be cancelled
+#: and the live browser reaped or its spawn refused, so it makes one.
 OPEN_ATTEMPTS = 3
 
 #: The two commands whose refusal leaves a target unguarded.
@@ -163,8 +170,13 @@ class RotationGuard:
     """One browser-level CDP connection that blocks the rotation endpoints on
     every target of one browser. Create with :func:`arm`."""
 
-    def __init__(self, patterns: Sequence[str] = BLOCKED_URL_PATTERNS) -> None:
+    def __init__(
+        self,
+        patterns: Sequence[str] = BLOCKED_URL_PATTERNS,
+        attempts: int = OPEN_ATTEMPTS,
+    ) -> None:
         self._patterns = list(patterns)
+        self._attempts = max(1, attempts)
         self._ids = itertools.count(1)
         self._ws: ClientConnection | None = None
         self._reader: asyncio.Task[None] | None = None
@@ -196,20 +208,29 @@ class RotationGuard:
         )
 
     async def _open(self, websocket_url: str) -> ClientConnection:
-        """The browser's websocket, asked for up to :data:`OPEN_ATTEMPTS` times when
-        the answer is late (a timeout); any other failure is raised at once, and so
-        is the timeout of the last attempt."""
-        for attempt in range(1, OPEN_ATTEMPTS):
+        """The browser's websocket, asked for up to ``attempts`` times when the
+        answer is late (a timeout); any other failure is raised at once, and so is
+        the timeout of the last attempt. Each timeout says how long the attempt
+        waited: about :data:`_OPEN_TIMEOUT_SECONDS` is a browser that answered late,
+        well over it is a loop that was held while the timer ran."""
+        attempt = 0
+        while True:
+            attempt += 1
+            started = time.monotonic()
             try:
                 return await self._connect(websocket_url)
-            except TimeoutError:
+            except TimeoutError as err:
+                waited = (
+                    f"attempt {attempt} of {self._attempts} "
+                    f"waited {time.monotonic() - started:.1f} s"
+                )
+                if attempt >= self._attempts:
+                    raise TimeoutError(f"{err} ({waited})") from err
                 debug_logger.log_info(
                     "google_rotation_guard",
                     "start",
-                    f"no websocket upgrade in {_OPEN_TIMEOUT_SECONDS:g} s "
-                    f"(attempt {attempt} of {OPEN_ATTEMPTS}); asking again",
+                    f"no websocket upgrade ({waited}); asking again",
                 )
-        return await self._connect(websocket_url)
 
     async def close(self) -> None:
         """Drop the connection. Chrome resumes anything still paused."""
@@ -337,12 +358,16 @@ class RotationGuard:
 
 
 async def arm(
-    browser: GuardedBrowser, patterns: Sequence[str] = BLOCKED_URL_PATTERNS
+    browser: GuardedBrowser,
+    patterns: Sequence[str] = BLOCKED_URL_PATTERNS,
+    *,
+    attempts: int = OPEN_ATTEMPTS,
 ) -> RotationGuard | None:
-    """Start a guard on *browser*, or None when it could not be started. Never
-    raises: a clone without the guard is a clone that may rotate, which is what
-    every clone did before F-939 and is not a reason to fail a spawn."""
-    guard = RotationGuard(patterns)
+    """Start a guard on *browser*, opening its websocket in at most *attempts*
+    tries, or None when it could not be started. Never raises: a clone without the
+    guard is a clone that may rotate, which is what every clone did before F-939
+    and is not a reason to fail a spawn."""
+    guard = RotationGuard(patterns, attempts)
     try:
         await guard.start(browser.websocket_url)
     except Exception as err:  # noqa: BLE001  PERMANENT(F-939): any failure is a warning, never a failed spawn

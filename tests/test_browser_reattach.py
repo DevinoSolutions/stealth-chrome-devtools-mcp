@@ -1321,11 +1321,20 @@ class TestAnAdoptedInstanceTellsTheTruth:
     """F-888 review M2. What ``_build_instance`` fills in from OPTIONS is a
     request nobody made here — the process that launched this browser is gone."""
 
-    async def _adopt(
-        self, tmp_path, tab, *, headless=False, dead_egress=None, profile="C:/p"
+    async def _adopt(  # noqa: PLR0913  PERMANENT(one keyword per thing a pin varies)
+        self,
+        tmp_path,
+        tab,
+        *,
+        headless=False,
+        dead_egress=None,
+        profile="C:/p",
+        websocket_url=None,
     ):
         manager = BrowserManager()
         browser = FakeBrowser(alive=None, pid=CHROME_PID, main_tab=tab)
+        if websocket_url is not None:
+            browser.websocket_url = websocket_url
         # `dead_egress` rides on the CANDIDATE, because that is where the real
         # `held_by` puts it and this pin patches `held_by` out.
         candidate = browser_reattach.Adoptable(
@@ -1365,7 +1374,7 @@ class TestAnAdoptedInstanceTellsTheTruth:
         )
         armed: list = []
 
-        async def fake_arm(browser, *_a):
+        async def fake_arm(browser, *_a, **_kw):
             armed.append(browser)
 
         monkeypatch.setattr(google_rotation_guard, "arm", fake_arm)
@@ -1374,6 +1383,55 @@ class TestAnAdoptedInstanceTellsTheTruth:
         manager, held = await self._adopt(tmp_path, FakeTab(), profile=str(profile))
 
         assert len(armed) == (1 if seeded_live else 0)
+
+    @pytest.mark.asyncio
+    async def test_a_late_websocket_upgrade_does_not_cost_the_adoption(
+        self, tmp_path, monkeypatch
+    ):
+        """T-26229. The re-arm runs INSIDE ``ATTACH_BUDGET_SECONDS``, and a timeout of
+        that budget is read as "this browser cannot be reached": the held path
+        refuses the spawn and the startup pass reaps a live named session. So the
+        re-arm of a browser whose upgrade is answered late makes ONE attempt, and the
+        session is adopted unguarded (with the guard's one warning), as it was before
+        the spawn path learned to ask again. The timeouts are scaled down: one
+        attempt fits the budget, three do not."""
+        import json
+
+        from stealth_chrome_devtools_mcp.embedded import google_rotation_guard
+        from test_google_rotation_guard import ScriptedChrome
+
+        profile = tmp_path / "job-g"
+        profile.mkdir()
+        (profile / ".stealth_chrome_devtools_mcp_clone.json").write_text(
+            json.dumps({"seeded_via": "cdp-cookies"}), encoding="utf-8"
+        )
+        open_timeout = 0.4
+        monkeypatch.setattr(google_rotation_guard, "enabled", lambda: True)
+        monkeypatch.setattr(
+            google_rotation_guard, "_OPEN_TIMEOUT_SECONDS", open_timeout
+        )
+        warnings: list[str] = []
+        monkeypatch.setattr(
+            google_rotation_guard.debug_logger,
+            "log_warning",
+            lambda component, method, message, **_kw: warnings.append(message),
+        )
+        assert google_rotation_guard.OPEN_ATTEMPTS * open_timeout > 0.9 > open_timeout
+
+        async with ScriptedChrome(slow_upgrades=99, upgrade_delay=2.0) as chrome:
+            with patch.object(browser_reattach, "ATTACH_BUDGET_SECONDS", 0.9):
+                manager, held = await self._adopt(
+                    tmp_path,
+                    FakeTab(),
+                    profile=str(profile),
+                    websocket_url=chrome.url,
+                )
+
+        assert held.instance_id is not None, held
+        assert held.declined is None
+        assert held.instance_id in manager._instances
+        assert chrome.upgrades == 1
+        assert [w for w in warnings if "could not guard" in w] != []
 
     @pytest.mark.asyncio
     async def test_headless_comes_off_the_holders_command_line(self, tmp_path):
