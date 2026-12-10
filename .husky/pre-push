@@ -6,12 +6,11 @@ if [ -f .venv/bin/python ]; then
 elif [ -f .venv/Scripts/python.exe ]; then
   PY=".venv/Scripts/python.exe"
 else
-  echo "ERROR: no .venv python found — run: uv sync" >&2
+  echo "ERROR: no .venv python found — run: uv sync --extra test --extra dev" >&2
   exit 1
 fi
 
-# The quality job's one check that pre-commit does not run (about 15 s).
-"$PY" tools/gen_release_contract.py --check || exit 1
 # The unit cell's bounds (release-gate.yml): a test that stalls mid-run is ended
 # at 600 s with its name, instead of holding the push with no output.
+# (--timeout is pytest-timeout's, from the `test` extra.)
 "$PY" -m pytest -m "not integration" -q --timeout=600 -o faulthandler_timeout=630 || exit 1
