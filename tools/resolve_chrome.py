@@ -88,6 +88,18 @@ def _looks_like_version(text: str) -> bool:
     return text[:1].isdigit() and "." in text
 
 
+#: ``140.0`` at least: a directory named ``140`` is not a version.
+_MIN_VERSION_PARTS = 2
+
+
+def _numbers(name: str) -> tuple[int, ...]:
+    """``140.0.10.0`` as ``(140, 0, 10, 0)``; ``()`` for a name that is not one."""
+    parts = name.split(".")
+    if len(parts) < _MIN_VERSION_PARTS or not all(p.isdigit() for p in parts):
+        return ()
+    return tuple(int(part) for part in parts)
+
+
 #: Where the ``google-chrome-stable`` .deb installs the browser. Its package
 #: version describes THAT binary only.
 _DEB_CHROME_DIR = "/opt/google/chrome/"
@@ -165,12 +177,13 @@ def _read_version(path: Path) -> str:
     system = platform.system().lower()
     if system == "windows":
         application_dir = path.parent
-        versions = sorted(
-            entry.name
+        # Highest by NUMBER: as text, 140.0.9.0 sorts after 140.0.10.0.
+        versions = [
+            _numbers(entry.name)
             for entry in application_dir.iterdir()
-            if entry.is_dir() and entry.name[:1].isdigit() and "." in entry.name
-        )
-        return versions[-1] if versions else ""
+            if entry.is_dir() and _numbers(entry.name)
+        ]
+        return ".".join(map(str, max(versions))) if versions else ""
     if system == "darwin":
         info_plist = path.parent.parent / "Info.plist"
         try:
