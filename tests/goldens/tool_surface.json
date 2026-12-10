@@ -668,7 +668,7 @@
     "tags": []
   },
   "disable_captcha_auto_click": {
-    "description": "Disable automatic captcha clicking for a browser instance.\n\nIt stays off for that browser's profile until enable_captcha_auto_click,\nalso when the backend relaunches the browser after a crash or a freeze and\nwhen the browser is closed and opened again. It does not outlive the\nbackend: after a backend restart a browser that is re-attached is watched\nagain. The record of clicks already made stays readable through\nget_captcha_status.\n\nArgs:\n    instance_id (str): Browser instance ID.\n\nReturns:\n    Dict[str, Any]: enabled (False) and instance_id.",
+    "description": "Disable automatic captcha clicking for a browser instance.\n\nFor a named session (spawn_browser(session=...)) it stays off for that\nprofile until enable_captcha_auto_click, also when the backend relaunches\nthe browser after a crash or a freeze and when the browser is closed and\nopened again. A disposable clone (an unnamed spawn) is off for that browser\nonly: the next unnamed spawn is watched. Nothing outlives the backend:\nafter a restart a re-attached browser is watched again. The record of\nclicks already made stays readable through get_captcha_status.\n\nArgs:\n    instance_id (str): Browser instance ID.\n\nReturns:\n    Dict[str, Any]: enabled (False) and instance_id.",
     "enabled": true,
     "input_schema": {
       "additionalProperties": false,

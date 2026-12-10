@@ -10,7 +10,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from stealth_chrome_devtools_mcp.embedded import captcha_clicker, tool_registry
+from stealth_chrome_devtools_mcp.embedded import (
+    browser_pid_registry,
+    captcha_clicker,
+    tool_registry,
+)
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.settings import get_settings
 
@@ -18,11 +22,13 @@ if TYPE_CHECKING:
     from stealth_chrome_devtools_mcp.embedded.browser_manager import BrowserManager
     from stealth_chrome_devtools_mcp.embedded.models import BrowserOptions
 
-#: The profiles (``user_data_dir``) whose watcher a tool switched off, for as long
-#: as this backend lives. A browser the health monitor relaunches is closed and
-#: spawned again under the same id and profile (F-964): to whoever disabled its
-#: watcher that is the same browser, so the relaunch must not switch it back on.
-#: Not persisted: a backend restart re-attaches the browser and watches it again.
+#: The PERSISTENT profiles (``user_data_dir`` of a session the caller named) whose
+#: watcher a tool switched off, for as long as this backend lives. A browser the
+#: health monitor relaunches is closed and spawned again under the same id and
+#: profile (F-964): to whoever disabled its watcher that is the same browser, so the
+#: relaunch must not switch it back on. A disposable clone is not remembered: its
+#: directory is reused for the next unnamed spawn. Not persisted: a backend restart
+#: re-attaches the browser and watches it again.
 _opted_out: set[str] = set()
 
 
@@ -79,8 +85,16 @@ def forget(
 async def remember_opt_out(
     browser_manager: BrowserManager, instance_id: str, *, out: bool
 ) -> None:
-    """Record that a tool switched ``instance_id``'s watcher off (or on again)."""
+    """Record that a tool switched ``instance_id``'s watcher off (or on again), for a
+    persistent profile only (``browser_pid_registry.on_persistent_profile``, asked as
+    ``chrome_log`` asks it)."""
     data = await browser_manager.get_instance(instance_id)
-    directory = getattr(data.get("options") if data else None, "user_data_dir", None)
-    if directory:
+    options = data.get("options") if data else None
+    directory = getattr(options, "user_data_dir", None)
+    if directory and browser_pid_registry.on_persistent_profile(
+        {
+            "uses_custom_data_dir": True,
+            "auto_clone": getattr(options, "auto_clone", False),
+        }
+    ):
         (_opted_out.add if out else _opted_out.discard)(directory)

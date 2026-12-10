@@ -406,6 +406,21 @@ class TestDisableStaysOffForTheProfile:
         )
         assert captcha_clicker.monitor.status("another")["active"] is True
 
+    async def test_a_disposable_clone_keeps_no_opt_out(self, wired, call_tool):
+        """Round 2, N5. A clone directory is named from the client's session seed and
+        reused when free, so the next ``spawn_browser()`` can land on the same one:
+        a disable that outlived its browser would leave an unrelated browser
+        unwatched. Only a profile the caller NAMED (``on_persistent_profile``,
+        which a heal or relaunch brings back) keeps the opt-out."""
+        manager, server, options = wired
+        clone = options.model_copy(update={"auto_clone": True})
+        await self._spawn(manager, clone)
+        await call_tool(server, "disable_captcha_auto_click", instance_id=IID)
+        assert captcha_clicker.monitor.status(IID)["active"] is False
+        await manager.close_instance(IID)
+        await self._spawn(manager, clone)
+        assert captcha_clicker.monitor.status(IID)["active"] is True
+
 
 def _adoptable(instance_id="i-kept"):
     return browser_reattach.Adoptable(
