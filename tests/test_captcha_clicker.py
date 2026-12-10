@@ -24,13 +24,13 @@ from fakes import FakeBrowser, FakeBrowserManager, FakeTab, fake_instance
 from stealth_chrome_devtools_mcp.embedded import captcha_clicker, page_natives, tab_open
 from stealth_chrome_devtools_mcp.embedded.captcha_clicker import (
     CHALLENGE,
-    CHECKBOX_OFFSETS,
     FIRST_CLICK_AGE,
     RETRY_AFTER,
     CaptchaMonitor,
     classify,
     scan,
 )
+from stealth_chrome_devtools_mcp.embedded.captcha_geometry import CHECKBOX_OFFSETS
 from stealth_chrome_devtools_mcp.embedded.tool_errors import (
     InstanceNotFoundError,
     ToolError,
@@ -984,6 +984,10 @@ class TestMonitor:
         await until(lambda: monitor.status("i1")["clicks"])
 
     async def test_a_covered_widget_waits_and_keeps_its_attempts(self, monitor):
+        """It no longer keeps its tab hot for good (round 2, N3: it is parked after
+        ``PARK_AFTER`` and looked at again every ``PARK_POLL``, both quick here);
+        what it still pins is that being covered costs no attempt and that the
+        click comes as soon as the widget is clear."""
         tab = CaptchaTab(frame(covered=True))
         monitor.start("i1", manager_with(tab))
         await scans(tab, 5)

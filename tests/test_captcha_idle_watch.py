@@ -45,6 +45,7 @@ from test_captcha_clicker import (
     CaptchaTab,
     frame,
     manager_with,
+    mouse_events,
     presses,
     until,
 )
@@ -389,6 +390,197 @@ class TestAScanThatFailedIsTriedAgainSoon:
         monitor.start("i1", manager_with(tab))
         await asyncio.sleep(1.5)
         assert trees(tab) <= 6, f"{trees(tab)} scans of a tab that cannot be read"
+
+
+class Restless(CaptchaTab):
+    """A page that scrolls under the cursor: every mouse move finds the widget gone
+    (``moves``: how many times it does, None for ever)."""
+
+    def __init__(self, *frames, moves=None, **kwargs):
+        super().__init__(*frames, **kwargs)
+        self.moves = moves
+
+    def _reply(self, method, params):
+        if (
+            method == "Input.dispatchMouseEvent"
+            and params["type"] == "mouseMoved"
+            and self.moves != 0
+        ):
+            for f in self.frames:
+                f["y"] = 200 if f["y"] == 600 else 600
+            self.moves = None if self.moves is None else self.moves - 1
+        return super()._reply(method, params)
+
+
+def moved(tab):
+    return [e for e in mouse_events(tab) if e["type"] == "mouseMoved"]
+
+
+class TestAWidgetThatCannotBeClickedIsLookedAtNotHammered:
+    """Round 2, N1 and N3. A widget the page keeps moving (``PageMoved``) or that a
+    banner covers is on screen, so it stayed hot: every 0.25 s sweep sent the aim, a
+    synthetic mouse move and two more reads, for the life of the page (~2000 sends
+    and 240 page-visible mouse moves a minute). Now it is parked like an off-screen
+    one: looked at every ``PARK_POLL``."""
+
+    async def test_a_page_that_never_stops_scrolling_is_not_clicked_at_every_sweep(
+        self, monitor, parked, monkeypatch
+    ):
+        monkeypatch.setattr(captcha_clicker, "PARK_POLL", 0.5, raising=False)
+        tab = Restless(frame())
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(1.5)
+        assert presses(tab) == []
+        assert monitor.status("i1")["clicks"] == []
+        # 3 in a row, then one a PARK_POLL (~3 here); before: one a sweep (~20)
+        assert len(moved(tab)) <= 8, f"{len(moved(tab))} mouse moves in 1.5 s"
+
+    async def test_one_that_settles_is_clicked_with_its_first_attempt(
+        self, monitor, parked, monkeypatch
+    ):
+        monkeypatch.setattr(captcha_clicker, "PARK_POLL", 0.2, raising=False)
+        tab = Restless(frame(), moves=5)
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: monitor.status("i1")["clicks"], seconds=3.0)
+        assert monitor.status("i1")["clicks"][0]["attempt"] == 1
+
+    async def test_a_covered_widget_is_parked(self, monitor, parked):
+        tab = CaptchaTab(frame(covered=True))
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(1.0)
+        assert 2 <= trees(tab) <= 8, f"{trees(tab)} scans in 1 s"
+        assert presses(tab) == []
+
+    async def test_one_that_is_uncovered_is_clicked_at_the_next_look(
+        self, monitor, parked
+    ):
+        tab = CaptchaTab(frame(covered=True))
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(0.5)
+        tab.frames[0]["covered"] = False
+        await until(lambda: monitor.status("i1")["clicks"], seconds=2.0)
+        assert monitor.status("i1")["clicks"][0]["attempt"] == 1
+
+
+class TestTheGraceBelongsToTheNewestWidget:
+    """Round 2, N2. ``waiting_since`` was the tab's: it reset only when nothing was
+    pending, so a tab that had parked an off-screen widget parked the next widget
+    that appeared (a Turnstile frame is seen before it is laid out) at once."""
+
+    async def test_a_widget_that_appears_on_a_parked_tab_gets_its_own_grace(
+        self, monitor, parked, monkeypatch
+    ):
+        monkeypatch.setattr(captcha_clicker, "PARK_AFTER", 0.4, raising=False)
+        monkeypatch.setattr(captcha_clicker, "PARK_POLL", 5.0, raising=False)
+        old = frame(frame_id="F-old", y=5000, in_process=True)
+        tab = CaptchaTab(old)
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(1.0)  # past its grace: parked
+        mark = trees(tab)
+        await asyncio.sleep(0.3)
+        assert trees(tab) == mark, "the tab was meant to be parked"
+        new = frame(frame_id="F-new", y=5000, in_process=True)
+        tab.frames.append(new)
+        tab._deliver(frame_navigated(TURNSTILE_SRC))
+        await until(lambda: trees(tab) >= mark + 2)
+        new["y"] = 200  # laid out into place inside its grace
+        await until(lambda: presses(tab), seconds=1.0)
+
+    def test_the_shipped_grace_is_kept(self, monkeypatch):
+        """A fake clock and the shipped ``PARK_AFTER``: a pending widget keeps its tab
+        hot for that long, then parks it (``PARK_AFTER = 0`` would pass none of the
+        other nodes, which patch it)."""
+        now = [1000.0]
+        monkeypatch.setattr(captcha_watch.time, "monotonic", lambda: now[0])
+        grace = captcha_clicker.PARK_AFTER
+        assert 2.0 <= grace <= 10.0
+        watch = captcha_watch.TabWatch()
+        watch.settle(hot=False, pending={"f"}, park=1.0, grace=grace)
+        assert watch.hot is True
+        now[0] += grace - 0.1
+        watch.settle(hot=False, pending={"f"}, park=1.0, grace=grace)
+        assert watch.hot is True
+        now[0] += 0.2
+        watch.settle(hot=False, pending={"f"}, park=1.0, grace=grace)
+        assert (watch.hot, watch.recheck_at) == (False, now[0] + 1.0)
+        now[0] += 5.0  # a frame that is new starts its own
+        watch.settle(hot=False, pending={"f", "g"}, park=1.0, grace=grace)
+        assert watch.hot is True
+
+    async def test_the_monitor_hands_the_shipped_grace_to_the_watch(
+        self, monitor, monkeypatch
+    ):
+        monkeypatch.setattr(captcha_clicker, "IDLE_POLL", 600.0, raising=False)
+        monkeypatch.setattr(captcha_clicker, "COLD_TICK", 0.01, raising=False)
+        monkeypatch.setattr(captcha_clicker, "PARK_POLL", 5.0, raising=False)
+        tab = CaptchaTab(frame(y=5000))
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(0.6)  # shipped PARK_AFTER (3 s): still hot, every sweep
+        assert trees(tab) >= 20, f"{trees(tab)} scans in 0.6 s inside the grace"
+
+
+PARK_SHAPES = [
+    pytest.param({"y": 5000}, id="off-screen"),
+    pytest.param({"box_error": "Could not compute box model"}, id="no-box"),
+    pytest.param({"width": 0, "height": 0}, id="zero-size"),
+]
+
+
+class TestAParkedLookIsABoxNotAScan:
+    """Round 2, N4. A look at a parked tab asks only where its widgets are now
+    (``Page.getLayoutMetrics`` and a box each), not for the frame tree, the target
+    list and ``SOLVED_JS`` run in the page's main world; the safety poll still
+    runs those, so a widget solved off screen is found within ``IDLE_POLL``."""
+
+    @pytest.mark.parametrize("shape", PARK_SHAPES)
+    async def test_it_sends_no_scan(self, monitor, parked, shape):
+        tab = CaptchaTab(frame(**shape))
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(0.5)  # past the grace
+        before = collections.Counter(tab.methods())
+        await asyncio.sleep(1.0)
+        gained = collections.Counter(tab.methods()) - before
+        assert gained["Page.getLayoutMetrics"] >= 2, dict(gained)
+        for scan_only in (
+            "Page.getFrameTree",
+            "Target.getTargets",
+            "DOM.resolveNode",
+            "Runtime.callFunctionOn",
+            "Runtime.releaseObjectGroup",
+        ):
+            assert gained[scan_only] == 0, dict(gained)
+
+    async def test_the_poll_still_asks_whether_it_is_solved(
+        self, monitor, parked, monkeypatch
+    ):
+        monkeypatch.setattr(captcha_clicker, "IDLE_POLL", 0.3, raising=False)
+        tab = CaptchaTab(frame(y=5000))
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(0.5)
+        tab.frames[0]["solved"] = True
+        await asyncio.sleep(0.8)  # a poll has read it: solved, so cold
+        mark = len(tab.methods())
+        await asyncio.sleep(0.15)
+        assert tab.methods()[mark:].count("Page.getLayoutMetrics") == 0
+
+    async def test_a_widget_solved_off_screen_and_then_scrolled_in_is_not_clicked(
+        self, monitor, parked
+    ):
+        tab = CaptchaTab(frame(y=5000))
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(0.5)
+        tab.frames[0].update(y=200, solved=True)  # the look sees a box on screen...
+        await asyncio.sleep(0.8)
+        assert presses(tab) == []  # ...and a full scan, which reads the token
+
+    async def test_one_that_comes_into_view_is_clicked_by_that_look(
+        self, monitor, parked
+    ):
+        tab = CaptchaTab(frame(y=5000))
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(0.5)
+        tab.frames[0]["y"] = 200
+        await until(lambda: presses(tab), seconds=1.0)
 
 
 class TestArmingATabLeaksNoListener:
