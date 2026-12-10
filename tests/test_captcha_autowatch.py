@@ -156,6 +156,18 @@ class TestAutostart:
         assert monitor._monitors["i1"] is first
         assert monitor.status("i1")["interval"] == 2.0
 
+    async def test_a_start_that_raises_is_logged_not_raised(
+        self, monitor, autostart_on, monkeypatch
+    ):
+        def refuse(*args, **kwargs):
+            raise RuntimeError("no loop")
+
+        monkeypatch.setattr(monitor, "start", refuse)
+        assert (
+            captcha_autostart.autostart("i1", manager_with(CaptchaTab()), monitor)
+            is False
+        )
+
     def test_the_section_name_is_the_one_the_tools_register_under(self):
         from stealth_chrome_devtools_mcp.embedded.tool_sections import captcha
 
@@ -242,13 +254,158 @@ class TestASpawnIsWatched:
                 await BrowserManager().spawn_browser(BrowserOptions(), instance_id=IID)
         assert captcha_clicker.monitor.status(IID)["active"] is False
 
-    async def test_close_instance_forgets_it(self, launched, autostart_on):
+    async def test_a_failing_start_does_not_fail_the_spawn(
+        self, launched, autostart_on, monkeypatch
+    ):
+        """The watcher is a convenience: whatever its start does, a browser that
+        launched is handed back."""
+
+        def refuse(self, *args, **kwargs):
+            raise RuntimeError("no loop")
+
+        monkeypatch.setattr(CaptchaMonitor, "start", refuse)
         manager = BrowserManager()
         await asyncio.wait_for(
             manager.spawn_browser(BrowserOptions(), instance_id=IID), SPAWN_BOUND
         )
-        captcha_clicker.monitor.cleanup(IID)  # what close_instance does
+        assert IID in manager._instances
+
+
+@pytest.fixture
+def closable(monkeypatch):
+    """What ``close_instance`` needs a real Chrome for, answered by doubles; the
+    order of its phases is recorded in ``steps``."""
+    steps: list[tuple[str, bool]] = []
+
+    async def graceful(instance_id, browser):
+        steps.append(("graceful_close", captcha_clicker.monitor.status(IID)["active"]))
+
+    async def nothing(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(process_exit, "graceful_close", graceful)
+    monkeypatch.setattr(process_exit, "settle", nothing)
+    monkeypatch.setattr(login_persistence, "settle_session_restore", nothing)
+    monkeypatch.setattr(BrowserManager, "_end_browser", nothing)
+    return steps
+
+
+class TestClosingAnInstanceStopsItsWatcher:
+    async def test_close_instance_forgets_it(self, launched, autostart_on, closable):
+        manager = BrowserManager()
+        await asyncio.wait_for(
+            manager.spawn_browser(BrowserOptions(), instance_id=IID), SPAWN_BOUND
+        )
+        assert captcha_clicker.monitor.status(IID)["active"] is True
+        assert await manager.close_instance(IID) is True
         assert captcha_clicker.monitor.status(IID)["active"] is False
+
+    async def test_it_is_stopped_before_the_browser_is_closed(
+        self, launched, autostart_on, closable
+    ):
+        """A scan in flight sends through its tab, and a tab whose socket is gone
+        RECONNECTS: a watcher that outlives the close talks to a dying Chrome."""
+        manager = BrowserManager()
+        await asyncio.wait_for(
+            manager.spawn_browser(BrowserOptions(), instance_id=IID), SPAWN_BOUND
+        )
+        await manager.close_instance(IID)
+        assert closable == [("graceful_close", False)]
+
+
+class TestTheWatcherReadsWithoutSideEffect:
+    async def test_a_liveness_miss_during_a_sweep_discards_nothing(
+        self, launched, autostart_on, monkeypatch
+    ):
+        """``get_instance`` probes the process and DISCARDS the instance on a miss
+        (for a re-attached browser a pid read that fails once is a miss): the
+        watcher sweeps several times a second and must not be the thing that
+        decides a browser is dead."""
+        monkeypatch.setattr(captcha_clicker, "COLD_TICK", 0.01)
+        manager = BrowserManager()
+        await asyncio.wait_for(
+            manager.spawn_browser(BrowserOptions(), instance_id=IID), SPAWN_BOUND
+        )
+        sweeps = []
+        real = captcha_clicker.monitor._scan_tabs
+
+        async def counted(*args):
+            sweeps.append(1)
+            return await real(*args)
+
+        monkeypatch.setattr(captcha_clicker.monitor, "_scan_tabs", counted)
+        captcha_clicker.monitor.start(IID, manager, 0.01)
+        monkeypatch.setattr(process_exit, "browser_is_alive", lambda _browser: False)
+        for _ in range(200):
+            if len(sweeps) >= 3:
+                break
+            await asyncio.sleep(0.01)
+        assert len(sweeps) >= 3
+        assert IID in manager._instances
+        assert captcha_clicker.monitor.status(IID)["active"] is True
+
+    async def test_an_instance_that_is_gone_still_ends_the_loop(
+        self, launched, autostart_on, monkeypatch
+    ):
+        monkeypatch.setattr(captcha_clicker, "COLD_TICK", 0.01)
+        manager = BrowserManager()
+        await asyncio.wait_for(
+            manager.spawn_browser(BrowserOptions(), instance_id=IID), SPAWN_BOUND
+        )
+        captcha_clicker.monitor.start(IID, manager, 0.01)
+        manager._instances.pop(IID)
+        for _ in range(200):
+            if not captcha_clicker.monitor.status(IID)["active"]:
+                break
+            await asyncio.sleep(0.01)
+        assert captcha_clicker.monitor.status(IID)["active"] is False
+
+
+class TestDisableStaysOffForTheProfile:
+    """``disable_captcha_auto_click`` outlives the browser's process within this
+    backend: a health relaunch closes the instance and spawns it again under the
+    same id and profile, and that is the same browser to whoever disabled it."""
+
+    @pytest.fixture
+    def wired(self, launched, autostart_on, closable, patched_server, tmp_path):
+        manager = BrowserManager()
+        server = patched_server(browser_manager=manager)
+        options = BrowserOptions(auto_clone=False, user_data_dir=str(tmp_path))
+        yield manager, server, options
+
+    async def _spawn(self, manager, options):
+        await asyncio.wait_for(
+            manager.spawn_browser(options, instance_id=IID), SPAWN_BOUND
+        )
+
+    async def test_a_relaunch_under_the_same_id_stays_unwatched(self, wired, call_tool):
+        manager, server, options = wired
+        await self._spawn(manager, options)
+        await call_tool(server, "disable_captcha_auto_click", instance_id=IID)
+        await manager.close_instance(IID)  # what the health relaunch does
+        await self._spawn(manager, options)
+        assert captcha_clicker.monitor.status(IID)["active"] is False
+
+    async def test_enable_turns_it_back_on_for_the_next_relaunch_too(
+        self, wired, call_tool
+    ):
+        manager, server, options = wired
+        await self._spawn(manager, options)
+        await call_tool(server, "disable_captcha_auto_click", instance_id=IID)
+        await call_tool(server, "enable_captcha_auto_click", instance_id=IID)
+        await manager.close_instance(IID)
+        await self._spawn(manager, options)
+        assert captcha_clicker.monitor.status(IID)["active"] is True
+
+    async def test_another_profile_is_unaffected(self, wired, call_tool, tmp_path):
+        manager, server, options = wired
+        await self._spawn(manager, options)
+        await call_tool(server, "disable_captcha_auto_click", instance_id=IID)
+        other = options.model_copy(update={"user_data_dir": str(tmp_path / "other")})
+        await asyncio.wait_for(
+            manager.spawn_browser(other, instance_id="another"), SPAWN_BOUND
+        )
+        assert captcha_clicker.monitor.status("another")["active"] is True
 
 
 def _adoptable(instance_id="i-kept"):

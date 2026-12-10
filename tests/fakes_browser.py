@@ -216,7 +216,9 @@ class FakeBrowserManager:
         ``new_tab`` opens is one (F-962). Recorded; there is nothing to arm."""
         self.armed_tabs.append((instance_id, tab))
 
-    async def get_instance(self, instance_id: str) -> dict[str, Any] | None:
+    async def get_instance(
+        self, instance_id: str, probe: bool = True
+    ) -> dict[str, Any] | None:
         """The instance ENTRY, shaped like the real manager's (F-898).
 
         Only the keys a reader of the entry actually needs are offered, and
