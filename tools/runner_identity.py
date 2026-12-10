@@ -91,7 +91,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runner-name", default="")
     parser.add_argument("--expect-os", default="")
     parser.add_argument("--expect-arch", default="")
-    parser.add_argument("--python", default=platform.python_version())
+    parser.add_argument(
+        "--python",
+        default="",
+        help="the cell's declared Python (major.minor); the RUNNING one must match",
+    )
     parser.add_argument(
         "--out",
         type=Path,
@@ -100,13 +104,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    running = "{}.{}".format(*sys.version_info[:2])
     identity = build_identity(
         runner_os=args.runner_os,
         runner_arch=args.runner_arch,
         runner_name=args.runner_name,
-        python_version=args.python,
+        # What runs this probe is what `uv run` gives pytest in the same cell; the
+        # declared version is a claim to check, never the value to record. In the
+        # declared form (major.minor), which the ledger compares exactly.
+        python_version=running if args.python else platform.python_version(),
     )
     problems = evaluate(identity, args.expect_os, args.expect_arch)
+    if args.python and running != args.python:
+        problems.append(f"python {running} != declared cell {args.python}")
     identity["contract_ok"] = "true" if not problems else "false"
 
     text = json.dumps(identity, indent=2, sort_keys=True)

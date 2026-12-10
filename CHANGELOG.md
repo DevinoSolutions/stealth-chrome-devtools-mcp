@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### A gate cell's identity record says which Python and which Chrome ran, not which were asked for (CI only)
+
+- **Defect** (Codex review). `tools/runner_identity.py --python X` wrote `X` as the cell's Python. `uv python install X` makes X available without selecting it for the project, so a cell could run pytest on another interpreter while its record, and the ledger that compares it with the declared cell, said X. And `tools/resolve_chrome.py` took the Windows Chrome version from the `Application/<version>` directories sorted as text, so `140.0.9.0` beat `140.0.10.0` whenever an update left both.
+- **Changed.** `runner_identity` records the RUNNING interpreter (major.minor when a version is declared, the form the ledger compares exactly; the full version otherwise) and fails the cell when it is not the declared one. It runs under `uv run`, as pytest does in the same cell. `resolve_chrome` picks the highest version directory by number, and ignores names that are not all-number versions.
+- **CI-only proof:** if a cell today runs pytest on a Python other than its label, that cell now goes red, which is the defect showing, not a new one.
+- **Pinned** in `tests/test_identity_evidence.py`.
+
 ### The pre-push hook stops a stalled test at 600 s, as CI does (contributors only)
 
 - **Defect.** `.husky/pre-push` ran plain `pytest -m "not integration"`, while the gate's unit cells pass `--timeout=600 -o faulthandler_timeout=630`. A test that stalls mid-run (the 21-minute pre-push hang `tests/conftest.py` records for `sse_starlette`'s sticky shutdown flag) held the push with no test named.
