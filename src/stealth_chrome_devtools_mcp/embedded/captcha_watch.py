@@ -268,7 +268,10 @@ class SweepTargets:
         try:
             async with asyncio.timeout(self.SHARE_WAIT):
                 return await asyncio.shield(self._asked)
-        except Exception:  # noqa: BLE001  PERMANENT(the shared answer is an optimisation: whatever kept it, this tab asks for itself)
+        except Exception as err:  # noqa: BLE001  PERMANENT(the shared answer is an optimisation: whatever kept it, this tab asks for itself)
+            debug_logger.log_debug(
+                "captcha_watch", "targets", f"asking for itself: {type(err).__name__}"
+            )
             return await self._fetch(tab)
 
 
