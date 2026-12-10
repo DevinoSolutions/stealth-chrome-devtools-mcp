@@ -11,11 +11,14 @@ that changes:
   measure yet). Scanned every sweep, as ever: its click timers and the dropped-click
   check run on it.
 * **parked**: for ``PARK_AFTER`` the last scans saw a widget that cannot be clicked
-  YET (off screen; or a frame with no box: ``display: none``, zero size) and none
-  that can (until then the tab is hot: a widget just appeared is still being laid
-  out). Looked at again every ``PARK_POLL`` and on an event, not every sweep:
-  scrolling raises no CDP event, so a poll is all there is, and a page that never
-  scrolls to its widget (an invisible Turnstile) must not cost a sweep forever.
+  YET (off screen; a frame with no box: ``display: none``, zero size; covered by a
+  banner; or one the page keeps moving from under the cursor) and none that can
+  (until then the tab is hot: a widget just appeared is still being laid out; the
+  grace is counted from the NEWEST such widget). Looked at again every ``PARK_POLL``
+  and on an event, not every sweep: scrolling raises no CDP event, so a poll is all
+  there is. The look is a ``Known`` one (``Page.getLayoutMetrics`` and a box per
+  frame) unless a widget is blocked; the safety poll is the full scan, and the one
+  that asks whether a widget is solved.
 * **cold**: anything else. Not scanned until Chrome says a provider frame arrived
   (below), a tab it has not met shows up, or the safety poll comes round.
 
@@ -51,6 +54,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Collection, Sequence
 
     from nodriver import Browser, Tab
+
+    from stealth_chrome_devtools_mcp.embedded.captcha_geometry import ScanResult
 
 #: A tab whose arming failed is tried again after this long, not on every sweep.
 REARM_AFTER = 10.0
@@ -99,6 +104,16 @@ def forget_gone(
             del widgets[(tab_key, frame_id)]
 
 
+@dataclass(frozen=True)
+class Known:
+    """What a look at a parked tab takes from the scan that parked it, instead of
+    asking Chrome again: the ``(kind, frame_id, url)`` of the frames still waiting
+    (all unsolved, or they would not be) and whether any is out of process."""
+
+    frames: tuple[tuple[str, str, str], ...]
+    out_of_process: bool
+
+
 @dataclass(eq=False)
 class TabWatch:
     """How one tab is watched."""
@@ -120,9 +135,11 @@ class TabWatch:
     #: again; 0.0 when it is neither.
     recheck_at: float = 0.0
     failures: int = 0
-    #: ``time.monotonic()`` since when something on this tab has been waiting to
-    #: become clickable (0.0: nothing is).
-    waiting_since: float = 0.0
+    #: Per frame id still waiting to become clickable: ``time.monotonic()`` it first
+    #: was seen waiting.
+    waiting: dict[str, float] = field(default_factory=dict)
+    #: Set while the tab is parked with nothing blocked (``look``).
+    known: Known | None = None
 
     def armed(self, tab: Tab) -> bool:
         """Whether *tab*'s events reach this watch: the listener is on THIS tab object,
@@ -145,19 +162,70 @@ class TabWatch:
             or (self.recheck_at > 0.0 and time.monotonic() >= self.recheck_at)
         )
 
-    def settle(self, *, hot: bool, pending: bool, park: float, grace: float) -> None:
+    def settle(
+        self,
+        *,
+        hot: bool,
+        pending: Collection[str],
+        park: float,
+        grace: float,
+        known: Known | None = None,
+    ) -> None:
         """What a scan that succeeded leaves: *hot* when something can be clicked
-        now; *pending* when something cannot yet (off screen, no box). Pending is
-        hot too for the first *grace* seconds of waiting, then parked: looked at
-        again in *park*. Neither: cold."""
+        now; *pending* the frames that cannot yet (off screen, no box, covered). They
+        are hot too until the NEWEST has waited *grace* seconds (a widget that has
+        just appeared is still being laid out), then the tab is parked: looked at
+        again in *park*, by a look at *known* when given. Neither: cold."""
         now = time.monotonic()
         self.failures = 0
-        if not pending:
-            self.waiting_since = 0.0
-        elif not self.waiting_since:
-            self.waiting_since = now
-        self.hot = hot or (pending and now - self.waiting_since < grace)
-        self.recheck_at = now + park if pending and not self.hot else 0.0
+        self.waiting = {frame: self.waiting.get(frame, now) for frame in pending}
+        newest = max(self.waiting.values(), default=now)
+        self.hot = hot or (bool(self.waiting) and now - newest < grace)
+        parked = bool(self.waiting) and not self.hot
+        self.recheck_at = now + park if parked else 0.0
+        self.known = known if parked else None
+
+    def after_scan(
+        self,
+        result: ScanResult,
+        *,
+        exhausted: Collection[str],
+        blocked: Collection[str],
+        park: float,
+        grace: float,
+    ) -> None:
+        """``settle`` for what *result* saw. Hot: a puzzle, or an unsolved widget on
+        screen that is not *blocked* (covered, or held after the page kept moving)
+        and has attempts left (not in *exhausted*). Pending: any other unsolved
+        one with attempts left, or a frame that could not be measured."""
+        self.out_of_process = result.out_of_process
+        waiting = {
+            hit.frame_id: hit
+            for hit in result.hits
+            if not hit.already_checked and hit.frame_id not in exhausted
+        }
+        pending = {*waiting, *result.unmeasured}
+        self.settle(
+            hot=result.challenge_showing
+            or any(h.on_screen() and f not in blocked for f, h in waiting.items()),
+            pending=pending,
+            park=park,
+            grace=grace,
+            # a blocked widget is looked at by a full scan: it needs the aim
+            known=None
+            if blocked
+            else Known(
+                tuple(f for f in result.frames if f[1] in pending),
+                result.out_of_process,
+            ),
+        )
+
+    def look(self, *, full: bool) -> Known | None:
+        """What the next scan may take as known: a look at a parked tab, unless a
+        poll or a new tab (*full*) or Chrome's hint asks for the whole scan."""
+        if full or self.hint or self.listener is None:
+            return None
+        return self.known
 
     def retry_later(self, wait: float) -> None:
         """A scan of this tab failed (mid-navigation, typically): look again in
