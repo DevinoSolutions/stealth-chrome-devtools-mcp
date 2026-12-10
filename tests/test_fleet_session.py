@@ -883,7 +883,7 @@ class TestARotationGuardForNamedSessionsSeededLive:
 
         armed: list = []
 
-        async def fake_arm(browser, *args):
+        async def fake_arm(browser, *args, **_kw):
             armed.append(browser)
 
         monkeypatch.setattr(google_rotation_guard, "arm", fake_arm)

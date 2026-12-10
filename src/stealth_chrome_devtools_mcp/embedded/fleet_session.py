@@ -377,10 +377,16 @@ def guards_rotation(selection: dict[str, object]) -> bool:
 async def rearm_rotation_guard(browser: object, user_data_dir: str, role: str) -> None:
     """Re-arm the F-939 guard on a RE-ATTACHED named session whose marker says
     its jar came from a live hand-off: the restart dropped the guard with the
-    process that held it. The ONE rule is :func:`guards_rotation`'s."""
+    process that held it. The ONE rule is :func:`guards_rotation`'s.
+
+    ONE open attempt, not the spawn's ``OPEN_ATTEMPTS`` (T-26229): this runs inside
+    ``browser_reattach.ATTACH_BUDGET_SECONDS`` (15 s, shared with the attach), and a
+    timeout of that budget is read as "this browser cannot be reached", which reaps a
+    live named session or refuses its spawn. A late handshake leaves it unguarded
+    with the one warning, as it always did."""
     selection = {"profile_role": role, "user_data_dir": user_data_dir}
     if guards_rotation(selection) and google_rotation_guard.enabled():
-        await google_rotation_guard.arm(browser)  # type: ignore[arg-type]
+        await google_rotation_guard.arm(browser, attempts=1)  # type: ignore[arg-type]
 
 
 def record_live_seed(
