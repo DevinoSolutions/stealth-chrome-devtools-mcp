@@ -16,6 +16,7 @@ from nodriver import Browser, Tab
 
 from stealth_chrome_devtools_mcp.embedded import (
     browser_connect,
+    captcha_autostart,
     chrome_log,
     clone_protection,
     desktop_launch,
@@ -713,6 +714,7 @@ class BrowserManager:
                 instance_id, instance.model_dump(mode="json")
             )
             login_persistence.start_session_restore(browser, options)  # T-9479
+            captcha_autostart.autostart(instance_id, self)  # T-26615
 
         except asyncio.CancelledError:
             await self._teardown_failed_spawn(

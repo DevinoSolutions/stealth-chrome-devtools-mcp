@@ -144,6 +144,10 @@ class CaptchaTab(FakeTab):
         #: Seconds each method takes to answer; ``sent_at``: when each arrived.
         self.delays: dict[str, float] = {}
         self.sent_at: list[tuple[str, float]] = []
+        #: The tabs of this browser: ``Target.getTargets`` lists the targets of
+        #: the WHOLE browser, so each answers with every tab's out-of-process
+        #: frames, each under its own tab's main frame. ``manager_with`` fills it.
+        self.peers: list[CaptchaTab] = [self]
 
     def methods(self):
         return [f["method"] for f in self.cdp_frames]
@@ -199,7 +203,8 @@ class CaptchaTab(FakeTab):
                     "browserContextId": "C",
                     "parentFrameId": f["parent"],
                 }
-                for f in self.frames
+                for peer in self.peers
+                for f in peer.frames
                 if not f["in_process"]
             )
             return {"targetInfos": infos}
@@ -368,9 +373,17 @@ def _quick(monkeypatch):
     for kind in FIRST_CLICK_AGE:
         monkeypatch.setitem(FIRST_CLICK_AGE, kind, 0.0)
         monkeypatch.setitem(RETRY_AFTER, kind, 60.0)
+    # The safety poll that scans a tab nothing has happened on (T-26615) comes at
+    # the test's own pace: these nodes count scans of tabs that hold no widget
+    # (``scans(tab, 5)``). The cost of the quiet is
+    # ``tests/test_captcha_idle_watch.py``'s, at the real constants.
+    monkeypatch.setattr(captcha_clicker, "IDLE_POLL", 0.02)
+    monkeypatch.setattr(captcha_clicker, "COLD_TICK", 0.01)
 
 
 def manager_with(*tabs, instance_id="i1"):
+    for tab in tabs:
+        tab.peers = list(tabs)
     return FakeBrowserManager(
         instances=[fake_instance(instance_id)],
         tabs={instance_id: tabs[0]},

@@ -123,6 +123,13 @@ class Settings(BaseSettings):
     # the F-914 refusal for a master this backend does not drive.
     no_live_master_seed: bool = False
 
+    # Every browser this backend drives is watched for a captcha checkbox from the
+    # moment it is usable, and the checkbox is clicked (T-26615,
+    # ``embedded/captcha_clicker.py``). True opts out: nothing is started on a spawn
+    # or a re-attach; ``enable_captcha_auto_click`` still turns it on for one
+    # instance, and ``--disable-captcha`` removes the tools and the watcher alike.
+    no_captcha_auto_click: bool = False
+
     # The session every NEW clone and every NEW named session is copied from,
     # instead of the master-snapshot (F-952). Empty keeps the snapshot. Name a
     # session that exists (the shared "fleet" one); its LIVE cookies are handed

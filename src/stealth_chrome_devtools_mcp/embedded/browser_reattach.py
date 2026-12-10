@@ -59,6 +59,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     browser_claim,
     browser_cmdline,
     browser_pid_registry,
+    captcha_autostart,
     cdp_attach,
     cdp_endpoint,
     desktop_launch,
@@ -951,6 +952,7 @@ async def _attach_one(
         instance.update_activity()
         in_memory_storage.store_instance(instance_id, instance.model_dump(mode="json"))
         login_persistence.start_session_restore(browser, options)  # T-9479
+        captcha_autostart.autostart(instance_id, manager)  # T-26615
     except BaseException:
         if browser is not None:
             await cdp_attach.close(browser)
