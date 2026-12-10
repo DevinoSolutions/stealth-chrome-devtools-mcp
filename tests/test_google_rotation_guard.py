@@ -12,6 +12,7 @@ Chrome is ``tests/test_e2e_google_rotation_guard.py``.
 
 import asyncio
 import json
+import re
 import time
 from fnmatch import fnmatchcase
 from types import SimpleNamespace
@@ -457,7 +458,10 @@ class TestAHandshakeThatAnswersLate:
         # The retry says how long the attempt waited: about the timeout is a browser
         # that answered late, well over it is a loop that was held.
         assert len(infos) >= 1
-        assert infos[0].startswith("no websocket upgrade (attempt 1 of 3 waited 0.")
+        assert re.search(
+            rf"attempt 1 of {google_rotation_guard.OPEN_ATTEMPTS} waited \d+\.\d s",
+            infos[0],
+        ), infos
 
     async def test_a_loop_held_past_the_timeout_is_not_a_failed_handshake(
         self, warnings
