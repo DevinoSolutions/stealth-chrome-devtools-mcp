@@ -27,6 +27,22 @@ one is due. ``tests/test_captcha_integration.py`` measures, against each
 provider's real widget, how long after the checkbox became clickable the click
 that counted came, and fails above its ``CLICK_BUDGET_S``.
 
+**Always on, and cheap while nothing is there.** A browser is watched from the
+moment it is usable, with no tool call (``captcha_autostart``, from the two places
+``BrowserManager`` registers an instance; ``no_captcha_auto_click`` opts out), so
+a widget that shows up 30 s or 5 min in, on a route change, in a tab opened later
+or in a popup is clicked like one that was there at load. A watcher that scanned
+every tab every 0.25 s for that would cost 462 CDP sends per idle tab per minute
+(measured), so a tab that shows no widget is left alone and Chrome says when to
+look (``captcha_watch``): ``Page.frameNavigated`` for a provider frame of the
+tab's own process, ``Target.targetCreated`` / ``targetInfoChanged`` for an iframe
+target, and a tab it has not met is found within ``COLD_TICK`` (a local list).
+Those events are only hints, so a missed one costs at most ``IDLE_POLL`` (the
+safety poll scans every tab), and ``Target.getTargets`` (browser-wide) is sent
+once per sweep, not once per tab. A tab that shows an unsolved widget is scanned
+every sweep, so everything below is unchanged. Nothing that wakes a page or
+changes its throttling is sent: ``Page.enable`` once per tab, then reads.
+
 **When it clicks.** Nothing outside a widget's frame says when its checkbox
 starts taking clicks: an iframe target's title stays its URL, and a
 cross-origin frame's ``load`` is not the parent's event. Measured instead
@@ -93,13 +109,25 @@ from urllib.parse import parse_qs, urlsplit
 from nodriver import Browser, Tab, cdp
 from nodriver.core.connection import ProtocolException
 
-from stealth_chrome_devtools_mcp.embedded import page_natives, tab_open
+from stealth_chrome_devtools_mcp.embedded import (
+    captcha_watch,
+    page_natives,
+    tab_open,
+)
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Awaitable, Callable, Generator, Sequence
 
     from stealth_chrome_devtools_mcp.embedded.browser_manager import BrowserManager
+
+    #: Lists the browser's targets for a scan of one tab (``_provider_frames``).
+    TargetLister = Callable[[Tab], Awaitable[Sequence[cdp.target.TargetInfo]]]
+
+#: The tool section the three captcha tools register under, and the one name
+#: ``--disable-captcha`` puts in ``DISABLED_SECTIONS``: a disabled section also
+#: starts no watcher (``captcha_autostart``).
+SECTION = "captcha"
 
 SUPPORTED_TYPES = ("turnstile", "recaptcha-v2", "hcaptcha")
 
@@ -155,6 +183,14 @@ _T = TypeVar("_T")
 MIN_INTERVAL = 0.1
 MAX_INTERVAL = 30.0
 DEFAULT_INTERVAL = 0.25
+
+#: How often a tab nobody has seen a provider frame on is scanned anyway, in case
+#: Chrome's event for one never came (``captcha_watch``): the most a missed event
+#: costs. An interval above it (``enable_captcha_auto_click``) wins.
+IDLE_POLL = 3.0
+#: While every tab is quiet, how often the loop wakes to look for a tab it has not
+#: met (a local list, no CDP), so a tab opened later is found within this long.
+COLD_TICK = 0.5
 
 _RECAPTCHA_HOSTS = frozenset(
     {"www.google.com", "google.com", "www.recaptcha.net", "recaptcha.net"}
@@ -317,6 +353,8 @@ class ScanResult:
     #: Provider frames listed but not measurable this time (hidden, detached):
     #: still there, so the monitor keeps what it knows of them.
     unmeasured: list[str] = field(default_factory=list)
+    #: A provider frame was listed by ``Target.getTargets``, so it is out of process.
+    out_of_process: bool = False
 
     def clickable(self) -> list[CaptchaHit]:
         return [hit for hit in self.hits if not hit.already_checked and hit.on_screen()]
@@ -387,22 +425,42 @@ async def _read_state(tab: Tab, hit: CaptchaHit, widget: _Widget) -> str | None:
     return await checkbox_state(tab, hit.type, widget.session, context)
 
 
-async def _provider_frames(tab: Tab) -> list[tuple[str, str, str]]:
+async def _no_targets(_tab: Tab) -> Sequence[cdp.target.TargetInfo]:
+    """The answer of a scan that has no out-of-process frame to look for: none."""
+    return ()
+
+
+async def _own_targets(tab: Tab) -> Sequence[cdp.target.TargetInfo]:
+    """Every target of the browser, asked for through ``tab``."""
+    return await _send(tab, cdp.target.get_targets())
+
+
+async def _provider_frames(
+    tab: Tab, targets: TargetLister = _own_targets
+) -> tuple[list[tuple[str, str, str]], bool]:
     """``(kind, frame_id, url)`` of every provider frame that is a direct child
-    of ``tab``'s top document."""
+    of ``tab``'s top document, and whether any of them is out of process.
+
+    *targets* lists the browser's targets (browser-wide, and the only place an
+    out-of-process frame shows): a sweep hands every tab ONE shared answer, and a
+    scan that knows of no such frame hands none.
+    """
     tree = await _send(tab, cdp.page.get_frame_tree())
     main = str(tree.frame.id_)
     urls: dict[str, str] = {}
     for child in tree.child_frames or []:
         urls[str(child.frame.id_)] = child.frame.url + (child.frame.url_fragment or "")
-    for info in await _send(tab, cdp.target.get_targets()):
+    out_of_process: set[str] = set()
+    for info in await targets(tab):
         if info.type_ == "iframe" and str(info.parent_frame_id) == main:
             urls[str(info.target_id)] = info.url
-    return [
+            out_of_process.add(str(info.target_id))
+    frames = [
         (kind, frame_id, url)
         for frame_id, url in urls.items()
         if (kind := classify(url)) is not None
     ]
+    return frames, any(frame_id in out_of_process for _, frame_id, _ in frames)
 
 
 async def _solved(tab: Tab, backend_node_id: cdp.dom.BackendNodeId) -> bool:
@@ -426,10 +484,11 @@ async def _solved(tab: Tab, backend_node_id: cdp.dom.BackendNodeId) -> bool:
     return thrown is None and answer.value is True
 
 
-async def scan(tab: Tab) -> ScanResult:
-    """Every provider frame on ``tab``: its checkboxes and whether a puzzle shows."""
-    frames = await _provider_frames(tab)
-    result = ScanResult()
+async def scan(tab: Tab, targets: TargetLister = _own_targets) -> ScanResult:
+    """Every provider frame on ``tab``: its checkboxes and whether a puzzle shows.
+    *targets* is ``_provider_frames``'s."""
+    frames, out_of_process = await _provider_frames(tab, targets)
+    result = ScanResult(out_of_process=out_of_process)
     if not frames:
         return result
     metrics = await _send(tab, cdp.page.get_layout_metrics())
@@ -608,6 +667,8 @@ class CaptchaMonitor:
         self._wake: dict[str, asyncio.Event] = {}
         #: Per instance, per tab key: the scan of that tab still running.
         self._scans: dict[str, dict[str, asyncio.Task[set[str] | None]]] = {}
+        #: Per instance: which tabs are hot or cold, and the listeners that say so.
+        self._watches: dict[str, captcha_watch.InstanceWatch] = {}
 
     def start(
         self,
@@ -631,6 +692,8 @@ class CaptchaMonitor:
         # An Event belongs to the first loop that waits on it: a start() under a
         # new loop (a test, a restarted backend loop) gets a new one.
         self._wake.pop(instance_id, None)
+        if (watch := self._watches.pop(instance_id, None)) is not None:
+            watch.close()
         for running in self._scans.pop(instance_id, {}).values():
             running.cancel()
         if task is None:
@@ -678,19 +741,27 @@ class CaptchaMonitor:
             return None
         return state
 
-    async def _scan_tab(self, instance_id: str, tab: Tab) -> set[str] | None:
+    async def _scan_tab(
+        self, instance_id: str, tab: Tab, targets: TargetLister = _own_targets
+    ) -> set[str] | None:
         """Click what ``tab`` shows. Answers the frame ids of the widgets it
-        saw, or None when the tab could not be read or clicked."""
+        saw, or None when the tab could not be read or clicked. *targets* is
+        ``scan``'s."""
         tab_key = _tab_key(tab)
         widgets = self._widgets.setdefault(instance_id, {})
+        watch = self._watch(instance_id)
         try:
-            result = await scan(tab)
+            # Armed BEFORE the scan: a frame that arrives between the two is
+            # either in the scan or an event, never neither.
+            await watch.arm_tab(tab_key, tab, _send)
+            result = await scan(tab, targets)
             now = time.monotonic()
             seen = set(result.unmeasured)
             for hit in result.hits:
                 seen.add(hit.frame_id)
                 widgets.setdefault((tab_key, hit.frame_id), _Widget(first_seen=now))
             if result.challenge_showing:
+                self._settle(watch.tab(tab_key), result, widgets, tab_key)
                 return seen  # the click worked; a second one could hit the puzzle
             for hit in result.clickable():
                 widget = widgets[(tab_key, hit.frame_id)]
@@ -723,6 +794,7 @@ class CaptchaMonitor:
                     "click",
                     f"clicked {hit.type} captcha (attempt {widget.clicks})",
                 )
+            self._settle(watch.tab(tab_key), result, widgets, tab_key)
         except ProtocolException as err:
             if err.code == _SESSION_GONE:
                 # nodriver still lists a tab whose target is closed: it holds
@@ -739,6 +811,40 @@ class CaptchaMonitor:
             return None
         return seen
 
+    @staticmethod
+    def _settle(
+        tab_watch: captcha_watch.TabWatch,
+        result: ScanResult,
+        widgets: dict[tuple[str, str], _Widget],
+        tab_key: str,
+    ) -> None:
+        """Hot while this scan left something to click: an unsolved widget with
+        attempts left, a frame it could not measure, or a puzzle; else cold."""
+        tab_watch.out_of_process = result.out_of_process
+        tab_watch.hot = (
+            result.challenge_showing
+            or bool(result.unmeasured)
+            or any(
+                not hit.already_checked
+                and widgets[(tab_key, hit.frame_id)].clicks < MAX_ATTEMPTS
+                for hit in result.hits
+            )
+        )
+
+    def _watch(self, instance_id: str) -> captcha_watch.InstanceWatch:
+        """The hot/cold book of ``instance_id``, with the loop's wake-up wired in."""
+        watch = self._watches.get(instance_id)
+        if watch is None:
+
+            def wake() -> None:
+                if (event := self._wake.get(instance_id)) is not None:
+                    event.set()
+
+            watch = self._watches[instance_id] = captcha_watch.InstanceWatch(
+                is_provider=lambda url: classify(url) is not None, wake=wake
+            )
+        return watch
+
     async def _scan_tabs(self, instance_id: str, browser: Browser) -> None:
         running = self._scans.setdefault(instance_id, {})
         tabs = {
@@ -749,15 +855,29 @@ class CaptchaMonitor:
         }
         for gone in set(running) - set(tabs):
             running.pop(gone).cancel()
+        watch = self._watch(instance_id)
+        watch.arm_browser(browser)
+        met = set(watch.tabs)  # tabs seen before this sweep: the rest are new
+        watch.forget(tabs)
+        polling = time.monotonic() >= watch.next_poll
+        if polling:
+            interval = self._intervals.get(instance_id, MIN_INTERVAL)
+            watch.next_poll = time.monotonic() + max(IDLE_POLL, interval)
         answered: dict[str, set[str]] = {}
         # Scans that ended since the last sweep come off the books BEFORE new ones
         # start, or their tabs would be skipped for one more sweep.
         self._harvest(running, answered)
+        shared = captcha_watch.SweepTargets(_own_targets)
         started = []
         for key, tab in tabs.items():
             if key in running:
                 continue  # its last scan has not ended yet
-            running[key] = asyncio.create_task(self._scan_tab(instance_id, tab))
+            tab_watch = watch.tab(key)
+            if not (polling or key not in met or tab_watch.wanted()):
+                continue  # cold: Chrome has said nothing, the poll is not due
+            lister = shared.get if polling or tab_watch.wants_listing() else _no_targets
+            tab_watch.hint = tab_watch.listing = False
+            running[key] = asyncio.create_task(self._scan_tab(instance_id, tab, lister))
             started.append(running[key])
         if started:
             # One interval, not SWEEP_WAIT: a scan that has not answered by then
@@ -840,8 +960,13 @@ class CaptchaMonitor:
     def _pause(self, instance_id: str, began: float) -> float:
         """Until the next sweep, which began at *began* (``time.monotonic()``): what
         is left of the interval, or less when a widget is due sooner. The time a
-        sweep spent waiting on a slow scan is part of its interval."""
+        sweep spent waiting on a slow scan is part of its interval. While no tab is
+        hot, hinted or without events the sweep is only a look for a new tab
+        (``COLD_TICK``, a local list), and the safety poll is what it waits for."""
         interval = self._intervals.get(instance_id, MIN_INTERVAL)
+        watch = self._watches.get(instance_id)
+        if watch is not None and not watch.busy():
+            interval = max(interval, min(COLD_TICK, watch.next_poll - began))
         interval = max(0.0, interval - (time.monotonic() - began))
         due = self._next_due.get(instance_id)
         if due is None:

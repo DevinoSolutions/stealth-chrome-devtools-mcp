@@ -1,14 +1,17 @@
 """The ``captcha`` tools. See ``tool_sections/__init__.py`` for the contract.
 
-Switches the background captcha-checkbox clicker on and off for one browser
-instance. The detection and the click live in ``embedded/captcha_clicker.py``;
+Changes the background captcha-checkbox clicker of one browser instance. It is
+ON from the moment a browser is usable (a spawn or a re-attach starts it:
+``captcha_autostart.autostart``), so nothing here has to be called for a captcha to
+be clicked; these tools set its interval, switch it off for an instance and read
+what it did. The detection and the click live in ``embedded/captcha_clicker.py``;
 this module is only the tool surface.
 """
 
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as rt
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError, _require_browser
 
-SECTION = "captcha"
+SECTION = rt.captcha_clicker.SECTION
 
 
 async def enable_captcha_auto_click(
@@ -16,10 +19,15 @@ async def enable_captcha_auto_click(
     interval_seconds: float = rt.captcha_clicker.DEFAULT_INTERVAL,
 ) -> dict[str, object]:
     """
-    Enable automatic captcha clicking for a browser instance.
+    Set the interval of automatic captcha clicking, or switch it back on.
 
-    Starts a background monitor that scans all tabs every `interval_seconds`
-    for Cloudflare Turnstile, Google reCAPTCHA v2, and hCaptcha checkboxes,
+    Every browser is already watched for captchas from the moment it is usable
+    (unless the backend runs with STEALTH_MCP_NO_CAPTCHA_AUTO_CLICK or without
+    the captcha tools), so this is only needed to change the interval or to
+    undo disable_captcha_auto_click. The background monitor looks at all tabs:
+    one that shows a widget every `interval_seconds`, one that does not only
+    when Chrome reports a new frame and every few seconds as a safety net. It
+    finds Cloudflare Turnstile, Google reCAPTCHA v2, and hCaptcha checkboxes
     and clicks them automatically via a trusted coordinate click. Widgets are
     found by their frame's URL through CDP, so one inside a closed shadow root
     is found too. It only clicks the checkbox: it does not solve image puzzles
@@ -57,7 +65,9 @@ async def disable_captcha_auto_click(instance_id: str) -> dict[str, object]:
     """
     Disable automatic captcha clicking for a browser instance.
 
-    The record of clicks already made stays readable through get_captcha_status.
+    It stays off for as long as that browser lives, until
+    enable_captcha_auto_click. The record of clicks already made stays readable
+    through get_captcha_status.
 
     Args:
         instance_id (str): Browser instance ID.
@@ -73,6 +83,8 @@ async def disable_captcha_auto_click(instance_id: str) -> dict[str, object]:
 async def get_captcha_status(instance_id: str) -> dict[str, object]:
     """
     Get captcha auto-click status and recent click history for an instance.
+
+    `active` is true on a browser nobody has disabled it on.
 
     Args:
         instance_id (str): Browser instance ID.
