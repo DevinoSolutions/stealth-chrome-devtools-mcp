@@ -104,8 +104,8 @@ def _late_page(kind: str, delay_s: float) -> bytes:
 
 @pytest.fixture(autouse=True)
 def _watch_every_browser(monkeypatch):
-    """The suite runs with the watcher's opt-out ON (``conftest``); these nodes are
-    about the watcher the product starts by itself."""
+    """These nodes are about the watcher the product starts by itself, at its
+    default: a developer's own opt-out in the environment must not skip it."""
     monkeypatch.delenv("STEALTH_MCP_NO_CAPTCHA_AUTO_CLICK", raising=False)
     monkeypatch.setattr(captcha_clicker, "IDLE_POLL", NO_POLL)
     get_settings.cache_clear()
@@ -242,3 +242,63 @@ async def test_an_idle_tab_costs_next_to_nothing(tmp_path, monkeypatch):
             assert set(counts) <= {"Page.getFrameTree", "Target.getTargets"}, counts
         finally:
             await close(instance_id=iid)
+
+
+#: Cloudflare's documented test key for an INVISIBLE widget (always passes).
+INVISIBLE_PAGE = b"""<!DOCTYPE html><html><body>
+<div class="cf-turnstile" data-sitekey="1x00000000000000000000BB"></div>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async></script>
+</body></html>"""
+#: Measured on headless Chrome 158: this key's iframe is measurable, on screen and
+#: holds a token at once, so it is solved: cold, one poll of 8 sends every 3 s (24 in
+#: ``IDLE_WINDOW_S``), against ~235 for a tab kept hot. NOT one of the review's M1
+#: shapes (the old code was as cheap here); the display:none / zero-size shape needs
+#: a configuration these test keys do not produce, and is pinned in
+#: ``tests/test_captcha_idle_watch.py``. A guard for the real page, not a RED node.
+PARKED_SEND_BUDGET = 60
+
+
+async def test_a_page_holding_an_invisible_turnstile_stays_cheap(
+    tmp_path, monkeypatch, record_property
+):
+    """An invisible Turnstile, for the life of the page, costs one poll per 3 s."""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(INVISIBLE_PAGE)
+
+        def log_message(self, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setattr(captcha_clicker, "IDLE_POLL", 3.0)
+    spawn, close = get_fn("spawn_browser"), get_fn("close_instance")
+    try:
+        async with _counting_sends(monkeypatch) as counts:
+            spawned = await spawn(
+                headless=True, user_data_dir=str(tmp_path / "inv"), **sandbox_kwargs()
+            )
+            iid = spawned["instance_id"]
+            try:
+                await get_fn("navigate")(
+                    instance_id=iid, url=f"http://127.0.0.1:{server.server_port}/"
+                )
+                await asyncio.sleep(captcha_clicker.PARK_AFTER + 3.0)
+                counts.clear()
+                await asyncio.sleep(IDLE_WINDOW_S)
+                total = sum(counts.values())
+                record_property("captcha_invisible_sends_per_10s", total)
+                record_property("captcha_invisible_by_method", str(dict(counts)))
+                assert total <= PARKED_SEND_BUDGET, (
+                    f"{total} CDP sends in {IDLE_WINDOW_S:g} s from a tab holding an "
+                    f"invisible widget: {dict(counts)}"
+                )
+            finally:
+                await close(instance_id=iid)
+    finally:
+        server.shutdown()
+        server.server_close()

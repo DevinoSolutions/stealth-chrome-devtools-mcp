@@ -76,9 +76,8 @@ def monitor():
 
 @pytest.fixture()
 def autostart_on(monkeypatch):
-    """The suite runs with the opt-out ON (``conftest``: a hermetic spawn must not
-    start a monitor that sends CDP to a double); a node about the automatic start
-    turns it back on, which is the product's default."""
+    """The product's default, made explicit: a developer's own environment may set
+    the opt-out, and a node about the automatic start must not depend on it."""
     monkeypatch.delenv("STEALTH_MCP_NO_CAPTCHA_AUTO_CLICK", raising=False)
     get_settings.cache_clear()
     yield
