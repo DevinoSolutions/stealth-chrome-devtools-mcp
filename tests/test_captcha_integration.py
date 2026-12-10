@@ -1,8 +1,9 @@
 """Captcha auto-click against the providers' own test widgets (real Chrome, real network).
 
-Each node serves a page with ONE widget from a local HTTP server, turns the
-monitor on at its DEFAULT interval, navigates, and then holds the monitor to two
-things: it clicked the widget's checkbox, and it did so FAST.
+Each node serves a page with ONE widget from a local HTTP server, spawns a browser
+with NO captcha tool call (the monitor is on from the spawn, at its DEFAULT
+interval: T-26615), navigates, and then holds the monitor to two things: it
+clicked the widget's checkbox, and it did so FAST.
 
 The site keys are the providers' published test keys:
 
@@ -64,6 +65,7 @@ from e2e_helpers import (
     warmup_once,
 )
 from stealth_chrome_devtools_mcp.embedded import captcha_clicker, page_natives
+from stealth_chrome_devtools_mcp.settings import get_settings
 
 pytestmark = integration_pytestmark()
 
@@ -171,6 +173,17 @@ LOST_CLICK_RETRY_S = 1.5
 
 
 @pytest.fixture(autouse=True)
+def _watch_every_browser(monkeypatch):
+    """The suite runs with the watcher's opt-out ON (``conftest``); these nodes are
+    about the watcher the product starts by itself, so it is back to its default."""
+    monkeypatch.delenv("STEALTH_MCP_NO_CAPTCHA_AUTO_CLICK", raising=False)
+    get_settings.cache_clear()
+    yield
+    monkeypatch.undo()
+    get_settings.cache_clear()
+
+
+@pytest.fixture(autouse=True)
 async def _warmup():
     await warmup_once()
     yield
@@ -274,10 +287,10 @@ def timeline(monkeypatch):
     )
     send, frame_world = captcha_clicker._send, page_natives.frame_world
 
-    async def timed_scan(tab):
+    async def timed_scan(tab, *args):
         start = now_ms()
         try:
-            got = await scan(tab)
+            got = await scan(tab, *args)
         except BaseException as err:
             line.note(
                 f"scan raised {type(err).__name__} after {now_ms() - start:.0f} ms"
@@ -328,11 +341,12 @@ async def test_the_monitor_clicks_the_widget_fast(
     tmp_path, pages, kind, record_property, timeline
 ):
     field = WIDGETS[kind][4]
-    enable, status = get_fn("enable_captcha_auto_click"), get_fn("get_captcha_status")
+    status = get_fn("get_captcha_status")
     async with _browser(tmp_path, kind) as iid:
-        assert (await status(instance_id=iid))["active"] is False
-        # The DEFAULT interval is the one under test: no interval_seconds.
-        assert (await enable(instance_id=iid))["enabled"] is True
+        # Nothing enabled it: the spawn did, at the DEFAULT interval under test.
+        started = await status(instance_id=iid)
+        assert started["active"] is True
+        assert started["interval_seconds"] == captcha_clicker.DEFAULT_INTERVAL
         await get_fn("navigate")(instance_id=iid, url=f"{pages}/{kind}")
 
         clicks = await _wait_for_click(iid, kind)
@@ -439,10 +453,9 @@ async def test_the_monitor_clicks_the_widget_fast(
 async def test_a_solved_widget_is_not_clicked_again(tmp_path, pages):
     kind = "recaptcha-v2"
     field = WIDGETS[kind][4]
-    enable, status = get_fn("enable_captcha_auto_click"), get_fn("get_captcha_status")
+    status = get_fn("get_captcha_status")
     async with _browser(tmp_path, kind) as iid:
         await get_fn("navigate")(instance_id=iid, url=f"{pages}/{kind}")
-        await enable(instance_id=iid)
         assert await _wait_for_token(iid, field)
         settled = len((await status(instance_id=iid))["clicks"])
 
@@ -455,11 +468,9 @@ async def test_nothing_is_clicked_once_disabled(tmp_path, pages, kind):
     """No click, no token: which is also what makes the fast node's token mean
     the monitor's click passed the widget (the Turnstile key forces it)."""
     field = WIDGETS[kind][4]
-    enable = get_fn("enable_captcha_auto_click")
     disable = get_fn("disable_captcha_auto_click")
     async with _browser(tmp_path, kind) as iid:
-        await enable(instance_id=iid)
-        await disable(instance_id=iid)
+        await disable(instance_id=iid)  # on from the spawn; off, and it stays off
         await get_fn("navigate")(instance_id=iid, url=f"{pages}/{kind}")
 
         await asyncio.sleep(8.0)
@@ -486,7 +497,6 @@ async def test_a_dropped_click_is_clicked_again_at_once(
     monkeypatch.setattr(captcha_clicker, "press", drop_the_first)
     field = WIDGETS[kind][4]
     async with _browser(tmp_path, kind) as iid:
-        await get_fn("enable_captcha_auto_click")(instance_id=iid)
         await get_fn("navigate")(instance_id=iid, url=f"{pages}/{kind}")
         assert await _wait_for_token(iid, field)
         gap = pressed[1] - pressed[0]
