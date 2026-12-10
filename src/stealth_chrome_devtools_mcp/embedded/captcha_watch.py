@@ -10,11 +10,12 @@ that changes:
 * **hot**: the last scan saw an unsolved widget (or a puzzle, or a frame it could not
   measure yet). Scanned every sweep, as ever: its click timers and the dropped-click
   check run on it.
-* **parked**: the last scan saw a widget that cannot be clicked YET (off screen,
-  or a frame with no box: ``display: none``, zero size) and none that can. Looked at
-  again every ``PARK_POLL`` and on an event, not every sweep: scrolling and layout
-  raise no CDP event, so a poll is all there is, and a page that never scrolls to
-  its widget (or an invisible Turnstile) must not cost a sweep forever.
+* **parked**: for ``PARK_AFTER`` the last scans saw a widget that cannot be clicked
+  YET (off screen; or a frame with no box: ``display: none``, zero size) and none
+  that can (until then the tab is hot: a widget just appeared is still being laid
+  out). Looked at again every ``PARK_POLL`` and on an event, not every sweep:
+  scrolling raises no CDP event, so a poll is all there is, and a page that never
+  scrolls to its widget (an invisible Turnstile) must not cost a sweep forever.
 * **cold**: anything else. Not scanned until Chrome says a provider frame arrived
   (below), a tab it has not met shows up, or the safety poll comes round.
 
@@ -119,6 +120,9 @@ class TabWatch:
     #: again; 0.0 when it is neither.
     recheck_at: float = 0.0
     failures: int = 0
+    #: ``time.monotonic()`` since when something on this tab has been waiting to
+    #: become clickable (0.0: nothing is).
+    waiting_since: float = 0.0
 
     def armed(self, tab: Tab) -> bool:
         """Whether *tab*'s events reach this watch: the listener is on THIS tab object,
@@ -140,6 +144,20 @@ class TabWatch:
             or self.listener is None
             or (self.recheck_at > 0.0 and time.monotonic() >= self.recheck_at)
         )
+
+    def settle(self, *, hot: bool, pending: bool, park: float, grace: float) -> None:
+        """What a scan that succeeded leaves: *hot* when something can be clicked
+        now; *pending* when something cannot yet (off screen, no box). Pending is
+        hot too for the first *grace* seconds of waiting, then parked: looked at
+        again in *park*. Neither: cold."""
+        now = time.monotonic()
+        self.failures = 0
+        if not pending:
+            self.waiting_since = 0.0
+        elif not self.waiting_since:
+            self.waiting_since = now
+        self.hot = hot or (pending and now - self.waiting_since < grace)
+        self.recheck_at = now + park if pending and not self.hot else 0.0
 
     def retry_later(self, wait: float) -> None:
         """A scan of this tab failed (mid-navigation, typically): look again in

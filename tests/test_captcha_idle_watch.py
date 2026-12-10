@@ -271,6 +271,7 @@ def parked(monkeypatch):
     monkeypatch.setattr(captcha_clicker, "IDLE_POLL", 600.0, raising=False)
     monkeypatch.setattr(captcha_clicker, "COLD_TICK", 0.01, raising=False)
     monkeypatch.setattr(captcha_clicker, "PARK_POLL", 0.25, raising=False)
+    monkeypatch.setattr(captcha_clicker, "PARK_AFTER", 0.05, raising=False)
 
 
 def trees(tab):
@@ -311,6 +312,20 @@ class TestAWidgetThatCannotBeClickedYetDoesNotKeepTheTabHot:
         monitor.start("i1", manager_with(tab))
         await asyncio.sleep(self.SECONDS)
         assert 2 <= trees(tab) <= 8, f"{trees(tab)} scans in {self.SECONDS} s"
+
+    async def test_a_widget_that_has_just_appeared_is_not_parked_yet(
+        self, monitor, parked, monkeypatch
+    ):
+        """Measured on real Turnstile: its iframe is seen before its checkbox is on
+        screen, and the click is due about a second later. A poll would add to that
+        (the 1 s load-time budget failed at 1047 ms)."""
+        monkeypatch.setattr(captcha_clicker, "PARK_AFTER", 5.0, raising=False)
+        monkeypatch.setattr(captcha_clicker, "PARK_POLL", 5.0, raising=False)
+        tab = CaptchaTab(frame(y=5000))
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: trees(tab) >= 2)
+        tab.frames[0]["y"] = 200  # laid out into place
+        await until(lambda: presses(tab), seconds=0.5)
 
     async def test_one_that_scrolls_into_view_is_still_clicked(self, monitor, parked):
         tab = CaptchaTab(frame(y=5000))
