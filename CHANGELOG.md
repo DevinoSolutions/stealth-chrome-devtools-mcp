@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### The release gate runs each `transport` test once per cell, not twice (CI only)
+
+- **Defect.** Every `transport`-marked test is also `integration`-marked, so the `integration` job's `-m integration` ran all of them on Linux and Windows after the `transport` job had already run them there. On run 48388043321 (`15fdc476`) that was 618 s of the Windows integration cell's 57 minutes, a cell whose cap is 60, and each duplicate was a second chance for one flake to send the whole 33-job gate round again.
+- **Changed.** `integration` runs `-m "integration and not transport"` on every OS (it already did on macOS, F-773); the `transport` job is the one place those tests run, and it now carries the same `-o faulthandler_timeout=330` as the integration cell so a hang there still prints every thread.
+- **Not changed.** No cell, record, MQ id or tool claim moves: the `transport` job runs on every cell where the integration job ran these tests (Linux and Windows, in the PR tier and the full one), and tool claims already cite only `transport/*` cells.
+- **Pinned** in `tests/test_release_workflows.py::test_a_transport_node_runs_in_one_job_per_cell`; `tests/test_hang_stack_watchdog.py` now counts four commands with a C-level dump.
+
 ### `execute_cdp_command` and `call_javascript_function` accept an explicit null for their optional `params` / `args`
 
 - **Defect.** `params` was annotated `dict[str, Any] = None` and `args` `list[Any] = None`. FastMCP published the `null` default in each tool's input schema, but the annotation allowed no null, so a client that sends the schema's own default for an argument it did not set (the MCP Inspector sends `null` for every untouched field) was refused with "Input should be a valid dictionary" / "a valid list" before the tool ran. Leaving the argument out worked; an explicit `null` did not. Found in review: `spawn_browser`'s `browser_args`, `block_resources` and `extra_headers` have the same defect and are fixed on their own branch (PR #484); these are the other two in the tool surface.

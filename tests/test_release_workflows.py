@@ -527,6 +527,35 @@ def test_the_not_integration_suite_runs_once_per_os_and_python_cell(gate_jobs):
     assert "--cov-fail-under=" in cov and "--cov-report=xml:coverage.xml" in cov
 
 
+def _pytest_step(job: dict) -> str:
+    (script,) = [s for s in _all_run_steps(job) if "pytest" in s]
+    return " ".join(script.split())
+
+
+def test_a_transport_node_runs_in_one_job_per_cell(gate_jobs):
+    """Every `transport` node is also `integration`-marked, so `-m integration`
+    ran each of them a second time on the Linux and Windows integration cells,
+    after the `transport` job had run them there: about 10 of the 57 minutes of
+    the Windows cell, against its 60-minute cap, and a second chance for any
+    flake to send the whole gate round again. `integration` deselects
+    `transport` on every OS; the `transport` job is where those nodes run.
+    """
+    integration = _pytest_step(gate_jobs["integration"])
+    assert '-m "integration and not transport"' in integration, integration
+    assert "${{" not in integration.split(" -m ", 1)[1].split(" -v ", 1)[0]
+    transport = _pytest_step(gate_jobs["transport"])
+    assert "-m transport" in transport, transport
+    # Same hang diagnostics as the integration cell now that these nodes run here only.
+    assert "--timeout=300 -o faulthandler_timeout=330" in transport, transport
+    # Nothing is lost: every cell the transport job skips is one where the
+    # integration job deselected transport before this change too (macOS, F-773).
+    for tier in (release_evidence.PR_TIER, release_evidence.FULL_TIER):
+        plan = release_evidence.plan_matrices(tier)
+        ran = {c["runner_os"] for c in plan["integration"]["include"]}
+        kept = {c["runner_os"] for c in plan["transport"]["include"]}
+        assert ran - kept <= {"macOS"}, (tier, ran, kept)
+
+
 def test_every_emitting_job_uploads_what_it_emitted(gate_jobs):
     for name, job in gate_jobs.items():
         steps = job.get("steps", [])
