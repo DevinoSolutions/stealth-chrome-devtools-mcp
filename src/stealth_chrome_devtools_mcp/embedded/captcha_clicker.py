@@ -185,11 +185,13 @@ IDLE_POLL = 3.0
 #: met (a local list, no CDP), so a tab opened later is found within this long.
 COLD_TICK = 0.5
 #: How often a tab whose only widgets cannot be clicked YET (off screen, or a frame
-#: with no box model: ``display: none``, zero size) is looked at again. Scrolling and
-#: layout raise no CDP event, so nothing but a poll can say the widget came into
-#: view; and it is not every sweep, which would cost 5-6 sends four times a second
-#: for as long as the page lives. An interval above it wins, as for ``IDLE_POLL``.
+#: with no box model) is looked at again once it has waited ``PARK_AFTER``. Scrolling
+#: raises no CDP event, so only a poll can say one came into view; every sweep would
+#: cost 5-6 sends four times a second for as long as the page lives. Before
+#: ``PARK_AFTER`` the tab stays hot: a widget just appeared is laid out within a
+#: second or two (Turnstile's iframe is seen before its checkbox is on screen).
 PARK_POLL = 1.0
+PARK_AFTER = 3.0
 
 _RECAPTCHA_HOSTS = frozenset(
     {"www.google.com", "google.com", "www.recaptcha.net", "recaptcha.net"}
@@ -860,23 +862,21 @@ class CaptchaMonitor:
         park: float,
     ) -> None:
         """Hot while this scan left something to click NOW: a puzzle, or an unsolved
-        widget on screen with attempts left. Parked (looked at again in *park*) while
-        it left one that cannot be clicked yet: off screen, or a frame it could not
-        measure. Else cold."""
+        widget on screen with attempts left. Parked (looked at again in *park*, once
+        it has waited ``PARK_AFTER``) while it left one that cannot be clicked yet:
+        off screen, or a frame it could not measure. Else cold."""
         tab_watch.out_of_process = result.out_of_process
-        tab_watch.failures = 0
         waiting = [
             hit
             for hit in result.hits
             if not hit.already_checked
             and widgets[(tab_key, hit.frame_id)].clicks < MAX_ATTEMPTS
         ]
-        tab_watch.hot = result.challenge_showing or any(
-            hit.on_screen() for hit in waiting
-        )
-        parked = bool(result.unmeasured) or bool(waiting)
-        tab_watch.recheck_at = (
-            time.monotonic() + park if parked and not tab_watch.hot else 0.0
+        tab_watch.settle(
+            hot=result.challenge_showing or any(hit.on_screen() for hit in waiting),
+            pending=bool(result.unmeasured or waiting),
+            park=park,
+            grace=PARK_AFTER,
         )
 
     def _watch(self, instance_id: str) -> captcha_watch.InstanceWatch:
