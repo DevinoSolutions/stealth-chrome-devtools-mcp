@@ -68,12 +68,13 @@ async def disable_captcha_auto_click(instance_id: str) -> dict[str, object]:
     """
     Disable automatic captcha clicking for a browser instance.
 
-    It stays off for that browser's profile until enable_captcha_auto_click,
-    also when the backend relaunches the browser after a crash or a freeze and
-    when the browser is closed and opened again. It does not outlive the
-    backend: after a backend restart a browser that is re-attached is watched
-    again. The record of clicks already made stays readable through
-    get_captcha_status.
+    For a named session (spawn_browser(session=...)) it stays off for that
+    profile until enable_captcha_auto_click, also when the backend relaunches
+    the browser after a crash or a freeze and when the browser is closed and
+    opened again. A disposable clone (an unnamed spawn) is off for that browser
+    only: the next unnamed spawn is watched. Nothing outlives the backend:
+    after a restart a re-attached browser is watched again. The record of
+    clicks already made stays readable through get_captcha_status.
 
     Args:
         instance_id (str): Browser instance ID.
