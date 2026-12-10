@@ -1405,7 +1405,8 @@ class TestAnAdoptedInstanceTellsTheTruth:
         (profile / ".stealth_chrome_devtools_mcp_clone.json").write_text(
             json.dumps({"seeded_via": "cdp-cookies"}), encoding="utf-8"
         )
-        open_timeout = 0.4
+        open_timeout = 1.0
+        budget = 2.0  # one attempt leaves a second of slack on a loaded runner
         monkeypatch.setattr(google_rotation_guard, "enabled", lambda: True)
         monkeypatch.setattr(
             google_rotation_guard, "_OPEN_TIMEOUT_SECONDS", open_timeout
@@ -1416,10 +1417,12 @@ class TestAnAdoptedInstanceTellsTheTruth:
             "log_warning",
             lambda component, method, message, **_kw: warnings.append(message),
         )
-        assert google_rotation_guard.OPEN_ATTEMPTS * open_timeout > 0.9 > open_timeout
+        assert (
+            google_rotation_guard.OPEN_ATTEMPTS * open_timeout > budget > open_timeout
+        )
 
-        async with ScriptedChrome(slow_upgrades=99, upgrade_delay=2.0) as chrome:
-            with patch.object(browser_reattach, "ATTACH_BUDGET_SECONDS", 0.9):
+        async with ScriptedChrome(slow_upgrades=99, upgrade_delay=4.0) as chrome:
+            with patch.object(browser_reattach, "ATTACH_BUDGET_SECONDS", budget):
                 manager, held = await self._adopt(
                     tmp_path,
                     FakeTab(),

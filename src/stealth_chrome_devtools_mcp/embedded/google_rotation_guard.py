@@ -367,8 +367,9 @@ async def arm(
     tries, or None when it could not be started. Never raises: a clone without the
     guard is a clone that may rotate, which is what every clone did before F-939
     and is not a reason to fail a spawn."""
-    guard = RotationGuard(patterns, attempts)
+    guard: RotationGuard | None = None
     try:
+        guard = RotationGuard(patterns, attempts)
         await guard.start(browser.websocket_url)
     except Exception as err:  # noqa: BLE001  PERMANENT(F-939): any failure is a warning, never a failed spawn
         debug_logger.log_warning(
@@ -376,6 +377,7 @@ async def arm(
             "arm",
             f"could not guard the clone against Google cookie rotation: {err!r}",
         )
-        await guard.close()
+        if guard is not None:
+            await guard.close()
         return None
     return guard
