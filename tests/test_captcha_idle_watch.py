@@ -176,7 +176,9 @@ class TestALateWidgetIsFound:
     ):
         tab = CaptchaTab()
         monitor.start("i1", manager_with(tab))
-        await until(lambda: "Page.getFrameTree" in tab.methods())
+        # the first scan, whole: ``Target.getTargets`` is its last command
+        await until(lambda: "Target.getTargets" in tab.methods())
+        await asyncio.sleep(0.05)
         before = len(tab.methods())
         tab._deliver(frame_navigated("https://ads.test/frame.html"))
         await asyncio.sleep(0.2)
@@ -279,6 +281,24 @@ def trees(tab):
     return tab.methods().count("Page.getFrameTree")
 
 
+async def parked_looks(tab, seconds):
+    """Wait out the grace, then count for *seconds* the FULL scans (``Page.getFrameTree``:
+    a parked tab sends none) and the looks (``Page.getLayoutMetrics``) of *tab*.
+
+    Counted after the grace, not from the start: inside it the tab is hot and the
+    monitor's 0.01 s interval is shorter than a Windows py3.11 clock tick (15.6 ms,
+    which asyncio takes as ``clock_resolution``: a sleep shorter than it returns at
+    once), so hundreds of scans in the grace are the test's interval, not the
+    product's (``MIN_INTERVAL`` is 0.1 s)."""
+    await asyncio.sleep(captcha_clicker.PARK_AFTER + 0.3)
+    full, looks = trees(tab), tab.methods().count("Page.getLayoutMetrics")
+    await asyncio.sleep(seconds)
+    return (
+        trees(tab) - full,
+        tab.methods().count("Page.getLayoutMetrics") - looks,
+    )
+
+
 class TestAWidgetThatCannotBeClickedYetDoesNotKeepTheTabHot:
     """Review M1. A tab was hot (scanned every sweep, 5-6 sends each) while any
     widget on it was unsolved with attempts left, or any frame unmeasured: for a
@@ -287,13 +307,14 @@ class TestAWidgetThatCannotBeClickedYetDoesNotKeepTheTabHot:
     clickable keeps the sweep; the others are parked and looked at again every
     ``PARK_POLL`` (scrolling raises no CDP event, so a poll is all there is)."""
 
-    SECONDS = 1.0  # ~100 sweeps at the monitor's 0.01 s, ~4 parked looks
+    SECONDS = 1.0  # ~4 parked looks at PARK_POLL 0.25
 
     async def test_off_screen_unsolved(self, monitor, parked):
         tab = CaptchaTab(frame(y=5000))
         monitor.start("i1", manager_with(tab))
-        await asyncio.sleep(self.SECONDS)
-        assert 2 <= trees(tab) <= 8, f"{trees(tab)} scans in {self.SECONDS} s"
+        full, looks = await parked_looks(tab, self.SECONDS)
+        assert full == 0, f"{full} full scans of a parked tab in {self.SECONDS} s"
+        assert 2 <= looks <= 5, f"{looks} looks in {self.SECONDS} s (PARK_POLL 0.25)"
         assert presses(tab) == []
 
     async def test_solved_and_scrolled_out_of_view(self, monitor, parked):
@@ -311,8 +332,9 @@ class TestAWidgetThatCannotBeClickedYetDoesNotKeepTheTabHot:
             frame(width=0, height=0, box_error="Could not compute box model")
         )
         monitor.start("i1", manager_with(tab))
-        await asyncio.sleep(self.SECONDS)
-        assert 2 <= trees(tab) <= 8, f"{trees(tab)} scans in {self.SECONDS} s"
+        full, looks = await parked_looks(tab, self.SECONDS)
+        assert full == 0, f"{full} full scans of a parked tab in {self.SECONDS} s"
+        assert 2 <= looks <= 5, f"{looks} looks in {self.SECONDS} s (PARK_POLL 0.25)"
 
     async def test_a_widget_that_has_just_appeared_is_not_parked_yet(
         self, monitor, parked, monkeypatch
@@ -352,6 +374,30 @@ class TestAWidgetThatCannotBeClickedYetDoesNotKeepTheTabHot:
         monitor.start("i1", manager_with(tab))
         await until(lambda: presses(tab))
         assert all(190 <= e["y"] < 300 for e in presses(tab))
+
+
+class TestACoarseClockDoesNotSpinTheLoop:
+    """CI: Windows py3.11, whose ``time.monotonic`` ticks every 15.6 ms. A parked or
+    quiet tab must still be waited for, not polled in a tight loop: with the clock
+    stepping 16 ms at a time the pause until the next sweep stays the interval (the
+    real minimum is ``MIN_INTERVAL``, 0.1 s), never zero."""
+
+    def test_the_pause_of_a_parked_tab_is_its_interval_on_a_coarse_clock(
+        self, monkeypatch
+    ):
+        now = [1000.0]
+        monkeypatch.setattr(captcha_clicker.time, "monotonic", lambda: now[0])
+        monitor = CaptchaMonitor(interval=captcha_clicker.MIN_INTERVAL)
+        monitor._intervals["i1"] = captcha_clicker.MIN_INTERVAL
+        watch = monitor._watch("i1")
+        watch.tab("t").recheck_at = now[0] + captcha_clicker.PARK_POLL
+        watch.next_poll = now[0] + captcha_clicker.IDLE_POLL
+        for began in (1000.0, 1000.016, 1000.032, 1000.047):
+            now[0] = began  # a sweep that took no measurable time
+            pause = monitor._pause("i1", began)
+            assert captcha_clicker.MIN_INTERVAL * 0.9 <= pause <= 0.5, pause
+        now[0] = 1000.047 + 0.016  # one tick later: what is left of the interval
+        assert 0 < monitor._pause("i1", 1000.047) < captcha_clicker.MIN_INTERVAL
 
 
 class TestAScanThatFailedIsTriedAgainSoon:
@@ -447,8 +493,10 @@ class TestAWidgetThatCannotBeClickedIsLookedAtNotHammered:
     async def test_a_covered_widget_is_parked(self, monitor, parked):
         tab = CaptchaTab(frame(covered=True))
         monitor.start("i1", manager_with(tab))
-        await asyncio.sleep(1.0)
-        assert 2 <= trees(tab) <= 8, f"{trees(tab)} scans in 1 s"
+        # A covered widget needs the aim, so its look IS a full scan (``Known`` is
+        # for a widget that is only waiting to be in view): one a PARK_POLL.
+        full, _ = await parked_looks(tab, 1.0)
+        assert 2 <= full <= 5, f"{full} scans in 1 s (PARK_POLL 0.25)"
         assert presses(tab) == []
 
     async def test_one_that_is_uncovered_is_clicked_at_the_next_look(
