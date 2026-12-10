@@ -379,6 +379,7 @@ def _quick(monkeypatch):
     # ``tests/test_captcha_idle_watch.py``'s, at the real constants.
     monkeypatch.setattr(captcha_clicker, "IDLE_POLL", 0.02)
     monkeypatch.setattr(captcha_clicker, "COLD_TICK", 0.01)
+    monkeypatch.setattr(captcha_clicker, "PARK_POLL", 0.02, raising=False)
 
 
 def manager_with(*tabs, instance_id="i1"):
@@ -518,7 +519,9 @@ class TestScan:
         result = await scan(tab)
         assert len(result.hits) == 1
         assert result.clickable() == []
-        assert "Runtime.callFunctionOn" not in tab.methods()
+        # Solved or not is asked whatever the position: a solved widget scrolled
+        # out of view that read as unsolved would keep its tab hot (review M1).
+        assert "Runtime.callFunctionOn" in tab.methods()
 
     @pytest.mark.parametrize(
         ("url", "y", "showing"),
@@ -593,7 +596,7 @@ async def click_captcha(tab, hit):
     point = await captcha_clicker.aim(tab, hit)
     if point is None:
         return None
-    await captcha_clicker.press(tab, *point)
+    await captcha_clicker.press(tab, *point, hit)
     return captcha_clicker._entry(hit, *point)
 
 
@@ -601,6 +604,67 @@ async def hit_on(tab):
     """The one widget ``tab`` shows, as a scan places it."""
     (hit,) = (await scan(tab)).hits
     return hit
+
+
+class MovesUnderTheCursor(CaptchaTab):
+    """A page that scrolls (``scroll_by``) or whose widget shifts (``shift_by``) at
+    the moment the mouse moves: what the 50 ms between a move and its press allow."""
+
+    def __init__(self, *frames, scroll_by=(0, 0), shift_by=0, **kwargs):
+        super().__init__(*frames, **kwargs)
+        self.scroll_by, self.shift_by = scroll_by, shift_by
+
+    def _reply(self, method, params):
+        if method == "Input.dispatchMouseEvent" and params["type"] == "mouseMoved":
+            self.scroll = (
+                self.scroll[0] + self.scroll_by[0],
+                self.scroll[1] + self.scroll_by[1],
+            )
+            for f in self.frames:  # a scroll moves the widget up in the viewport
+                f["x"] -= self.scroll_by[0]
+                f["y"] += self.shift_by - self.scroll_by[1]
+            self.scroll_by, self.shift_by = (0, 0), 0  # once
+        return super()._reply(method, params)
+
+
+class TestAClickChecksTheTargetAgainBeforePressing:
+    """Review L9. ``aim`` checks that the widget is on top at the point; 50 ms later
+    the button goes down. A scroll or a layout shift in between lands the click on
+    whatever is there now."""
+
+    async def test_a_page_that_scrolled_is_not_clicked(self):
+        tab = MovesUnderTheCursor(frame(), scroll_by=(0, 300))
+        hit = await hit_on(tab)
+        point = await captcha_clicker.aim(tab, hit)
+        with pytest.raises(captcha_clicker.PageMoved):
+            await captcha_clicker.press(tab, *point, hit)
+        assert presses(tab) == []
+
+    async def test_a_widget_that_shifted_is_not_clicked(self):
+        tab = MovesUnderTheCursor(frame(), shift_by=400)
+        hit = await hit_on(tab)
+        point = await captcha_clicker.aim(tab, hit)
+        with pytest.raises(captcha_clicker.PageMoved):
+            await captcha_clicker.press(tab, *point, hit)
+        assert presses(tab) == []
+
+    async def test_a_page_that_stayed_still_is_clicked(self):
+        tab = MovesUnderTheCursor(frame())
+        hit = await hit_on(tab)
+        point = await captcha_clicker.aim(tab, hit)
+        await captcha_clicker.press(tab, *point, hit)
+        assert len(presses(tab)) == len(released(tab)) == 1
+
+    async def test_the_monitor_does_not_count_a_press_that_never_happened(
+        self, monitor
+    ):
+        tab = MovesUnderTheCursor(frame(), shift_by=400)
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: tab.methods().count("Page.getLayoutMetrics") >= 3)
+        assert monitor.status("i1")["clicks"] == []
+        tab.frames[0]["y"] = 200  # back where it was: the next sweep clicks it
+        await until(lambda: monitor.status("i1")["clicks"])
+        assert monitor.status("i1")["clicks"][0]["attempt"] == 1
 
 
 class TestClick:
@@ -664,12 +728,14 @@ class TestClick:
         assert (hit.iframe_y, hit.scroll_y) == (200, 250)
         result = await click_captcha(tab, hit)
         assert result is not None
-        (probe,) = [
+        probes = [
             f["params"]
             for f in tab.cdp_frames
             if f["method"] == "DOM.getNodeForLocation"
         ]
-        assert abs(probe["y"] - (200 + 28 + 250)) <= captcha_clicker.JITTER_PX + 1
+        assert len(probes) == 2  # the aim, and again once the mouse has moved (L9)
+        for probe in probes:
+            assert abs(probe["y"] - (200 + 28 + 250)) <= captcha_clicker.JITTER_PX + 1
         # the mouse events themselves are in viewport coordinates
         assert abs(mouse_events(tab)[0]["y"] - (200 + 28)) <= captcha_clicker.JITTER_PX
 

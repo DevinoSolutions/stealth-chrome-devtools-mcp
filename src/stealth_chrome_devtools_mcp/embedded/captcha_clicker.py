@@ -28,20 +28,13 @@ provider's real widget, how long after the checkbox became clickable the click
 that counted came, and fails above its ``CLICK_BUDGET_S``.
 
 **Always on, and cheap while nothing is there.** A browser is watched from the
-moment it is usable, with no tool call (``captcha_autostart``, from the two places
-``BrowserManager`` registers an instance; ``no_captcha_auto_click`` opts out), so
-a widget that shows up 30 s or 5 min in, on a route change, in a tab opened later
-or in a popup is clicked like one that was there at load. A watcher that scanned
-every tab every 0.25 s for that would cost 462 CDP sends per idle tab per minute
-(measured), so a tab that shows no widget is left alone and Chrome says when to
-look (``captcha_watch``): ``Page.frameNavigated`` for a provider frame of the
-tab's own process, ``Target.targetCreated`` / ``targetInfoChanged`` for an iframe
-target, and a tab it has not met is found within ``COLD_TICK`` (a local list).
-Those events are only hints, so a missed one costs at most ``IDLE_POLL`` (the
-safety poll scans every tab), and ``Target.getTargets`` (browser-wide) is sent
-once per sweep, not once per tab. A tab that shows an unsolved widget is scanned
-every sweep, so everything below is unchanged. Nothing that wakes a page or
-changes its throttling is sent: ``Page.enable`` once per tab, then reads.
+moment it is usable, with no tool call (``captcha_autostart``; the
+``no_captcha_auto_click`` setting opts out), so a widget that shows up 30 s in, on
+a route change, in a popup or a tab a human opened is clicked like one there at
+load. Scanning every tab every 0.25 s for that cost 462 CDP sends per idle tab per
+minute (measured): ``captcha_watch`` leaves a tab with no widget alone, Chrome's
+events say when to look, and a poll (``IDLE_POLL``) finds what an event missed.
+A tab with a widget that can be clicked is scanned every sweep, as below.
 
 **When it clicks.** Nothing outside a widget's frame says when its checkbox
 starts taking clicks: an iframe target's title stays its URL, and a
@@ -191,6 +184,12 @@ IDLE_POLL = 3.0
 #: While every tab is quiet, how often the loop wakes to look for a tab it has not
 #: met (a local list, no CDP), so a tab opened later is found within this long.
 COLD_TICK = 0.5
+#: How often a tab whose only widgets cannot be clicked YET (off screen, or a frame
+#: with no box model: ``display: none``, zero size) is looked at again. Scrolling and
+#: layout raise no CDP event, so nothing but a poll can say the widget came into
+#: view; and it is not every sweep, which would cost 5-6 sends four times a second
+#: for as long as the page lives. An interval above it wins, as for ``IDLE_POLL``.
+PARK_POLL = 1.0
 
 _RECAPTCHA_HOSTS = frozenset(
     {"www.google.com", "google.com", "www.recaptcha.net", "recaptcha.net"}
@@ -529,12 +528,32 @@ async def scan(tab: Tab, targets: TargetLister = _own_targets) -> ScanResult:
             if kind == CHALLENGE:
                 result.challenge_showing = result.challenge_showing or hit.visible()
                 continue
-            if hit.on_screen() and await _solved(tab, backend_node_id):
+            # Asked whatever ``on_screen`` says: a solved widget scrolled out of
+            # view that read as unsolved would keep its tab hot for good.
+            if await _solved(tab, backend_node_id):
                 hit = replace(hit, already_checked=True)
             result.hits.append(hit)
     finally:
         await _send(tab, cdp.runtime.release_object_group(_OBJECT_GROUP))
     return result
+
+
+async def _lands_on(
+    tab: Tab, hit: CaptchaHit, cx: float, cy: float, scroll: tuple[float, float]
+) -> bool:
+    """Whether a click at viewport point ``(cx, cy)`` reaches ``hit``'s widget: the
+    ``DOM.getNodeForLocation`` answer (DOCUMENT coordinates, so the page's *scroll*
+    is added) is its own ``<iframe>``, or a node inside it."""
+    try:
+        node, frame_id, _ = await _send(
+            tab,
+            cdp.dom.get_node_for_location(
+                x=round(cx + scroll[0]), y=round(cy + scroll[1])
+            ),
+        )
+    except ProtocolException:
+        return False  # "No node found at given location"
+    return int(node) == hit.owner_node_id or str(frame_id) == hit.frame_id
 
 
 async def aim(tab: Tab, hit: CaptchaHit) -> tuple[float, float] | None:
@@ -543,24 +562,22 @@ async def aim(tab: Tab, hit: CaptchaHit) -> tuple[float, float] | None:
     base_x, base_y = hit.checkbox_point()
     cx = round(base_x + _RNG.uniform(-JITTER_PX, JITTER_PX), 1)
     cy = round(base_y + _RNG.uniform(-JITTER_PX, JITTER_PX), 1)
-    try:
-        node, frame_id, _ = await _send(
-            tab,
-            cdp.dom.get_node_for_location(
-                x=round(cx + hit.scroll_x), y=round(cy + hit.scroll_y)
-            ),
-        )
-    except ProtocolException:
-        return None  # "No node found at given location"
-    if int(node) == hit.owner_node_id or str(frame_id) == hit.frame_id:
+    if await _lands_on(tab, hit, cx, cy, (hit.scroll_x, hit.scroll_y)):
         return cx, cy
     return None
 
 
-async def press(tab: Tab, cx: float, cy: float) -> None:
+class PageMoved(Exception):  # noqa: N818  PERMANENT(not an error: the page changed under the cursor, so nothing was pressed)
+    """The page scrolled or shifted between ``aim`` and the press."""
+
+
+async def press(tab: Tab, cx: float, cy: float, hit: CaptchaHit | None = None) -> None:
     """A trusted mouse move, press and release at ``(cx, cy)``. The release is
     sent even when the press fails or is cancelled, so the tab is never left
-    with its left button held down."""
+    with its left button held down. Given the *hit* it aimed at, the hit test
+    runs again once the mouse has moved (the 50 ms before the press is time for a
+    scroll or a layout shift) and ``PageMoved`` is raised, nothing pressed, when
+    the point no longer reaches it."""
     await _send(
         tab,
         cdp.input_.dispatch_mouse_event(
@@ -573,6 +590,10 @@ async def press(tab: Tab, cx: float, cy: float) -> None:
         ),
     )
     await asyncio.sleep(0.05)
+    if hit is not None:
+        now = (await _send(tab, cdp.page.get_layout_metrics()))[4]  # as scan() reads
+        if not await _lands_on(tab, hit, cx, cy, (now.page_x, now.page_y)):
+            raise PageMoved
     try:
         await _send(
             tab,
@@ -750,6 +771,7 @@ class CaptchaMonitor:
         tab_key = _tab_key(tab)
         widgets = self._widgets.setdefault(instance_id, {})
         watch = self._watch(instance_id)
+        park = max(PARK_POLL, self._intervals.get(instance_id, MIN_INTERVAL))
         try:
             # Armed BEFORE the scan: a frame that arrives between the two is
             # either in the scan or an event, never neither.
@@ -761,7 +783,7 @@ class CaptchaMonitor:
                 seen.add(hit.frame_id)
                 widgets.setdefault((tab_key, hit.frame_id), _Widget(first_seen=now))
             if result.challenge_showing:
-                self._settle(watch.tab(tab_key), result, widgets, tab_key)
+                self._settle(watch.tab(tab_key), result, widgets, tab_key, park)
                 return seen  # the click worked; a second one could hit the puzzle
             for hit in result.clickable():
                 widget = widgets[(tab_key, hit.frame_id)]
@@ -774,27 +796,8 @@ class CaptchaMonitor:
                 point = await aim(tab, hit)
                 if point is None:
                     continue  # covered: looked at again next sweep, unclicked
-                # Counted BEFORE the press: one that fails halfway used an attempt.
-                widget.clicks += 1
-                widget.last_click = time.monotonic()
-                widget.took = False
-                await press(tab, *point)
-                if widget.readable and hit.type in CHECKBOX_SELECTORS:
-                    # Wake for the dropped-click check whatever the interval.
-                    check = widget.last_click + DROPPED_AFTER
-                    self._note_due(instance_id, check)
-                entry = _entry(hit, *point)
-                entry["attempt"] = widget.clicks
-                entry["timestamp"] = datetime.now(UTC).isoformat()
-                log = self._click_log.setdefault(instance_id, [])
-                log.append(entry)
-                del log[: max(0, len(log) - _MAX_CLICK_LOG)]
-                debug_logger.log_info(
-                    "captcha_clicker",
-                    "click",
-                    f"clicked {hit.type} captcha (attempt {widget.clicks})",
-                )
-            self._settle(watch.tab(tab_key), result, widgets, tab_key)
+                await self._click(instance_id, tab, hit, widget, point)
+            self._settle(watch.tab(tab_key), result, widgets, tab_key, park)
         except ProtocolException as err:
             if err.code == _SESSION_GONE:
                 # nodriver still lists a tab whose target is closed: it holds
@@ -803,13 +806,50 @@ class CaptchaMonitor:
             debug_logger.log_debug(
                 "captcha_clicker", "scan_tab", f"tab skipped: {err.code}"
             )
+            watch.tab(tab_key).retry_later(park)
             return None
         except Exception as err:  # noqa: BLE001  PERMANENT(a tab mid-navigation or already closed must not end the monitor)
             debug_logger.log_debug(
                 "captcha_clicker", "scan_tab", f"tab skipped: {type(err).__name__}"
             )
+            watch.tab(tab_key).retry_later(park)
             return None
         return seen
+
+    async def _click(
+        self,
+        instance_id: str,
+        tab: Tab,
+        hit: CaptchaHit,
+        widget: _Widget,
+        point: tuple[float, float],
+    ) -> None:
+        """Press at *point* and record it. Counted BEFORE the press: one that fails
+        halfway used an attempt. One the page moved from under (``PageMoved``:
+        nothing was pressed) is no attempt, and is looked at again next sweep."""
+        before = (widget.clicks, widget.last_click, widget.took)
+        widget.clicks += 1
+        widget.last_click = time.monotonic()
+        widget.took = False
+        try:
+            await press(tab, *point, hit)
+        except PageMoved:
+            widget.clicks, widget.last_click, widget.took = before
+            return
+        if widget.readable and hit.type in CHECKBOX_SELECTORS:
+            # Wake for the dropped-click check whatever the interval.
+            self._note_due(instance_id, widget.last_click + DROPPED_AFTER)
+        entry = _entry(hit, *point)
+        entry["attempt"] = widget.clicks
+        entry["timestamp"] = datetime.now(UTC).isoformat()
+        log = self._click_log.setdefault(instance_id, [])
+        log.append(entry)
+        del log[: max(0, len(log) - _MAX_CLICK_LOG)]
+        debug_logger.log_info(
+            "captcha_clicker",
+            "click",
+            f"clicked {hit.type} captcha (attempt {widget.clicks})",
+        )
 
     @staticmethod
     def _settle(
@@ -817,18 +857,26 @@ class CaptchaMonitor:
         result: ScanResult,
         widgets: dict[tuple[str, str], _Widget],
         tab_key: str,
+        park: float,
     ) -> None:
-        """Hot while this scan left something to click: an unsolved widget with
-        attempts left, a frame it could not measure, or a puzzle; else cold."""
+        """Hot while this scan left something to click NOW: a puzzle, or an unsolved
+        widget on screen with attempts left. Parked (looked at again in *park*) while
+        it left one that cannot be clicked yet: off screen, or a frame it could not
+        measure. Else cold."""
         tab_watch.out_of_process = result.out_of_process
-        tab_watch.hot = (
-            result.challenge_showing
-            or bool(result.unmeasured)
-            or any(
-                not hit.already_checked
-                and widgets[(tab_key, hit.frame_id)].clicks < MAX_ATTEMPTS
-                for hit in result.hits
-            )
+        tab_watch.failures = 0
+        waiting = [
+            hit
+            for hit in result.hits
+            if not hit.already_checked
+            and widgets[(tab_key, hit.frame_id)].clicks < MAX_ATTEMPTS
+        ]
+        tab_watch.hot = result.challenge_showing or any(
+            hit.on_screen() for hit in waiting
+        )
+        parked = bool(result.unmeasured) or bool(waiting)
+        tab_watch.recheck_at = (
+            time.monotonic() + park if parked and not tab_watch.hot else 0.0
         )
 
     def _watch(self, instance_id: str) -> captcha_watch.InstanceWatch:
@@ -866,7 +914,7 @@ class CaptchaMonitor:
         answered: dict[str, set[str]] = {}
         # Scans that ended since the last sweep come off the books BEFORE new ones
         # start, or their tabs would be skipped for one more sweep.
-        self._harvest(running, answered)
+        captcha_watch.harvest(running, answered)
         shared = captcha_watch.SweepTargets(_own_targets)
         started = []
         for key, tab in tabs.items():
@@ -877,6 +925,7 @@ class CaptchaMonitor:
                 continue  # cold: Chrome has said nothing, the poll is not due
             lister = shared.get if polling or tab_watch.wants_listing() else _no_targets
             tab_watch.hint = tab_watch.listing = False
+            tab_watch.recheck_at = 0.0
             running[key] = asyncio.create_task(self._scan_tab(instance_id, tab, lister))
             started.append(running[key])
         if started:
@@ -884,39 +933,10 @@ class CaptchaMonitor:
             # must not hold the sweep, and so every healthy tab, any longer.
             wait = min(SWEEP_WAIT, self._intervals.get(instance_id, MIN_INTERVAL))
             await asyncio.wait(started, timeout=wait)
-        self._harvest(running, answered)
-        # A widget that is gone may come back (a reset re-renders it in a NEW
-        # frame, so it is a new key anyway). Forget it once its tab answered
-        # without it and has no scan in flight, or its tab is gone; a tab that
-        # failed forgets nothing. A tab whose every scan outlives the interval
-        # always has one in flight, so there a gone widget's record stays (with
-        # its click count) until a scan ends inside the wait or the tab closes.
-        widgets = self._widgets.setdefault(instance_id, {})
-        for tab_key, frame_id in list(widgets):
-            if tab_key not in tabs or (
-                tab_key in answered
-                # a scan of this tab still running may have recorded this widget
-                # since the one that answered: forget nothing on the older word
-                and tab_key not in running
-                and frame_id not in answered[tab_key]
-            ):
-                del widgets[(tab_key, frame_id)]
-
-    @staticmethod
-    def _harvest(
-        running: dict[str, asyncio.Task[set[str] | None]],
-        answered: dict[str, set[str]],
-    ) -> None:
-        """Take the scans that have ended off *running* into *answered* (a tab
-        whose scan failed or was cancelled has no answer: its older one goes)."""
-        for key, task in list(running.items()):
-            if task.done():
-                del running[key]
-                seen = None if task.cancelled() else task.result()
-                if seen is None:
-                    answered.pop(key, None)
-                else:
-                    answered[key] = seen
+        captcha_watch.harvest(running, answered)
+        captcha_watch.forget_gone(
+            self._widgets.setdefault(instance_id, {}), tabs, answered, running
+        )
 
     async def _loop(self, instance_id: str, browser_manager: BrowserManager) -> None:
         while True:
@@ -968,7 +988,8 @@ class CaptchaMonitor:
         interval = self._intervals.get(instance_id, MIN_INTERVAL)
         watch = self._watches.get(instance_id)
         if watch is not None and not watch.busy():
-            interval = max(interval, min(COLD_TICK, watch.next_poll - began))
+            soonest = min(watch.next_poll, watch.next_recheck())
+            interval = max(interval, min(COLD_TICK, soonest - began))
         interval = max(0.0, interval - (time.monotonic() - began))
         due = self._next_due.get(instance_id)
         if due is None:

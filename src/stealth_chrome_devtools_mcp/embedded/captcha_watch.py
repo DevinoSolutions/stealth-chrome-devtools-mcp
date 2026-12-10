@@ -10,6 +10,11 @@ that changes:
 * **hot**: the last scan saw an unsolved widget (or a puzzle, or a frame it could not
   measure yet). Scanned every sweep, as ever: its click timers and the dropped-click
   check run on it.
+* **parked**: the last scan saw a widget that cannot be clicked YET (off screen,
+  or a frame with no box: ``display: none``, zero size) and none that can. Looked at
+  again every ``PARK_POLL`` and on an event, not every sweep: scrolling and layout
+  raise no CDP event, so a poll is all there is, and a page that never scrolls to
+  its widget (or an invisible Turnstile) must not cost a sweep forever.
 * **cold**: anything else. Not scanned until Chrome says a provider frame arrived
   (below), a tab it has not met shows up, or the safety poll comes round.
 
@@ -32,6 +37,7 @@ nodriver hands a child session's events to the tab's own handlers.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -47,6 +53,49 @@ if TYPE_CHECKING:
 
 #: A tab whose arming failed is tried again after this long, not on every sweep.
 REARM_AFTER = 10.0
+
+#: How many times in a row a scan that failed is tried again soon (a tab mid-
+#: navigation answers the next one) before the safety poll is left to find it.
+RETRIES = 3
+
+
+def harvest(
+    running: dict[str, asyncio.Task[set[str] | None]],
+    answered: dict[str, set[str]],
+) -> None:
+    """Take the scans that have ended off *running* into *answered* (a tab
+    whose scan failed or was cancelled has no answer: its older one goes)."""
+    for key, task in list(running.items()):
+        if task.done():
+            del running[key]
+            seen = None if task.cancelled() else task.result()
+            if seen is None:
+                answered.pop(key, None)
+            else:
+                answered[key] = seen
+
+
+def forget_gone(
+    widgets: dict[tuple[str, str], object],
+    tabs: Collection[str],
+    answered: dict[str, set[str]],
+    running: dict[str, asyncio.Task[set[str] | None]],
+) -> None:
+    """Drop the records of widgets that are gone. A widget that is gone may come
+    back (a reset re-renders it in a NEW frame, so it is a new key anyway): forget
+    it once its tab answered without it and has no scan in flight, or its tab is
+    gone; a tab that failed forgets nothing. A tab whose every scan outlives the
+    interval always has one in flight, so there a gone widget's record stays (with
+    its click count) until a scan ends inside the wait or the tab closes."""
+    for tab_key, frame_id in list(widgets):
+        if tab_key not in tabs or (
+            tab_key in answered
+            # a scan of this tab still running may have recorded this widget
+            # since the one that answered: forget nothing on the older word
+            and tab_key not in running
+            and frame_id not in answered[tab_key]
+        ):
+            del widgets[(tab_key, frame_id)]
 
 
 @dataclass(eq=False)
@@ -66,6 +115,10 @@ class TabWatch:
     session_id: object = None
     listener: Callable[..., None] | None = None
     rearm_at: float = 0.0
+    #: ``time.monotonic()`` at which a parked (or just failed) tab is looked at
+    #: again; 0.0 when it is neither.
+    recheck_at: float = 0.0
+    failures: int = 0
 
     def armed(self, tab: Tab) -> bool:
         """Whether *tab*'s events reach this watch: the listener is on THIS tab object,
@@ -79,8 +132,21 @@ class TabWatch:
 
     def wanted(self) -> bool:
         """Whether the next sweep must scan this tab: it is hot, Chrome hinted at a
-        provider frame, or it has no events and so is scanned every sweep."""
-        return self.hot or self.hint or self.listener is None
+        provider frame, its look-again time has come, or it has no events and so is
+        scanned every sweep."""
+        return (
+            self.hot
+            or self.hint
+            or self.listener is None
+            or (self.recheck_at > 0.0 and time.monotonic() >= self.recheck_at)
+        )
+
+    def retry_later(self, wait: float) -> None:
+        """A scan of this tab failed (mid-navigation, typically): look again in
+        *wait*, up to ``RETRIES`` times in a row, then leave it to the safety poll."""
+        if self.failures < RETRIES:
+            self.failures += 1
+            self.recheck_at = time.monotonic() + wait
 
     def wants_listing(self) -> bool:
         """Whether the next scan must ask for ``Target.getTargets``: it saw an
@@ -141,6 +207,13 @@ class InstanceWatch:
         """Whether any tab needs the sweep cadence: hot, hinted, or without events."""
         return any(w.wanted() for w in self.tabs.values())
 
+    def next_recheck(self) -> float:
+        """``time.monotonic()`` of the soonest look-again of any parked tab."""
+        return min(
+            (w.recheck_at for w in self.tabs.values() if w.recheck_at > 0.0),
+            default=math.inf,
+        )
+
     def hint(self, key: str | None, *, listing: bool = False) -> None:
         """A provider frame arrived under tab *key* (None, or a key it does not know:
         some frame below the top document, so every tab is told)."""
@@ -179,16 +252,18 @@ class InstanceWatch:
             if self.is_provider(frame.url + (frame.url_fragment or "")):
                 self.hint(key)
 
-        add(cdp.page.FrameNavigated, on_navigated)
         try:
             await send(tab, cdp.page.enable())
         except Exception as err:  # noqa: BLE001  PERMANENT(events are an optimisation: any failed arming leaves the tab scanned every sweep, and says why)
-            self._remove(tab, cdp.page.FrameNavigated, on_navigated)
             watch.rearm_at = now + REARM_AFTER
             debug_logger.log_debug(
                 "captcha_watch", "arm_tab", f"not armed: {type(err).__name__}"
             )
             return
+        # Only once ``Page.enable`` is answered, with no await before the add: a
+        # listener put on first is left behind by a cancel (a ``BaseException``)
+        # while that is awaited, and Chrome sends nothing from before the enable.
+        add(cdp.page.FrameNavigated, on_navigated)
         watch.tab = tab
         watch.session_id = getattr(tab, "session_id", None)
         watch.listener = on_navigated
