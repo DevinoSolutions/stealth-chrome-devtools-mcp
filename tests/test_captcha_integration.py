@@ -174,8 +174,8 @@ LOST_CLICK_RETRY_S = 1.5
 
 @pytest.fixture(autouse=True)
 def _watch_every_browser(monkeypatch):
-    """The suite runs with the watcher's opt-out ON (``conftest``); these nodes are
-    about the watcher the product starts by itself, so it is back to its default."""
+    """These nodes are about the watcher the product starts by itself, at its
+    default: a developer's own opt-out in the environment must not skip it."""
     monkeypatch.delenv("STEALTH_MCP_NO_CAPTCHA_AUTO_CLICK", raising=False)
     get_settings.cache_clear()
     yield
@@ -308,9 +308,9 @@ def timeline(monkeypatch):
         line.note(f"state {got} (clicks {widget.clicks})")
         return got
 
-    async def timed_press(tab, x, y):
+    async def timed_press(tab, x, y, *rest):
         line.note("press")
-        return await press(tab, x, y)
+        return await press(tab, x, y, *rest)
 
     async def timed_send(tab, command, session_id=None):
         start = now_ms()
@@ -489,10 +489,10 @@ async def test_a_dropped_click_is_clicked_again_at_once(
     real_press = captcha_clicker.press
     pressed = []
 
-    async def drop_the_first(tab, cx, cy):
+    async def drop_the_first(tab, cx, cy, *rest):
         pressed.append(time.monotonic())
         if len(pressed) > 1:
-            await real_press(tab, cx, cy)
+            await real_press(tab, cx, cy, *rest)
 
     monkeypatch.setattr(captcha_clicker, "press", drop_the_first)
     field = WIDGETS[kind][4]

@@ -105,12 +105,12 @@ os.environ.setdefault(
 # pin turns the doc lane red.
 _SESSION_FENCE_ROOT = Path(tempfile.gettempdir()) / "stealth-mcp-test-browser-sessions"
 os.environ.setdefault("STEALTH_MCP_NO_AUTO_RECOVERY", "1")
-# A spawn or a re-attach starts the captcha watcher (T-26615), which sends CDP to
-# every tab it can see. A hermetic node that spawns through a double would then be
-# sent commands it never expected and count frames it did not send, so the suite
-# runs with the watcher's opt-out ON; the nodes about the watcher turn it back on
-# (``tests/test_captcha_autowatch.py``, ``test_e2e_captcha_autowatch.py``).
-os.environ.setdefault("STEALTH_MCP_NO_CAPTCHA_AUTO_CLICK", "1")
+# The captcha watcher (T-26615) is ON by default and the suite runs it as shipped: a
+# spawn or a re-attach through a double starts one, and the real backends the e2e
+# nodes spawn inherit this env, so they watch every browser as a user's would.
+# (This file used to set STEALTH_MCP_NO_CAPTCHA_AUTO_CLICK=1, which made every test
+# but the watcher's own run without it: review M4.) ``_no_captcha_watcher_left_behind``
+# below ends what a test started.
 # Test runs must not ship their deliberately-injected failures to the real
 # Sentry project: sentry_init() is on by default, LoggingIntegration forwards
 # every ERROR-level log, and real backends spawned by integration tests inherit
@@ -157,6 +157,18 @@ atexit.register(shutil.rmtree, _STATE_FENCE_ROOT, True)
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _no_captcha_watcher_left_behind():
+    """A spawn or re-attach through a double starts the watcher on the process-wide
+    ``captcha_clicker.monitor`` (T-26615); end what the test left running, so no
+    task outlives its event loop."""
+    yield
+    clicker = sys.modules.get("stealth_chrome_devtools_mcp.embedded.captcha_clicker")
+    if clicker is not None:
+        for instance_id in list(clicker.monitor._monitors):
+            clicker.monitor.cleanup(instance_id)
 
 
 @pytest.fixture(autouse=True)
