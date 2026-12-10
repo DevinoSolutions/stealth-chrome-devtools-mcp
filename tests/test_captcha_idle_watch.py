@@ -27,7 +27,11 @@ from nodriver import cdp
 
 from captcha_events import frame_navigated, target_event
 from fakes import FakeBrowser, FakeBrowserManager, fake_instance
-from stealth_chrome_devtools_mcp.embedded import captcha_clicker, tab_open
+from stealth_chrome_devtools_mcp.embedded import (
+    captcha_clicker,
+    captcha_watch,
+    tab_open,
+)
 from stealth_chrome_devtools_mcp.embedded.captcha_clicker import (
     FIRST_CLICK_AGE,
     RETRY_AFTER,
@@ -258,6 +262,157 @@ class TestALateWidgetIsFound:
         monitor.stop("i1")
         assert tab.handlers == []
         assert browser.handlers == []
+
+
+@pytest.fixture
+def parked(monkeypatch):
+    """The safety poll never comes; a PARKED tab (one with a widget that cannot be
+    clicked yet) is looked at again every quarter second."""
+    monkeypatch.setattr(captcha_clicker, "IDLE_POLL", 600.0, raising=False)
+    monkeypatch.setattr(captcha_clicker, "COLD_TICK", 0.01, raising=False)
+    monkeypatch.setattr(captcha_clicker, "PARK_POLL", 0.25, raising=False)
+
+
+def trees(tab):
+    return tab.methods().count("Page.getFrameTree")
+
+
+class TestAWidgetThatCannotBeClickedYetDoesNotKeepTheTabHot:
+    """Review M1. A tab was hot (scanned every sweep, 5-6 sends each) while any
+    widget on it was unsolved with attempts left, or any frame unmeasured: for a
+    widget that is never clicked that is for the page's life, in every browser.
+    Three shapes never got clicked and never cooled. Now only a widget that is
+    clickable keeps the sweep; the others are parked and looked at again every
+    ``PARK_POLL`` (scrolling raises no CDP event, so a poll is all there is)."""
+
+    SECONDS = 1.0  # ~100 sweeps at the monitor's 0.01 s, ~4 parked looks
+
+    async def test_off_screen_unsolved(self, monitor, parked):
+        tab = CaptchaTab(frame(y=5000))
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(self.SECONDS)
+        assert 2 <= trees(tab) <= 8, f"{trees(tab)} scans in {self.SECONDS} s"
+        assert presses(tab) == []
+
+    async def test_solved_and_scrolled_out_of_view(self, monitor, parked):
+        """``_solved`` was asked only of a widget on screen, so a solved one
+        scrolled away read as unsolved and stayed hot."""
+        tab = CaptchaTab(frame(y=5000, solved=True))
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(self.SECONDS)
+        assert trees(tab) == 1, f"{trees(tab)} scans of a solved widget"
+
+    async def test_a_frame_with_no_box(self, monitor, parked):
+        """``display: none`` or zero size (an invisible or interaction-only
+        Turnstile): Chrome cannot compute its box model."""
+        tab = CaptchaTab(
+            frame(width=0, height=0, box_error="Could not compute box model")
+        )
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(self.SECONDS)
+        assert 2 <= trees(tab) <= 8, f"{trees(tab)} scans in {self.SECONDS} s"
+
+    async def test_one_that_scrolls_into_view_is_still_clicked(self, monitor, parked):
+        tab = CaptchaTab(frame(y=5000))
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: trees(tab) >= 2)
+        tab.frames[0]["y"] = 200  # the page scrolled: Chrome says nothing
+        await until(lambda: presses(tab), seconds=2.0)
+
+    async def test_one_that_gets_a_box_is_still_clicked(self, monitor, parked):
+        tab = CaptchaTab(frame(box_error="Could not compute box model"))
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: trees(tab) >= 2)
+        tab.frames[0]["box_error"] = None
+        await until(lambda: presses(tab), seconds=2.0)
+
+    async def test_a_clickable_widget_next_to_a_parked_one_keeps_the_sweep(
+        self, monitor, parked
+    ):
+        """Hot is per tab: a widget that waits on its click timer is not parked."""
+        waiting = frame("hcaptcha", frame_id="F-waits", y=200)
+        far = frame("turnstile", frame_id="F-far", y=5000)
+        tab = CaptchaTab(waiting, far)
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        assert all(190 <= e["y"] < 300 for e in presses(tab))
+
+
+class TestAScanThatFailedIsTriedAgainSoon:
+    """Review L6. The hint that woke a scan is cleared when the scan starts; a scan
+    that failed (a tab mid-navigation: the typical case) never reached the code
+    that decides hot or cold, so the tab sat cold until the 3 s poll."""
+
+    async def test_a_failed_scan_after_a_frame_event_is_retried(self, monitor, parked):
+        failures = []
+
+        class Navigating(CaptchaTab):
+            def _reply(self, method, params):
+                if method == "Page.getFrameTree" and not failures and self.frames:
+                    failures.append(method)
+                    raise RuntimeError("Execution context was destroyed")
+                return super()._reply(method, params)
+
+        tab = Navigating()
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: "Page.getFrameTree" in tab.methods())
+        tab.frames = [frame("recaptcha-v2", in_process=True)]
+        tab._deliver(frame_navigated(RECAPTCHA_SRC))
+        await until(lambda: monitor.status("i1")["clicks"], seconds=2.0)
+        assert failures, "the first scan was meant to fail"
+
+    async def test_a_tab_that_keeps_failing_is_not_retried_forever(
+        self, monitor, parked
+    ):
+        class Broken(CaptchaTab):
+            def _reply(self, method, params):
+                if method == "Page.getFrameTree":
+                    raise RuntimeError("no such frame")
+                return super()._reply(method, params)
+
+        tab = Broken()
+        monitor.start("i1", manager_with(tab))
+        await asyncio.sleep(1.5)
+        assert trees(tab) <= 6, f"{trees(tab)} scans of a tab that cannot be read"
+
+
+class TestArmingATabLeaksNoListener:
+    """Review L5. The ``Page.frameNavigated`` listener went on BEFORE ``Page.enable``
+    was awaited, and only an ``Exception`` took it off again: a scan cancelled
+    while arming (a closed instance, a stopped watcher) left it on the tab."""
+
+    async def test_a_cancel_while_page_enable_is_awaited(self):
+        tab = CaptchaTab()
+        tab.delays["Page.enable"] = 30.0
+        watch = captcha_watch.InstanceWatch(is_provider=lambda url: True, wake=bool)
+        arming = asyncio.create_task(watch.arm_tab("T-1", tab, captcha_clicker._send))
+        await until(lambda: "Page.enable" in tab.methods())
+        arming.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await arming
+        assert tab.handlers == []
+
+    async def test_a_refused_page_enable_leaves_none_either(self):
+        class Refuses(CaptchaTab):
+            def _reply(self, method, params):
+                if method == "Page.enable":
+                    raise RuntimeError("refused")
+                return super()._reply(method, params)
+
+        tab = Refuses()
+        watch = captcha_watch.InstanceWatch(is_provider=lambda url: True, wake=bool)
+        await watch.arm_tab("T-1", tab, captcha_clicker._send)
+        assert tab.handlers == []
+
+    async def test_an_armed_tab_hears_a_provider_frame(self):
+        tab = CaptchaTab()
+        heard = []
+        watch = captcha_watch.InstanceWatch(
+            is_provider=lambda url: url == TURNSTILE_SRC, wake=lambda: heard.append(1)
+        )
+        await watch.arm_tab("T-1", tab, captcha_clicker._send)
+        tab._deliver(frame_navigated(TURNSTILE_SRC))
+        assert heard == [1]
 
 
 class TestTheSharedTargetListHoldsNobodyUp:
