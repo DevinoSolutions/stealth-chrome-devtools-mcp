@@ -35,7 +35,7 @@ https://github.com/user-attachments/assets/c4de61ae-6878-4fff-9bfd-65cdd4fadc2f
 
 ### Captcha Checkboxes, Clicked Automatically
 
-Call `enable_captcha_auto_click(instance_id)` once, and the server handles captcha checkboxes on every tab of that browser. It watches for Cloudflare Turnstile, Google reCAPTCHA v2 and hCaptcha widgets and clicks the checkbox itself, with a trusted mouse click. There is no extension and no solver service. `get_captcha_status` lists every click it made.
+Every browser the server drives is watched from the moment it is usable, with no tool call: it handles captcha checkboxes on every tab of that browser, including a widget that shows up late (30 seconds in, on a route change, in a tab or popup opened later). It watches for Cloudflare Turnstile, Google reCAPTCHA v2 and hCaptcha widgets and clicks the checkbox itself, with a trusted mouse click. There is no extension and no solver service. `get_captcha_status` lists every click it made; `disable_captcha_auto_click` switches it off for a browser, `enable_captcha_auto_click` sets its interval or switches it back on, and `STEALTH_MCP_NO_CAPTCHA_AUTO_CLICK=true` (or `--disable-captcha`) starts none. A tab with no widget costs next to nothing: Chrome says when a frame arrives, and every few seconds is a safety net.
 
 These three screenshots come from a live run through the MCP on 2.1.62, one click on each widget:
 
@@ -59,7 +59,7 @@ https://github.com/user-attachments/assets/f81fc0c2-9233-48cd-8a9d-2577b1d33d57
 ## Key Features
 
 - **Undetectable by anti-bot systems** — Cloudflare, DataDome, PerimeterX, etc.
-- **Captcha checkboxes clicked for you** — Turnstile, reCAPTCHA v2 and hCaptcha checkboxes are clicked automatically once `enable_captcha_auto_click` is on; puzzles are never solved. See [the screenshots](#captcha-checkboxes-clicked-automatically)
+- **Captcha checkboxes clicked for you** — Turnstile, reCAPTCHA v2 and hCaptcha checkboxes are clicked automatically on every browser, with nothing to switch on; puzzles are never solved. See [the screenshots](#captcha-checkboxes-clicked-automatically)
 - **Named sessions** — a session keeps its cookies and logins; new ones are seeded from `default`
 - **Stealth arg filtering** — automatically strips 30+ detectable Chrome flags (Puppeteer/Playwright signatures, automation markers)
 - **Multi-instance support** — spawn and manage multiple browsers simultaneously
@@ -502,7 +502,7 @@ spawn_browser(headless=True, browser_args=["--enable-automation"])
 | `close_instance` | Close a specific browser |
 | `list_network_requests` | View intercepted network traffic |
 | `get_cookies` / `set_cookie` | Manage browser cookies |
-| `enable_captcha_auto_click` / `disable_captcha_auto_click` | Click Turnstile, reCAPTCHA v2 and hCaptcha checkboxes automatically |
+| `enable_captcha_auto_click` / `disable_captcha_auto_click` | Set the interval of, or switch off (and back on), the automatic clicking of Turnstile, reCAPTCHA v2 and hCaptcha checkboxes, which is on for every browser from the start |
 | `get_captcha_status` | Whether the auto-clicker is on, and every click it made |
 
 **102 tools** across 14 sections — the count is derived from the live tool registry,
@@ -567,6 +567,7 @@ adopted that app's `PORT`, `DEBUG`, and `SENTRY_DSN` as the server's own.
 | `STEALTH_MCP_ALLOW_BROWSER_SIGNIN` | `false` | Chrome's own sign-in is off by default (F-938): every spawn (master, named session, auto-clone, delegated desktop launch) passes `--allow-browser-signin=false`, so Account Consistency is `None` and the account reconcilor `Inactive`. With it on (stock `DICE`), a clone or seed carries Google cookies but no token in the token service, and the reconcilor logs those cookies out server-side, which signs the master out too. Web sign-in to Google still works. A caller's own `--allow-browser-signin=...` in `browser_args` wins. Set to `true` to launch without the switch. |
 | `STEALTH_MCP_ALLOW_CLONE_GOOGLE_ROTATION` | `false` | Clones never rotate Google session cookies (F-939): on every target of an auto-clone, requests made from tabs, popups, iframes and workers to `accounts.google.com` / `accounts.youtube.com` `/RotateCookies*` and `/RotateBoundCookies*` are failed (the requests a page makes, redirect hops and workers included; a document load of one is NOT failed, whether an iframe's, a popup's, a new tab's, a top-level navigation or a form-POST navigation, and the POST the `RotateCookiesPage` script makes is what is blocked. Not established: whether a document load of RotateCookiesPage rotates the pair by itself.), so only the master rotates. Many clones rotating one copied session fork its `__Secure-*PSIDTS` chain and Google revokes the session everywhere. `true` lets clones rotate. |
 | `STEALTH_MCP_NO_LIVE_MASTER_SEED` | `false` | A clone spawned while the shared (master) session is open in a browser this backend does not drive gets the master's LIVE cookies over its loopback debug port (F-939), not the stale `master-snapshot`. `true` restores the refusal. |
+| `STEALTH_MCP_NO_CAPTCHA_AUTO_CLICK` | `false` | Every browser is watched for a captcha checkbox from the moment it is usable and the checkbox is clicked (T-26615). `true` starts no watcher on a spawn or a re-attach; `enable_captcha_auto_click` still turns it on for one browser. |
 | `STEALTH_MCP_SEED_SESSION` | _(empty)_ | Copy every NEW clone and NEW named session from this session (e.g. `fleet`) instead of `master-snapshot` (F-952). Its live cookies are handed over when this backend drives it. Empty keeps the snapshot. A name that does not exist is refused naming this setting. |
 | `STEALTH_MCP_LOG_LEVEL` | `INFO` | Minimum level the file logger records (`DEBUG`, `INFO`, `WARNING`, ...). An unrecognized value falls back to `INFO` instead of failing startup. |
 | `STEALTH_MCP_LOG_DIR` | `~/.stealth-mcp/logs` | Where the file logs and freeze dumps are written ([RUNBOOK](RUNBOOK.md#where-the-logs-are)). |
