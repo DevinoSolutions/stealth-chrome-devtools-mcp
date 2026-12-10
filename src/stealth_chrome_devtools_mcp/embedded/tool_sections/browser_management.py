@@ -808,7 +808,6 @@ async def close_instance(
     if success:
         await rt.network_interceptor.clear_instance_data(instance_id)
         rt.dynamic_hook_system.remove_instance(instance_id)
-        rt.captcha_clicker.monitor.cleanup(instance_id)
         # Instance is gone — lift sweep protection for its disposable clone so the
         # storage cap can reclaim it later if the on-close delete was deferred. A
         # discard released it already, and the directory may belong to a NEW spawn.

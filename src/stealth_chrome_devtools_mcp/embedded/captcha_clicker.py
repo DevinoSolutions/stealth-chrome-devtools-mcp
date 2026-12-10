@@ -922,7 +922,9 @@ class CaptchaMonitor:
         while True:
             began = time.monotonic()
             try:
-                data = await browser_manager.get_instance(instance_id)
+                # A look, not a probe: whether the browser is dead is for the paths
+                # that own that (a failed pid read must not discard a live one).
+                data = await browser_manager.get_instance(instance_id, probe=False)
                 if not data:
                     self._monitors.pop(instance_id, None)
                     self.cleanup(instance_id)

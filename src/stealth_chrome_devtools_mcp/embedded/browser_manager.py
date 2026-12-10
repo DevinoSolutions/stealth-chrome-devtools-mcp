@@ -714,7 +714,7 @@ class BrowserManager:
                 instance_id, instance.model_dump(mode="json")
             )
             login_persistence.start_session_restore(browser, options)  # T-9479
-            captcha_autostart.autostart(instance_id, self)  # T-26615
+            captcha_autostart.autostart(instance_id, self, options=options)  # T-26615
 
         except asyncio.CancelledError:
             await self._teardown_failed_spawn(
@@ -790,11 +790,11 @@ class BrowserManager:
             )
             return False
 
-    async def get_instance(self, instance_id: str) -> dict | None:
-        """Instance data by id, or None; a browser whose process died is discarded."""
+    async def get_instance(self, instance_id: str, probe: bool = True) -> dict | None:
+        """Instance by id, or None; a dead browser is dropped unless probe=False."""
         async with self._lock:
             data = self._instances.get(instance_id)
-            if data and not process_exit.browser_is_alive(data["browser"]):
+            if data and probe and not process_exit.browser_is_alive(data["browser"]):
                 self._discard_instance_unlocked(
                     instance_id, data, "browser process is not running"
                 )
@@ -828,6 +828,7 @@ class BrowserManager:
                 return tool_errors.claim_exited(instance_id)  # F-1022
             data = self._instances.pop(instance_id)
             tool_errors.remember_departed(instance_id, data)
+            captcha_autostart.forget(instance_id)  # T-26615: before the browser
             if not process_exit.browser_is_alive(data["browser"]):
                 tool_errors.note_dead_on_close(instance_id)  # F-1022
             self._spawn_diagnostics.pop(instance_id, None)

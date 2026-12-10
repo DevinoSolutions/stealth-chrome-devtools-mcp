@@ -952,7 +952,7 @@ async def _attach_one(
         instance.update_activity()
         in_memory_storage.store_instance(instance_id, instance.model_dump(mode="json"))
         login_persistence.start_session_restore(browser, options)  # T-9479
-        captcha_autostart.autostart(instance_id, manager)  # T-26615
+        captcha_autostart.autostart(instance_id, manager, options=options)  # T-26615
     except BaseException:
         if browser is not None:
             await cdp_attach.close(browser)

@@ -11,16 +11,27 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from stealth_chrome_devtools_mcp.embedded import captcha_clicker, tool_registry
+from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.settings import get_settings
 
 if TYPE_CHECKING:
     from stealth_chrome_devtools_mcp.embedded.browser_manager import BrowserManager
+    from stealth_chrome_devtools_mcp.embedded.models import BrowserOptions
+
+#: The profiles (``user_data_dir``) whose watcher a tool switched off, for as long
+#: as this backend lives. A browser the health monitor relaunches is closed and
+#: spawned again under the same id and profile (F-964): to whoever disabled its
+#: watcher that is the same browser, so the relaunch must not switch it back on.
+#: Not persisted: a backend restart re-attaches the browser and watches it again.
+_opted_out: set[str] = set()
 
 
 def autostart(
     instance_id: str,
     browser_manager: BrowserManager,
     watcher: captcha_clicker.CaptchaMonitor | None = None,
+    *,
+    options: BrowserOptions | None = None,
 ) -> bool:
     """Watch a browser that has just become usable, with no tool call.
 
@@ -30,18 +41,46 @@ def autostart(
     ``BrowserManager._instances``. The ``default`` and ``fleet`` sessions are spawns
     like any other. Answers whether it started one: not when the
     ``no_captcha_auto_click`` setting says no, not when the ``captcha`` section is
-    disabled (``--disable-captcha``, ``--minimal``), and not for an instance that is
-    watched already, so an ``enable_captcha_auto_click`` interval is never undone.
-    ``disable_captcha_auto_click`` stops the watcher and nothing starts it again
-    until ``enable_captcha_auto_click``: an instance becomes usable once.
+    disabled (``--disable-captcha``, ``--minimal``), not for an instance that is
+    watched already (so an ``enable_captcha_auto_click`` interval is never undone),
+    and not for a profile ``disable_captcha_auto_click`` switched off (``options``
+    names it) until ``enable_captcha_auto_click``.
+
+    Best effort: the watcher is a convenience, so whatever goes wrong here is
+    logged and a browser that launched is still handed back.
     """
-    watcher = captcha_clicker.monitor if watcher is None else watcher
-    if (
-        get_settings().no_captcha_auto_click
-        or captcha_clicker.SECTION in tool_registry.DISABLED_SECTIONS
-    ):
+    try:
+        watcher = captcha_clicker.monitor if watcher is None else watcher
+        if (
+            get_settings().no_captcha_auto_click
+            or captcha_clicker.SECTION in tool_registry.DISABLED_SECTIONS
+            or getattr(options, "user_data_dir", None) in _opted_out
+            or watcher.status(instance_id)["active"]
+        ):
+            return False
+        watcher.start(instance_id, browser_manager)
+    except Exception as err:  # noqa: BLE001  PERMANENT(a failed start of a convenience must not fail the spawn or the re-attach it ends)
+        debug_logger.log_warning(
+            "captcha_autostart", "autostart", f"not watched: {type(err).__name__}"
+        )
         return False
-    if watcher.status(instance_id)["active"]:
-        return False
-    watcher.start(instance_id, browser_manager)
     return True
+
+
+def forget(
+    instance_id: str, watcher: captcha_clicker.CaptchaMonitor | None = None
+) -> None:
+    """Stop watching a browser that is being closed and forget what it clicked.
+    ``BrowserManager.close_instance`` calls it before it touches the browser: a
+    scan in flight sends through its tab, which reconnects when its socket is gone."""
+    (captcha_clicker.monitor if watcher is None else watcher).cleanup(instance_id)
+
+
+async def remember_opt_out(
+    browser_manager: BrowserManager, instance_id: str, *, out: bool
+) -> None:
+    """Record that a tool switched ``instance_id``'s watcher off (or on again)."""
+    data = await browser_manager.get_instance(instance_id)
+    directory = getattr(data.get("options") if data else None, "user_data_dir", None)
+    if directory:
+        (_opted_out.add if out else _opted_out.discard)(directory)

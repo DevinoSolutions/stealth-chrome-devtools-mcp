@@ -8,6 +8,7 @@ what it did. The detection and the click live in ``embedded/captcha_clicker.py``
 this module is only the tool surface.
 """
 
+from stealth_chrome_devtools_mcp.embedded import captcha_autostart
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as rt
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError, _require_browser
 
@@ -22,9 +23,10 @@ async def enable_captcha_auto_click(
     Set the interval of automatic captcha clicking, or switch it back on.
 
     Every browser is already watched for captchas from the moment it is usable
-    (unless the backend runs with STEALTH_MCP_NO_CAPTCHA_AUTO_CLICK or without
-    the captcha tools), so this is only needed to change the interval or to
-    undo disable_captcha_auto_click. The background monitor looks at all tabs:
+    (unless the backend was started with STEALTH_MCP_NO_CAPTCHA_AUTO_CLICK set;
+    with the captcha section disabled these tools do not exist), so this is
+    only needed to change the interval or to undo disable_captcha_auto_click.
+    The background monitor looks at all tabs:
     one that shows a widget every `interval_seconds`, one that does not only
     when Chrome reports a new frame and every few seconds as a safety net. It
     finds Cloudflare Turnstile, Google reCAPTCHA v2, and hCaptcha checkboxes
@@ -53,6 +55,7 @@ async def enable_captcha_auto_click(
             f"interval_seconds must be between {low} and {high}, got {interval_seconds}"
         )
     await _require_browser(rt.browser_manager, instance_id)
+    await captcha_autostart.remember_opt_out(rt.browser_manager, instance_id, out=False)
     rt.captcha_clicker.monitor.start(instance_id, rt.browser_manager, interval_seconds)
     return {
         "enabled": True,
@@ -65,9 +68,12 @@ async def disable_captcha_auto_click(instance_id: str) -> dict[str, object]:
     """
     Disable automatic captcha clicking for a browser instance.
 
-    It stays off for as long as that browser lives, until
-    enable_captcha_auto_click. The record of clicks already made stays readable
-    through get_captcha_status.
+    It stays off for that browser's profile until enable_captcha_auto_click,
+    also when the backend relaunches the browser after a crash or a freeze and
+    when the browser is closed and opened again. It does not outlive the
+    backend: after a backend restart a browser that is re-attached is watched
+    again. The record of clicks already made stays readable through
+    get_captcha_status.
 
     Args:
         instance_id (str): Browser instance ID.
@@ -76,6 +82,7 @@ async def disable_captcha_auto_click(instance_id: str) -> dict[str, object]:
         Dict[str, Any]: enabled (False) and instance_id.
     """
     await _require_browser(rt.browser_manager, instance_id)
+    await captcha_autostart.remember_opt_out(rt.browser_manager, instance_id, out=True)
     rt.captcha_clicker.monitor.stop(instance_id)
     return {"enabled": False, "instance_id": instance_id}
 
