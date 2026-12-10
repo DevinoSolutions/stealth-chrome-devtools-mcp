@@ -541,7 +541,7 @@ def test_a_transport_node_runs_in_one_job_per_cell(gate_jobs):
     `transport` on every OS; the `transport` job is where those nodes run.
     """
     integration = _pytest_step(gate_jobs["integration"])
-    assert '-m "integration and not transport"' in integration, integration
+    assert '-m "integration and not transport' in integration, integration
     assert "${{" not in integration.split(" -m ", 1)[1].split(" -v ", 1)[0]
     transport = _pytest_step(gate_jobs["transport"])
     assert "-m transport" in transport, transport
@@ -554,6 +554,25 @@ def test_a_transport_node_runs_in_one_job_per_cell(gate_jobs):
         ran = {c["runner_os"] for c in plan["integration"]["include"]}
         kept = {c["runner_os"] for c in plan["transport"]["include"]}
         assert ran - kept <= {"macOS"}, (tier, ran, kept)
+
+
+def test_the_integration_lane_runs_no_stealth_and_no_live_test(gate_jobs):
+    """`tests/test_stealth.py` marks its whole module `stealth` AND `integration`,
+    so `-m integration` ran every offline stealth probe a second time on each cell
+    (the `offline-stealth` job runs them), and selected its `online` live-detector
+    test, which pyproject's marker says is "excluded from every default run and
+    the release gate" (Codex review). The integration lane deselects both; the
+    `offline-stealth` job runs on every cell the integration job runs on.
+    """
+    integration = _pytest_step(gate_jobs["integration"])
+    expr = '-m "integration and not transport and not stealth and not online"'
+    assert expr in integration, integration
+    for tier in (release_evidence.PR_TIER, release_evidence.FULL_TIER):
+        plan = release_evidence.plan_matrices(tier)
+        ran = {c["runner_os"] for c in plan["integration"]["include"]}
+        kept = {c["runner_os"] for c in plan["offline-stealth"]["include"]}
+        assert ran <= kept, (tier, ran, kept)
+    assert '-m "stealth and not online"' in _pytest_step(gate_jobs["offline-stealth"])
 
 
 def test_every_emitting_job_uploads_what_it_emitted(gate_jobs):

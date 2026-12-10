@@ -412,6 +412,11 @@ jobs:
         # (plan_RELEASE §2.2). Step-level env because the `runner` context is
         # not available in job-level env (actionlint [expression]).
         #
+        # `stealth` and `online` are deselected too: tests/test_stealth.py marks its
+        # module `integration`, so its offline probes ran here AND in the
+        # `offline-stealth` job, and its `online` live-detector test (pyproject:
+        # "excluded from every default run and the release gate") ran here.
+        #
         # Every OS deselects `transport`. Every `transport` node is also
         # `integration`-marked, and the `transport` job below runs them on Linux
         # and Windows, so selecting them here ran each a second time on those
@@ -443,7 +448,7 @@ jobs:
         shell: bash
         run: >-
           uv run pytest
-          -m "integration and not transport"
+          -m "integration and not transport and not stealth and not online"
           -v --tb=short --timeout=300 -o faulthandler_timeout=330
           --junitxml=junit.xml -o junit_family=xunit1
         env:
