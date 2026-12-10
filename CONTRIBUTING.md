@@ -55,8 +55,8 @@ forms below are the ones that run.
 ## Run the tests
 
 ```bash
-# unit suite (fast; the pre-push gate) — WORKS on any path:
-.venv\Scripts\python.exe -m pytest -m "not integration" -q
+# unit suite (fast; the pre-push gate, with the CI unit cell's bounds) — WORKS on any path:
+.venv\Scripts\python.exe -m pytest -m "not integration" -q --timeout=600 -o faulthandler_timeout=630
 
 # one file / one test while iterating:
 .venv\Scripts\python.exe -m pytest tests/test_cli.py -q
