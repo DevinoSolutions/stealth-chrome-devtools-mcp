@@ -33,7 +33,11 @@ import asyncio
 import contextlib
 from typing import TYPE_CHECKING
 
-from stealth_chrome_devtools_mcp.embedded import debug_port_guard, tab_open
+from stealth_chrome_devtools_mcp.embedded import (
+    connection_open,
+    debug_port_guard,
+    tab_open,
+)
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -69,6 +73,7 @@ def config_for(
     import nodriver as uc
 
     debug_port_guard.install()  # T-19366: no ``--remote-allow-origins=*``
+    connection_open.install()  # T-26669: one open per connection
     config = uc.Config(
         user_data_dir=user_data_dir,
         headless=headless,

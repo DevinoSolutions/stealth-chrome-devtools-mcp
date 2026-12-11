@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Two callers opening one fresh browser connection at once no longer freeze the backend (T-26669)
+
+- **Defect.** nodriver's `Connection.aopen` checks for a socket, awaits the websocket connect, then stores the socket and starts its listener, with nothing ordering two callers. Two first sends on one new tab (a tool call and the captcha watcher meeting the same tab, for one) each opened a socket; when both connects finished in the same loop turn, both listeners read the same socket. The second `recv` raises `ConcurrencyError` without yielding, nodriver logs it and loops, and the event loop never runs again, so every browser of that backend stops answering. Seen twice in CI on 2026-12-10 (a Linux captcha test and a macOS `new_tab`, each a frozen test and about a million `cannot call recv while another coroutine is already running recv` lines); the always-on captcha watcher of this release makes a second early sender on every new tab.
+- **Changed.** `connection_open.install()` (called where the other launch defaults are set, `browser_connect.install` and `cdp_attach.config_for`) runs `aopen` under a per-connection lock: the second caller waits, then finds the socket open. Only the open is ordered; sends are untouched.
+- **Measured.** Two concurrent `aopen` calls on one connection, fake socket: before, 2 sockets and both listeners on the kept one; after, 1 socket and 1 listener. Not measured: how often the two callers meet on a real browser (40 `new_tab` calls with the watcher on met 0 times on Windows headless).
+- **Pinned** in `tests/test_connection_open.py` (two callers, a failed connect, a cancelled waiter, a reopen after close, idempotent install).
+
 ### A gate cell's identity record says which Python and which Chrome ran, not which were asked for (CI only)
 
 - **Defect** (Codex review). `tools/runner_identity.py --python X` wrote `X` as the cell's Python. `uv python install X` makes X available without selecting it for the project, so a cell could run pytest on another interpreter while its record, and the ledger that compares it with the declared cell, said X. And `tools/resolve_chrome.py` took the Windows Chrome version from the `Application/<version>` directories sorted as text, so `140.0.9.0` beat `140.0.10.0` whenever an update left both.
