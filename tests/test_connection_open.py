@@ -20,7 +20,11 @@ import pytest
 import websockets
 from nodriver.core import connection as nodriver_connection
 
-from stealth_chrome_devtools_mcp.embedded import browser_connect, connection_open
+from stealth_chrome_devtools_mcp.embedded import (
+    browser_connect,
+    cdp_attach,
+    connection_open,
+)
 
 SPIN_LIMIT = 20
 
@@ -153,11 +157,31 @@ async def test_a_closed_connection_is_opened_again(sockets):
         await connection.aclose()
 
 
-def test_install_is_idempotent_and_the_launch_installs_it():
+def test_install_is_idempotent():
     connection_open.install()
     once = nodriver_connection.Connection.aopen
     connection_open.install()
-    browser_connect.install()
 
     assert nodriver_connection.Connection.aopen is once
+    assert connection_open.installed()
+
+
+@pytest.fixture
+def uninstalled(monkeypatch):
+    """``Connection.aopen`` as nodriver ships it, put back after the test."""
+    connection_open.install()
+    raw = getattr(nodriver_connection.Connection.aopen, connection_open._MARKER)
+    monkeypatch.setattr(nodriver_connection.Connection, "aopen", raw)
+    assert not connection_open.installed()
+
+
+def test_the_spawn_path_installs_it(uninstalled):
+    browser_connect.install()
+
+    assert connection_open.installed()
+
+
+def test_the_attach_path_installs_it(uninstalled):
+    cdp_attach.config_for(None, 9222, headless=True)
+
     assert connection_open.installed()
