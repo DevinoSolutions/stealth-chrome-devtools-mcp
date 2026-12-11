@@ -175,6 +175,7 @@ from nodriver.core.tab import Tab
 from nodriver.core.util import get_registered_instances
 
 from stealth_chrome_devtools_mcp.embedded import (
+    connection_open,
     debug_port_guard,
     devtools_port,
     process_exit,
@@ -312,6 +313,7 @@ def installed() -> bool:
 def install() -> None:
     """Give every launched Chrome our connect budget, not nodriver's. Idempotent."""
     debug_port_guard.install()  # T-19366: no ``--remote-allow-origins=*``
+    connection_open.install()  # T-26669: one open per connection
     if installed():
         return
     HTTPApi.get = _patient(HTTPApi.get)
