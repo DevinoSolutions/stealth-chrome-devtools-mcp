@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.80
 
 ### Two callers opening one fresh browser connection at once no longer freeze the backend (T-26669)
 
