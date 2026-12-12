@@ -40,7 +40,7 @@ dependencies = [
     # Error reporting is ON by default against a hardcoded DSN (observability.py),
     # so the SDK is a first-class dependency rather than an extra: a default-on
     # feature that only works when you remember to install something is not on.
-    "sentry-sdk==2.75.0",
+    "sentry-sdk==3.0.2",
     # Imported by the source but reached only transitively (mcp through fastmcp,
     # anyio/starlette/httpx through mcp). Pinned at the locked versions so the
     # wheel installs what the gate tested; tools/check_pinned_imports.py enforces
