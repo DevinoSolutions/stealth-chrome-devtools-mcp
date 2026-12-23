@@ -123,6 +123,21 @@ HOME_URL_HELP = (
     "(read only: never typed on)"
 )
 
+#: What an ``add`` asks for when the command line left it out, before any secret.
+ADD_QUESTIONS = {
+    "label": ("LABEL", "label (a-z, 0-9 and '-'; what agents call it by)"),
+    "site": ("--site", "site this login is for (example.com)"),
+}
+
+
+def add_flags(parser: argparse.ArgumentParser) -> None:
+    """``add``'s ``--home-url`` and ``--with`` (here because ``cli_login`` is at its
+    line cap)."""
+    from stealth_chrome_devtools_mcp import cli_login_method
+
+    parser.add_argument("--home-url", help=HOME_URL_HELP)
+    cli_login_method.add_flag(parser)
+
 
 def refuse_stray_edit_flags(args: argparse.Namespace, provider: bool) -> None:
     """``login edit`` takes the flags of its login's kind and refuses the others."""
@@ -251,14 +266,7 @@ def _ask_add(args: argparse.Namespace) -> None:
     from stealth_chrome_devtools_mcp.cli_login import _fill, _RefusedError, _store
 
     _check_add(args)  # what the flags alone decide, before any question
-    _fill(
-        args,
-        {
-            "label": ("LABEL", "label (a-z, 0-9 and '-'; what agents call it by)"),
-            "site": ("--site", "site this login is for (example.com)"),
-        },
-        also=[] if args.via or args.user else ["--user"],
-    )
+    _fill(args, ADD_QUESTIONS, also=[] if args.via or args.user else ["--user"])
     if args.via:  # what the file cannot change: a label, and not this login's own
         why = _store().problem("label", args.via)
         if why or args.via == args.label:
@@ -451,10 +459,12 @@ def _look(args: argparse.Namespace, backend: dict[str, object]) -> None:
 
 def cmd_add(args: argparse.Namespace) -> int:
     """``stealthy login add``; see the module docstring."""
-    from stealth_chrome_devtools_mcp import cli_style
+    from stealth_chrome_devtools_mcp import cli_login_method, cli_style
 
     _ask_first_word(args)
     _resolve(args)
+    if provider := cli_login_method.ask(args):  # "Sign in with Google": its own path
+        return cli_login_method.add(args, provider)
     _ask_add(args)
     entry = None
     backend = _unlocked_backend(args)

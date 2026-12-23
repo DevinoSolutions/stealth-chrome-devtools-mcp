@@ -658,7 +658,8 @@ def test_add_asks_for_everything_it_was_not_given(term):
     code = term.run(
         "add",
         hidden=[PASSPHRASE, PASSWORD, PASSWORD],
-        typed=["", "example.com", "a@b.co"],  # an empty answer re-asks
+        # an empty answer re-asks; Enter at "how do you sign in" is a password login
+        typed=["", "example.com", "", "a@b.co"],
     )
     assert code == 0, term.err
     entry = decrypted()["example"]  # the label is made from the site
@@ -679,10 +680,11 @@ def test_add_asks_for_everything_it_was_not_given(term):
     assert term.asked == [
         "site or sign-in page (amazon.ca or https://...): ",
         "site or sign-in page (amazon.ca or https://...): ",
+        "choice (1-4; Enter is 1): ",
         "username: ",
     ]
     assert not any("pass" in question for question in term.asked)
-    assert term.order == ["visible"] * 2 + ["hidden", "visible", "hidden", "hidden"]
+    assert term.order == ["visible"] * 3 + ["hidden", "visible", "hidden", "hidden"]
 
 
 def test_a_typed_label_or_page_that_cannot_be_stored_is_asked_for_again(term):

@@ -32,6 +32,8 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 PASSWORD = "Sh0p-Pa55w0rd-marker"
 USER = "shopper@example.com"
 NOTE = "vault is unlocked, no passphrase needed"
+#: The lines `add` prints for "how do you sign in" (the question and its 4 choices).
+HOW_LINES = 5
 NO_BROWSER = "no browser opens in this test"
 LOOKING = "looking at how shop.example signs in (a browser opens; nothing is typed)"
 REAL_WALK = cli_login_pin.walk  # the ``Fleet`` fixture replaces it on the module
@@ -188,10 +190,12 @@ def test_the_note_comes_before_the_questions_so_the_person_knows_none_is_a_passp
 ):
     unlocked_vault()
     assert (
-        term.run("add", "shop.example", hidden=[PASSWORD, PASSWORD], typed=[USER]) == 0
+        term.run("add", "shop.example", hidden=[PASSWORD, PASSWORD], typed=["", USER])
+        == 0
     )
-    assert term.order == ["visible", "hidden", "hidden"]  # username, password, confirm
-    assert term.out.startswith(NOTE + "\n")
+    # how it signs in, then username, password, confirm
+    assert term.order == ["visible", "visible", "hidden", "hidden"]
+    assert term.out.splitlines()[HOW_LINES] == NOTE  # right after that question
 
 
 def test_the_cli_never_prints_the_password_or_the_username(term, fleet):
@@ -544,9 +548,11 @@ def test_the_walk_is_made_before_any_secret_is_asked_for_and_its_hosts_are_store
         "accounts.shop.example",
         [],
     )
-    code = term.run("add", "shop.example", hidden=[PASSWORD, PASSWORD], typed=[USER])
+    code = term.run(
+        "add", "shop.example", hidden=[PASSWORD, PASSWORD], typed=["", USER]
+    )
     assert code == 0, term.err
-    shown = term.out.splitlines()
+    shown = term.out.splitlines()[HOW_LINES:]
     assert shown[:2] == [NOTE, LOOKING]
     assert shown[2] == (
         "sign-in hosts of shop.example: shop.example, www.shop.example, "
@@ -626,7 +632,9 @@ def test_a_host_the_entry_cannot_store_is_dropped_before_any_secret_is_asked_for
 
     monkeypatch.setattr(cli_login_pin, "walk", REAL_WALK)  # the real re-check
     monkeypatch.setattr(cli_login_pin, "_walk", answer)
-    code = term.run("add", "shop.example", hidden=[PASSWORD, PASSWORD], typed=[USER])
+    code = term.run(
+        "add", "shop.example", hidden=[PASSWORD, PASSWORD], typed=["", USER]
+    )
     assert code == 0, term.err
     assert events == ["show", "ask"]
     assert "my_sso" not in term.out + term.err
@@ -659,7 +667,8 @@ def test_add_prints_the_hosts_before_the_prompts_and_where_it_may_be_typed_after
     monkeypatch.setattr(cli_login_pin, "walk", REAL_WALK)
     monkeypatch.setattr(cli_login_pin, "_walk", answer)
     assert (
-        term.run("add", "shop.example", hidden=[PASSWORD, PASSWORD], typed=[USER]) == 0
+        term.run("add", "shop.example", hidden=[PASSWORD, PASSWORD], typed=["", USER])
+        == 0
     )
     [before_prompt] = seen
     assert "sign-in hosts of shop.example" in before_prompt

@@ -173,7 +173,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         help="a host the password may be typed on (repeat; default: the login "
         "URL's host)",
     )
-    add.add_argument("--home-url", help=cli_login_site.HOME_URL_HELP)
+    cli_login_site.add_flags(add)
     add.add_argument("--user", help="the username (asked for when omitted)")
     add.add_argument(
         "--show-username",
