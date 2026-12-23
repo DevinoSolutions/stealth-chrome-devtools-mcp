@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Vault logins: six defects from one night of four failed sign-ins (T-28747)
+
+All four stored logins tried on 2026-12-23 failed, and one was frozen on a rejection that never happened. Each defect below has a test that failed before its fix.
+
+- **A step after the password is not a rejection.** A password-type input on a page reached after the password was submitted (a security-answer page) read as "the login form came back": `rejected`, and the login was frozen. It is now `needs_user` with cause `second_step`, and nothing is frozen, when that page shows NO username field, is another place (host or path, `;params` and a leading `www.` ignored) and shows no new error. The full sign-in form back on any route is still `rejected` and still freezes. Because a password-only page cannot tell a second step from a rejection that moved, a label that ended in `second_step` is held in memory for 15 minutes: another `login` of it answers `needs_user` without loading the page or typing. The hold is cleared by a sign-in and by a backend restart, and writes nothing to the vault. `next` for this cause is `stealthy login why LABEL`, never a command that submits the password again. A path change inside one document is waited on for 8 s before it counts as a step (`login_step.py`).
+- **A lone identifier field is the username.** A sign-in page that asks for the username first, in a `type=text` field with no autocomplete hint, had "no form". The only text-like field of a form with a visible submit, whose words name an identifier and not a search, is now the username (`login_identifier.py`). It is refused when the submit control, the form's `action` or the field's words say subscribe, newsletter, sign up, register, forgot, reset or recover, and it is a WEAK username (`username_strong` false in the probe): a walk takes it last, and a `login_url` wait ends on it only once the page has settled, so a footer box drawn before a script-drawn form is not typed into.
+- **A create-account link is never the way to a sign-in form.** "CREATE A NEWEGG ACCOUNT" was followed as the sign-in link. A control whose words or target say join or register scores 0 unless its words also say sign in (`login_join.py`); join wording on a link whose path is a sign-in page lowers its score by 40 instead.
+- **A slow first frame is not typed into at once.** On a password page whose first frame took 1918 ms, the first typed key raised no input. Before the first key, a first frame slower than 250 ms now re-asserts focus emulation and waits for a quick frame, at most 3 more times and 4 s in all (`login_live.py`). The mechanism behind the lost key is not proven; the trace records `frame_ms` and `woke`.
+- **A signed-in home page is `already_logged_in`.** A site-only login on a signed-in profile walked the "Hello, ... Account" link to a sign-in page and typed. Before a walk, the page is now read twice: a sign-out link on the login's own hosts (hidden menus included), no usable field, and no sign-in offer visible or hidden, on two agreeing readings, answers `already_logged_in` (`login_session.py`). An unparsable link is not a sign-out, and the read goes through the one retrying page reader.
+- **The three device-bound-session flags alone do not refuse a login.** A profile whose only `chrome://flags` experiments are `enable-standard-device-bound-session-credentials`, `...-federated-sessions` and `...-google` was refused as untrusted. Those three, matched exactly with a numeric state, no longer refuse; any other experiment beside them still does (`browser_trust.py`). The backend already turns the same features off by launch switch.
+- **Reviewed** once, independently (1 HIGH, 4 MEDIUM, 8 LOW, all fixed in this change: the HIGH was a rejected password escaping the freeze through the first version of the second-step rule).
+- **Not covered:** a `type=email` newsletter or reset box still counts as a username, as before this change.
+
+### `stealthy vault add` asks how the login signs in (T-28746)
+
+- **Added.** At a terminal, `vault add` asks "how do you sign in to SITE?": password, Google, Microsoft or LinkedIn (`--with` answers it in a script). A provider answer picks that provider's account from the vault, or adds it on the spot (email and password, typed twice), and stores a "sign in with" login through it; before, only `--via LABEL` could. A new provider account is allowed on the provider's own sign-in hosts (`accounts.google.com`, `login.microsoftonline.com`, `login.live.com`), and an existing one that lacks them is used unchanged with a warning that prints the `stealthy login edit LABEL --host ...` command. `--with password --via LABEL` is refused; so is an answer cut off by end of input (`cli_login_method.py`).
+- **Changed for scripts:** none. The question is not asked without a terminal or when `--via`, `--user`, `--login-url`, `--password-stdin` or `--with` is given.
+
 ## 2.1.80
 
 ### Two callers opening one fresh browser connection at once no longer freeze the backend (T-26669)
