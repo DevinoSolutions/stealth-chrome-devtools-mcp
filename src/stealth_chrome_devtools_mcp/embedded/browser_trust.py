@@ -226,9 +226,43 @@ def environment_refusal(environment: dict[str, str] | None) -> str | None:
     return None
 
 
+#: The ``chrome://flags`` experiments that do NOT refuse a login, by exact name: the
+#: three that say whether a session cookie is bound to this device (Device Bound
+#: Session Credentials). They change none of what this module guards (name
+#: resolution, proxying, certificate checking, the same-origin policy, another
+#: party's code in the page), in any of their states, and the product turns the same
+#: features off itself on every launch (``login_persistence.DBSC_FEATURES``). A person
+#: who set them by hand to keep Google signed in (the advice before that existed) had
+#: every vault login refused in the shared ``default`` profile. Read from that
+#: profile's ``Local State`` on 2026-12-23; a list of names, never a pattern.
+SESSION_BINDING_EXPERIMENTS = frozenset(
+    {
+        "enable-standard-device-bound-session-credentials",
+        "enable-standard-device-bound-session-credentials-federated-sessions",
+        "enable-standard-device-bound-session-google",
+    }
+)
+
+
+def _refusing_experiments(enabled: object) -> bool:
+    """Whether ``enabled_labs_experiments`` holds anything but ``name@state`` entries
+    of :data:`SESSION_BINDING_EXPERIMENTS` (a value that is not a list of such
+    strings refuses: what it turns on cannot be told)."""
+    if not enabled:
+        return False
+    if not isinstance(enabled, list):
+        return True
+    for item in enabled:
+        name, at, state = item.partition("@") if isinstance(item, str) else ("", "", "")
+        if not (at and state.isdigit() and name in SESSION_BINDING_EXPERIMENTS):
+            return True
+    return False
+
+
 def profile_refusal(user_data_dir: str | None) -> str | None:
     """Why the profile's ``Local State`` forbids a login (``chrome://flags``
-    experiments are command-line switches by another name), or ``None``."""
+    experiments are command-line switches by another name), or ``None``. The
+    experiments of :data:`SESSION_BINDING_EXPERIMENTS` alone do not."""
     if not user_data_dir:
         return None
     try:
@@ -241,7 +275,7 @@ def profile_refusal(user_data_dir: str | None) -> str | None:
     enabled = (
         browser.get("enabled_labs_experiments") if isinstance(browser, dict) else None
     )
-    if enabled:
+    if _refusing_experiments(enabled):
         return (
             "this browser's profile has chrome://flags experiments turned on; "
             "vault logins are refused in it. They are set in this profile itself "

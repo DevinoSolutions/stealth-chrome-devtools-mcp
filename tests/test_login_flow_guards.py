@@ -211,6 +211,47 @@ def test_chrome_flags_experiments_in_the_profile_refuse(tmp_path):
     assert "chrome://flags" in browser_trust.profile_refusal(str(tmp_path))
 
 
+#: What the owner's shared profile holds (read from it on 2026-12-23): the three
+#: chrome://flags entries that turn Device Bound Session Credentials off.
+SESSION_BINDING = [
+    "enable-standard-device-bound-session-credentials-federated-sessions@3",
+    "enable-standard-device-bound-session-credentials@3",
+    "enable-standard-device-bound-session-google@2",
+]
+
+
+def _experiments(tmp_path, names):
+    (tmp_path / "Local State").write_text(
+        json.dumps({"browser": {"enabled_labs_experiments": names}}), encoding="utf-8"
+    )
+    return browser_trust.profile_refusal(str(tmp_path))
+
+
+def test_the_session_binding_experiments_alone_do_not_refuse(tmp_path):
+    """Found live: the shared ``default`` profile refused every vault login for flags
+    that only say whether a session cookie is bound to the device, which the product
+    turns off itself on every launch."""
+    assert _experiments(tmp_path, SESSION_BINDING) is None
+    for name in SESSION_BINDING:  # in any state Chrome offers
+        assert _experiments(tmp_path, [name.split("@")[0] + "@1"]) is None
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        "allow-insecure-localhost",
+        "enable-standard-device-bound-session-credentials-x@1",  # no prefix match
+        "ENABLE-STANDARD-DEVICE-BOUND-SESSION-GOOGLE@2",  # Chrome writes lower case
+        "enable-standard-device-bound-session-google",  # no state: not Chrome's form
+        "@2",
+        7,
+    ],
+)
+def test_any_other_experiment_beside_them_still_refuses(tmp_path, other):
+    assert "chrome://flags" in _experiments(tmp_path, [*SESSION_BINDING, other])
+    assert "chrome://flags" in _experiments(tmp_path, [other])
+
+
 def test_a_profile_without_experiments_or_state_may_log_in(tmp_path):
     assert browser_trust.profile_refusal(str(tmp_path)) is None
     (tmp_path / "Local State").write_text('{"browser": {}}', encoding="utf-8")
