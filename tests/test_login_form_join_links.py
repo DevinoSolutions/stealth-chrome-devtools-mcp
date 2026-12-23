@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from stealth_chrome_devtools_mcp.embedded import login_form
+from stealth_chrome_devtools_mcp.embedded import login_form, login_join
 
 
 def _everything(_href):
@@ -55,7 +55,10 @@ def test_the_newegg_register_link_is_not_a_candidate():
     ],
 )  # fmt: skip
 def test_a_way_to_create_an_account_is_never_a_candidate(text):
-    assert login_form.rank_links([link(text)], _everything) == []
+    assert login_join.says_join(text)  # the words alone: most score 0 with no rule
+    # with a target that scores on its own, so only the join rule can drop it
+    account = link(text, "https://example.com/account")
+    assert login_form.rank_links([account], _everything) == []
 
 
 @pytest.mark.parametrize(
@@ -74,14 +77,16 @@ def test_a_way_to_create_an_account_is_never_a_candidate(text):
     ],
 )
 def test_an_account_link_that_leads_to_a_registration_page_is_not_a_candidate(href):
+    assert login_join.leads_to_join(href)  # the path alone: most score 0 with no rule
     assert login_form.rank_links([link("My account", href)], _everything) == []
-    assert login_form.rank_links([link("", href)], _everything) == []
 
 
 def test_it_does_not_matter_which_field_says_it():
     by_label = {**link("", None), "label": "Create a Newegg account"}
-    by_title = {**link("", None), "title": "Register"}
+    by_title = {**link("Account", None), "title": "Register"}  # "Account" scores alone
     assert login_form.rank_links([by_label, by_title], _everything) == []
+    assert login_join.says_join("Create a Newegg account")
+    assert login_join.says_join("Register")
 
 
 @pytest.mark.parametrize(
@@ -127,3 +132,36 @@ def test_a_sign_in_page_whose_url_carries_a_register_word_is_still_a_candidate()
         [link("Sign in", "https://example.com/login?next=/register")], _everything
     )
     assert len(got) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "href", "score"),
+    [
+        ("Entre ou cadastre-se", "https://example.com/login", 20),
+        ("My Account / Register", "https://example.com/login", 40),
+        ("Mi cuenta / Registro", "https://example.com/login", 40),
+        ("Registered customers", "https://example.com/login", 20),
+    ],
+)
+def test_a_join_wording_on_a_link_to_a_sign_in_page_is_lowered_not_dropped(
+    text, href, score
+):
+    """The page it leads to IS a sign-in page: the words say it also joins, so it is
+    less likely (by 40), not hidden."""
+    assert login_form.score(link(text, href)) == score
+    assert login_form.rank_links([link(text, href)], _everything) != []
+
+
+@pytest.mark.parametrize(
+    "href",
+    [
+        "https://example.com/register?next=/login",
+        "https://example.com/signup?return=/signin",
+        "https://example.com/join?continue=/login",
+    ],
+)
+def test_a_registration_page_that_names_a_sign_in_page_in_its_query_is_not_one(href):
+    assert (
+        login_form.rank_links([link("Registered customers", href)], _everything) == []
+    )
+    assert login_form.rank_links([link("Join now", href)], _everything) == []

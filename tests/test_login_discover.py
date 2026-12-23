@@ -521,7 +521,8 @@ async def test_a_form_the_login_url_showed_is_not_a_walks_find(web):
         ({**NO_FORM, "password": True}, 0, "form"),
         (USERNAME_STEP, 0, "form"),  # autocomplete=username
         (NEWSLETTER, 0, "weak"),
-        (NEWSLETTER, 1, "form"),  # after a sign-in link was followed
+        (NEWSLETTER, 1, "weak"),  # a guess from a lone field's words: on every page
+        ({**NEWSLETTER, "username_strong": True}, 1, "form"),  # after a sign-in link
         (POSTCODE, 0, "no"),
         (POSTCODE, 1, "form"),  # a one-time-code step, after a link
         (SIGN_UP, 0, "no"),

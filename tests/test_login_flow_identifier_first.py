@@ -46,6 +46,18 @@ PASSWORD_PAGE = """<html><body><form action="/mirakl/password" method="POST">
 POSTCODE_PAGE = """<html><body><form action="/mirakl/authenticate" method="POST">
 <input type="text" name="postcode" placeholder="Postal code">
 <button type="submit">Find a store</button></form></body></html>"""
+#: A footer box that draws before the sign-in form, which a script draws a moment later
+#: (review finding M4). ``{box}`` is the box: the first says "Subscribe"; the second says nothing of
+#: what it is for but an action and a "Go", so it is told apart only by the real form
+#: arriving while the page is still settling.
+EARLY_BOX_PAGE = """<html><body><form action="{action}" method="POST">
+<input type="text" name="email" placeholder="Your email">
+<button type="submit">{button}</button></form><div id="late"></div>
+<script>setTimeout(function () {{ document.getElementById('late').innerHTML =
+'<form action="/mirakl/password" method="POST">'
++ '<input type="text" name="username" autocomplete="username">'
++ '<input type="password" name="password" autocomplete="current-password">'
++ '<button type="submit">Sign in</button></form>'; }}, 1500);</script></body></html>"""
 
 
 @pytest.fixture
@@ -59,6 +71,17 @@ def site():
                 return self._send(200, IDENTIFIER_PAGE)
             if path == "/mirakl/postcode":
                 return self._send(200, POSTCODE_PAGE)
+            if path == "/mirakl/newsletter-first":
+                return self._send(
+                    200,
+                    EARLY_BOX_PAGE.format(
+                        action="/mirakl/newsletter", button="Subscribe"
+                    ),
+                )
+            if path == "/mirakl/lead-first":
+                return self._send(
+                    200, EARLY_BOX_PAGE.format(action="/mirakl/lead", button="Go")
+                )
             return super().do_GET()
 
         def do_POST(self):  # noqa: N802  stdlib override, PERMANENT(interface)
@@ -71,6 +94,8 @@ def site():
                 )
             )
             site.posts.append({"path": self.path, **fields})
+            if self.path in ("/mirakl/newsletter", "/mirakl/lead"):
+                return self._send(200, "<html><body>thanks</body></html>")
             if self.path == "/mirakl/authenticate":
                 return self._send(
                     200, PASSWORD_PAGE.format(user=fields.get("username", ""))
@@ -141,3 +166,18 @@ async def test_an_empty_page_still_says_to_give_the_sign_in_address(site, tmp_pa
         result = await _run(iid)
     assert result["cause"] == "no_form", result
     assert result["next"] == "`stealthy login edit work --login-url https://...`"
+
+
+@pytest.mark.parametrize("page", ["/mirakl/newsletter-first", "/mirakl/lead-first"])
+async def test_a_box_that_draws_before_the_sign_in_form_never_gets_the_username(
+    site, tmp_path, page
+):
+    """A footer newsletter, or any lone email box, that draws before a script-drawn
+    sign-in form: the real form is used, and nothing is posted to the box."""
+    unlocked_vault({"work": _entry(site, page)})
+    async with _browser(tmp_path) as iid:
+        result = await _run(iid)
+        assert result["outcome"] == "logged_in", (result, site.posts)
+        assert await _is_home(iid, site)
+    assert [p["path"] for p in site.posts] == ["/mirakl/password"], site.posts
+    assert site.posts[0]["username"] == USER
