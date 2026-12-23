@@ -47,6 +47,8 @@ CAUSES: dict[str, str] = {
     "typing_failed": "a field did not take the typed text, so nothing was submitted",
     "no_password_step": "the page did not ask for a password after the username",
     "code_needed": "the site asked for a one-time code",
+    "second_step": "the site took the password and is now asking for another step (a "
+    "security question or another check), so nothing was frozen",
     "password_rejected": "the site refused the password (the login is frozen)",
     "not_confirmed": "the password was submitted but the page gave no clear sign of a "
     "signed-in session",
@@ -71,6 +73,7 @@ _FIX: dict[str, str] = {
     "typing_failed": _WATCH,
     "no_password_step": _WATCH,
     "code_needed": _WATCH,
+    "second_step": _WATCH,
     "password_rejected": "`stealthy login edit {label}`",
     "not_confirmed": _WATCH,
     "timed_out": _WATCH,
@@ -85,6 +88,7 @@ _RULES: tuple[tuple[str, str | None, str | None], ...] = (
     ("signed_in", "use_provider", None),
     ("password_rejected", "rejected", None),
     ("code_needed", "needs_totp", None),
+    ("second_step", "needs_user", "now showing another step"),
     ("timed_out", "timed_out", None),
     ("vault_locked", "locked", None),
     ("unknown_login", None, "no stored login named"),

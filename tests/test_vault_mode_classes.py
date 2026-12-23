@@ -997,6 +997,8 @@ NAVIGATION_SITES = {
     ("embedded/login_discover.py", "_walk"): "the home page of the vault entry's own site or login host (a person's, never an agent's), through login_flow's one navigation",
     ("embedded/login_discover.py", "signed_in"): "the home page the walk itself started from (the entry's own site, a person's, never an agent's), through login_flow's one navigation, read only",
     ("embedded/login_discover.py", "_follow"): "a sign-in link found on that site, whose target passed the entry's host gate and is the site, www or the page's own host, through login_flow's one navigation",
+    ("embedded/login_session.py", "already"): "the home page of the vault entry's own site (a person's, never an agent's), through login_flow's one navigation, read only",
+    ("embedded/login_session.py", "_loaded.navigate"): "the walk's own navigation wrapped so the home page just read is not loaded twice: every other URL goes through login_flow's one navigation unchanged",
     ("embedded/login_flow.py", "_navigate"): "THE login navigation: the vault entry's login_url or its site's home page (a person's, never an agent's), or a sign-in link found there whose target passed the entry's host gate",
     ("embedded/login_persistence.py", "_set_restore_pref"): "chrome://settings, the product's own (why WebUI pages are hidden, not blanked)",
     ("embedded/navigation_milestone.py", "_send_navigate.send"): "the navigate tool's URL, after refuse_urls",
