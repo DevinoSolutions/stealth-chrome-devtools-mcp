@@ -16,6 +16,7 @@ from vault_helpers import PASSPHRASE, reset
 USER = "someone@example.test"
 GMAIL = "person@gmail.test"
 MENU = "choice (1-4; Enter is 1): "
+ONE_ACCOUNT = "choice (1-2; Enter is 1): "  # the account, and "another account"
 
 
 @pytest.fixture(autouse=True)
@@ -103,9 +104,9 @@ def test_without_a_terminal_nothing_is_asked(term):
 def test_an_answer_that_is_no_choice_is_asked_again(term):
     init(term)
     google(term)
-    code = term.run("add", "amazon.ca", typed=["9", "x", "2"], hidden=[PASSPHRASE])
+    code = term.run("add", "amazon.ca", typed=["9", "x", "2", ""], hidden=[PASSPHRASE])
     assert code == 0
-    assert term.asked == [MENU, MENU, MENU]
+    assert term.asked == [MENU, MENU, MENU, ONE_ACCOUNT]
     assert "choose a number from 1 to 4" in term.out
 
 
@@ -113,12 +114,14 @@ def test_an_answer_that_is_no_choice_is_asked_again(term):
 
 
 @pytest.mark.parametrize("answer", ["2", "google", "g", "GOOGLE"])
-def test_google_uses_the_one_google_account_and_asks_nothing_else(term, answer):
+def test_google_offers_the_one_google_account_first_and_asks_nothing_else(term, answer):
     init(term)
     google(term)
-    code = term.run("add", "amazon.ca", typed=[answer], hidden=[PASSPHRASE])
+    code = term.run("add", "amazon.ca", typed=[answer, ""], hidden=[PASSPHRASE])
     assert code == 0
-    assert term.asked == [MENU]
+    assert term.asked == [MENU, ONE_ACCOUNT]  # Enter is the account itself
+    assert "1  google  (" + GMAIL + ")" in term.out
+    assert "2  another Google account" in term.out
     assert term.prompts == ["vault passphrase: "]  # no password: the account has it
     assert decrypted()["amazon"] == {
         "kind": "provider",
@@ -137,7 +140,10 @@ def test_an_account_is_known_by_its_site_not_by_its_label(term):
         hidden=[PASSPHRASE, PASSWORD, PASSWORD],
     )  # fmt: skip
     assert code == 0
-    assert term.run("add", "amazon.ca", "--with", "google", hidden=[PASSPHRASE]) == 0
+    code = term.run(
+        "add", "amazon.ca", "--with", "google", typed=[""], hidden=[PASSPHRASE]
+    )
+    assert code == 0
     assert decrypted()["amazon"]["via"] == "work-id"
 
 
@@ -161,8 +167,13 @@ def test_a_login_of_another_site_is_not_offered_as_an_account(term):
         "add", "notgoogle.com", "--user", USER, hidden=[PASSPHRASE, PASSWORD, PASSWORD]
     )
     assert code == 0
-    assert term.run("add", "amazon.ca", "--with", "google", hidden=[PASSPHRASE]) == 0
-    assert decrypted()["amazon"]["via"] == "google"  # the only one, so not asked
+    code = term.run(
+        "add", "amazon.ca", "--with", "google", typed=[""], hidden=[PASSPHRASE]
+    )
+    assert code == 0
+    assert (
+        decrypted()["amazon"]["via"] == "google"
+    )  # the only Google one, Enter picks it
 
 
 # ------------------------------------------------- an account that is not there
@@ -200,9 +211,9 @@ def test_the_next_site_reuses_the_account_that_was_added(term):
     term.run(
         "add", "amazon.ca", typed=["2", GMAIL], hidden=[PASSPHRASE, PASSWORD, PASSWORD]
     )
-    code = term.run("add", "shop.example", typed=["2"], hidden=[PASSPHRASE])
+    code = term.run("add", "shop.example", typed=["2", ""], hidden=[PASSPHRASE])
     assert code == 0
-    assert term.asked == [MENU]
+    assert term.asked == [MENU, ONE_ACCOUNT]
     assert decrypted()["shop"]["via"] == "google"
 
 
@@ -241,7 +252,95 @@ def test_microsoft_and_linkedin_are_accounts_too(term, name, site, extra):
     assert entries["amazon"]["via"] == name
 
 
+def test_the_one_account_can_be_passed_over_for_another(term):
+    init(term)
+    google(term)
+    code = term.run(
+        "add", "amazon.ca", "--with", "google",
+        typed=["2", "google-home", "home@gmail.test"],
+        hidden=[PASSPHRASE, PASSWORD, PASSWORD],
+    )  # fmt: skip
+    assert code == 0
+    assert term.asked[0] == ONE_ACCOUNT
+    assert decrypted()["amazon"]["via"] == "google-home"
+
+
+def test_without_a_terminal_the_only_account_is_used_unasked(term):
+    init(term)
+    google(term)
+    code = term.run(
+        "add", "amazon.ca", "--with", "google",
+        hidden=[PASSPHRASE], stdin=FakeStdin(tty=False),
+    )  # fmt: skip
+    assert code == 0
+    assert term.asked == []
+    assert decrypted()["amazon"]["via"] == "google"
+
+
+# ------------------------------------------------- an account that lacks a host
+
+
+def test_an_account_without_the_sign_in_host_is_warned_about_and_left_alone(term):
+    init(term)
+    google(term)  # `vault add google.com`: google.com and www.google.com only
+    before = decrypted()["google"]
+    code = term.run("add", "amazon.ca", typed=["2", ""], hidden=[PASSPHRASE])
+    assert code == 0
+    assert "accounts.google.com" in term.out
+    assert (
+        "stealthy login edit google --host google.com --host www.google.com "
+        "--host accounts.google.com"
+    ) in term.out
+    assert decrypted()["google"] == before  # nothing was changed
+    assert decrypted()["amazon"]["via"] == "google"
+
+
+def test_an_account_that_has_the_sign_in_host_is_not_warned_about(term):
+    init(term)
+    term.run(
+        "add", "amazon.ca", typed=["2", GMAIL], hidden=[PASSPHRASE, PASSWORD, PASSWORD]
+    )
+    code = term.run("add", "shop.example", typed=["2", ""], hidden=[PASSPHRASE])
+    assert code == 0
+    assert "--host" not in term.out
+
+
 # ------------------------------------------------------------------ refusals
+
+
+def test_with_password_and_via_exclude_each_other(term):
+    init(term)
+    google(term)
+    code = term.run("add", "amazon.ca", "--with", "password", "--via", "google")
+    assert code == 2
+    assert "--with password" in term.err
+    assert "--via" in term.err
+    assert term.prompts == []  # refused before the passphrase
+    assert term.asked == []
+    assert "amazon" not in decrypted()
+
+
+def test_input_that_ends_at_the_account_menu_chooses_nothing(term):
+    init(term)
+    google(term)
+    google(term, label="google-work", user="me@work.test")
+    code = term.run(
+        "add", "amazon.ca", "--with", "google",
+        typed=[EOFError], hidden=[PASSPHRASE],
+    )  # fmt: skip
+    assert code == 1
+    assert "--via LABEL" in term.err
+    assert "amazon" not in decrypted()
+
+
+def test_input_that_ends_at_the_menu_of_the_one_account_chooses_nothing(term):
+    init(term)
+    google(term)
+    code = term.run(
+        "add", "amazon.ca", "--with", "google", typed=[EOFError], hidden=[PASSPHRASE]
+    )
+    assert code == 1
+    assert "amazon" not in decrypted()
 
 
 def test_with_a_provider_refuses_the_flags_of_a_password_login(term):

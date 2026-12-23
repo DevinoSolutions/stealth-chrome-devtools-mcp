@@ -85,6 +85,38 @@ PAGES = {
       <button type=submit>Next</button></form>
       <div style="position:absolute;left:-9999px"><form action="/b">
       <input type=text name=user_name><button type=submit>x</button></form></div>""",
+    # a lone field the page does hint: a hint is not "only an identifier-first guess"
+    "/hinted": """<form action="/a"><input type=text name=whatever autocomplete=username>
+      <button type=submit>Next</button></form>""",
+    "/typed-email": """<form action="/a"><input type=email name=whatever>
+      <button type=submit>Next</button></form>""",
+    # a newsletter box, a sign-up box and a password-reset box (review finding M4): a lone text field
+    # that says "email", in a form that says it is NOT a sign-in (submit words, the
+    # form's action, the field's own words), in the languages login_join reads
+    "/newsletter": """<form><input type=text name=email>
+      <button>Subscribe</button></form>""",
+    "/newsletter-action": """<form action="/newsletter/subscribe" method=post>
+      <input type=text name=email><button type=submit>Go</button></form>""",
+    "/newsletter-field": """<form action="/a"><input type=text name=email
+      placeholder="Your email for our newsletter"><button type=submit>Go</button></form>""",
+    "/signup-value": """<form action="/a"><input type=text name=email>
+      <input type=submit value="Sign up"></form>""",
+    "/register-aria": """<form action="/a"><input type=text name=email>
+      <button type=submit aria-label="Register">&rarr;</button></form>""",
+    "/register-es": """<form action="/a"><input type=text name=email>
+      <button type=submit>Registrarse</button></form>""",
+    "/join-path": """<form action="/join" method=post><input type=text name=email>
+      <button type=submit>Next</button></form>""",
+    "/forgot-action": """<form action="/account/forgot-password" method=post>
+      <input type=text name=email><button type=submit>Next</button></form>""",
+    "/reset-button": """<form action="/a"><input type=text name=email>
+      <button type=submit>Reset my password</button></form>""",
+    "/recover-button": """<form action="/a"><input type=text name=username>
+      <button type=submit>Recover account</button></form>""",
+    "/forgot-fr": """<form action="/a"><input type=text name=identifiant>
+      <button type=submit>Mot de passe oubli&eacute;</button></form>""",
+    "/forgot-es": """<form action="/a"><input type=text name=correo>
+      <button type=submit>Olvid&eacute; mi contrase&ntilde;a</button></form>""",
     # a form that already has a password field: the old rule, unchanged
     "/with-password": """<form action="/a"><input type=text id=u name=whatever>
       <input type=password id=p><button type=submit>Sign in</button></form>""",
@@ -171,6 +203,18 @@ async def test_bestbuys_field_is_the_one_found_and_it_is_not_called_hinted(
 @pytest.mark.parametrize(
     "path",
     [
+        "/newsletter",
+        "/newsletter-action",
+        "/newsletter-field",
+        "/signup-value",
+        "/register-aria",
+        "/register-es",
+        "/join-path",
+        "/forgot-action",
+        "/reset-button",
+        "/recover-button",
+        "/forgot-fr",
+        "/forgot-es",
         "/newegg-home",
         "/not-in-a-form",
         "/search-form",
@@ -209,3 +253,25 @@ async def test_a_form_with_a_password_field_is_read_as_it_always_was(site, tmp_p
         assert await element.apply("(e) => e.id") == "u"
     assert state["username"] is True
     assert state["password"] is True
+
+
+async def test_only_a_field_that_nothing_but_its_words_calls_a_username_is_weak(
+    site, tmp_path
+):
+    """The page gives no hint (no ``autocomplete``, no ``type=email``, no password field
+    after it): ``username_strong`` is false, so a caller that may still see the real
+    form draw can wait for the page to settle before taking it."""
+    async with _tab_on(site, "/bestbuy", tmp_path) as tab:
+        state = await login_form.probe(tab)
+    assert state["username"] is True
+    assert state["username_strong"] is False
+
+
+@pytest.mark.parametrize("path", ["/hinted", "/typed-email", "/with-password"])
+async def test_a_hinted_username_or_one_before_a_password_is_strong(
+    site, tmp_path, path
+):
+    async with _tab_on(site, path, tmp_path) as tab:
+        state = await login_form.probe(tab)
+    assert state["username"] is True
+    assert state["username_strong"] is True

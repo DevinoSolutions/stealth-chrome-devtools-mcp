@@ -656,7 +656,7 @@ async def _find_form(
         _at("waiting for the login form")
         began = time.monotonic()
         state, url = await _wait_for(
-            tab, FIELD_WAIT_S, _has_form, early=login_settle.empty
+            tab, FIELD_WAIT_S, login_form.strong_form, early=login_settle.empty
         )
         waited = time.monotonic() - began
         if not (_has_form(state, url) or _moved_on(url, hosts, str(login_url))):
@@ -667,7 +667,7 @@ async def _find_form(
                 login_trace.note(reload=login_settle.said(waited))
             if not await _navigate(tab, str(login_url)):
                 more = max(RELOAD_WAIT_S, FIELD_WAIT_S - waited)
-                state, url = await _wait_for(tab, more, _has_form)
+                state, url = await _wait_for(tab, more, login_form.strong_form)
         if _has_form(state, url):
             return login_discover.Found(state, url, str(login_url))
         stopped = await _no_form(tab, hosts, str(login_url), url)

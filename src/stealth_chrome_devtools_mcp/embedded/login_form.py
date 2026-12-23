@@ -84,6 +84,7 @@ PROBE_KEYS = (
     "password_new",
     "password_multi",
     "username_hinted",
+    "username_strong",
 )
 
 #: The longest :func:`wait_for_frame` waits for the page to produce a frame.
@@ -269,10 +270,10 @@ const usernames = () => {
 )
 
 #: Answers ``{"username", "password", "otp", "password_has_value", "error",
-#: "password_new", "password_multi", "username_hinted"}``, all booleans. The last
-#: three tell a sign-in form from a sign-up form and from a newsletter box: a password
-#: field the page calls ``new-password``, two or more password fields (a confirmation),
-#: and a field that says ``autocomplete=username``.
+#: "password_new", "password_multi", "username_hinted", "username_strong"}``, all
+#: booleans. The last four tell a sign-in form from a sign-up form and from a newsletter
+#: box: a ``new-password`` field, two or more password fields (a confirmation),
+#: ``autocomplete=username``, and a username more than ``login_identifier``'s guess.
 PROBE_JS = (
     "(() => {"
     + LIB_JS
@@ -288,6 +289,7 @@ PROBE_JS = (
         username_hinted: inputs.some(
             (el) => !isOtp(el) && textual(el) && says(el, 'username')
         ),
+        username_strong: usernames().length > 0 && !identifierOnly(),
     };
 })()"""
 )
@@ -709,6 +711,9 @@ async def error_text(tab: Tab) -> str:
     return " | ".join(found)
 
 
+strong_form = login_identifier.strong_form  # the ready test of a wait for a form
+
+
 def score(record: dict[str, object]) -> int:
     """How much a control looks like a way to a sign-in form (:func:`rank_links`)."""
     return _score(record)
@@ -833,10 +838,14 @@ def _score(record: dict[str, object]) -> int:
         score += _SCORES["href"]
     elif _HREF_ACCOUNT.search(href):
         score += _SCORES["account"] // 2
-    if score and (login_join.says_join(everything) or login_join.leads_to_join(href)):
-        # A way to join, not to enter (``login_join``): it lowers the score of words
-        # that also say "sign in", and is no way at all when nothing else says it.
-        score = score + _SCORES["join"] if _SIGN_IN.search(f"{text} {hint}") else 0
+    registers = login_join.leads_to_join(href)
+    if score and (registers or login_join.says_join(everything)):
+        # A way to join, not to enter (``login_join``): lowered when "sign in" is said
+        # too (its words, or a sign-in page that is not a join one), else no way at all.
+        enters = _SIGN_IN.search(f"{text} {hint}") or (
+            _HREF_SIGN_IN.search(login_join.path_of(href)) and not registers
+        )
+        score = score + _SCORES["join"] if enters else 0
     return score
 
 

@@ -13,6 +13,9 @@ less likely); and an anchor whose PATH is a registration page is the same (the q
 names where to return to, not what the page is). The words are those of the languages
 ``login_form`` already reads (English, French, Spanish, Portuguese, German, Italian,
 Dutch). A leaf: stdlib only.
+
+The same words tell ``login_identifier`` that a lone field is a newsletter, sign-up or
+password-reset box (``forgot``, ``reset``, ``recover`` and their kin are in the list).
 """
 
 from __future__ import annotations
@@ -24,8 +27,9 @@ import urllib.parse
 #: "créer votre compte client" has them after, which the noun's own ``\w*`` takes).
 _GAP = r"(?:\w+\W+){0,3}?"
 
-#: Words that say "make an account" or "join", whole words, in a few languages. The verb
-#: is required for "open"/"get" ("Open account menu" is a menu, not a registration).
+#: Words that say "make an account" or "join", or that the person has lost the way in
+#: ("forgot", "reset", "recover"), whole words, in a few languages. The verb is required
+#: for "open"/"get" ("Open account menu" is a menu, not a registration).
 _WORDS = re.compile(
     r"\bsign[\s-]?up\b|\bregist\w*|\bjoin\b|\bsubscribe\b|newsletter|\bforgot|"
     r"\bcreate\W+" + _GAP + r"account|\bnew\W+account|"
@@ -38,7 +42,10 @@ _WORDS = re.compile(
     r"\bcri(?:ar|e)\W+" + _GAP + r"conta\b|\bnova\W+conta\b|\bcadastr\w*|"
     r"\babrir\W+(?:uma|minha)\W+conta\b|"
     r"\bcrea(?:re)?\W+" + _GAP + r"account|\bnuovo\W+account|"
-    r"\baccount\W+aanmaken|\bmaak\W+" + _GAP + r"account|\bnieuw\W+account",
+    r"\baccount\W+aanmaken|\bmaak\W+" + _GAP + r"account|\bnieuw\W+account|"
+    r"\breset\b|\brecover\w*|\br[ée]cup[ée]r\w*|\brecuper\w*|\br[ée]initialis\w*|"
+    r"\boubli\w*|\bolvid\w*|\bvergessen|\bzur[üu]cksetzen|\besquec\w*|"
+    r"\bredefin\w*|\bdimentic\w*|\bvergeten",
     re.IGNORECASE,
 )
 
@@ -52,19 +59,29 @@ _PATH = re.compile(
 )
 
 
+#: The two patterns above as text, for the page-side script of ``login_identifier``
+#: (its regular expressions are these, so the page and the link ranking agree).
+WORDS = _WORDS.pattern
+PATH = _PATH.pattern
+
+
 def says_join(words: str) -> bool:
     """Whether ``words`` (a control's text, label and title) say it creates an account,
     registers or joins."""
     return _WORDS.search(words) is not None
 
 
+def path_of(href: str) -> str:
+    """The path of the anchor target ``href``, or ``""`` when it cannot be read."""
+    try:
+        return urllib.parse.urlsplit(href).path
+    except ValueError:
+        return ""
+
+
 def leads_to_join(href: str) -> bool:
     """Whether the PATH of the anchor target ``href`` is a registration page."""
-    try:
-        path = urllib.parse.urlsplit(href).path
-    except ValueError:
-        return False
-    return _PATH.search(path) is not None
+    return _PATH.search(path_of(href)) is not None
 
 
-__all__ = ["leads_to_join", "says_join"]
+__all__ = ["PATH", "WORDS", "leads_to_join", "path_of", "says_join"]

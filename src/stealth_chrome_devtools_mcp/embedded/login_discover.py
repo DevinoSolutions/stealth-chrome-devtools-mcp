@@ -155,13 +155,14 @@ def _key(record: dict[str, object]) -> tuple[object, ...]:
 
 def _kind(state: dict[str, bool], hop: int) -> str:
     """``form``, ``weak`` (a username-only page: taken only when nothing better is left
-    to follow) or ``no`` (see the module doc)."""
+    to follow, which is what a username only ``login_identifier`` guessed is on every
+    page) or ``no`` (see the module doc)."""
     if state.get("password_new") or state.get("password_multi"):
         return "no"
     if state.get("password") or state.get("username_hinted"):
         return "form"
-    if state.get("username"):
-        return "form" if hop else "weak"
+    if state.get("username"):  # a guess from a field's words alone is weak on any page
+        return "form" if hop and state.get("username_strong", True) else "weak"
     return "form" if state.get("otp") and hop else "no"
 
 

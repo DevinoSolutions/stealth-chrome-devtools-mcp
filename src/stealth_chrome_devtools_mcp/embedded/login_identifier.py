@@ -19,17 +19,38 @@ text field is far more often a search box or a postcode than a sign-in:
   ``title`` and its ``<label>``) names an identifier: user name or id, login, sign in,
   e-mail, identifier, in a few languages;
 * nothing says it is a search: ``type=search``, a ``role=search`` or ``<search>``
-  ancestor, or "search", "query", "keyword" or ``q`` in those same words.
+  ancestor, or "search", "query", "keyword" or ``q`` in those same words;
+* nothing says the form is NOT a sign-in (review finding M4): the words of its submit
+  control (text, ``value``, ``aria-label``, ``title``), its ``action`` and the field's
+  own say subscribe, newsletter, sign up, register, forgot, reset or recover, and the
+  action's path is not a registration page. Those are ``login_join``'s words and
+  paths, handed to the page as they are, in the languages it reads.
 
-It is still only a text field, so ``login_discover`` takes it as a form last (``weak``
-unless the page also says ``autocomplete=username``). Pinned, with the pages that must
-NOT count, in ``tests/test_login_form_identifier_first.py``. No backslash is used, so
-the string is the same whether Python reads it raw or not.
+It is still only a text field, so it is a WEAK username: the probe's ``username_strong``
+is false for it (true for a field the page hints with ``autocomplete`` or ``type=email``
+and for the one before a password field). ``login_discover`` takes a weak one as a form
+last, on any page of a walk, and a ``login_url`` wait (:func:`strong_form`) ends on it
+only once the page has settled, so a footer box that draws before a script-drawn
+sign-in form is not the form. Pinned, with the pages that must NOT count, in
+``tests/test_login_form_identifier_first.py``. The page-side text has no backslash of
+its own; the two patterns are ``login_join``'s, in JSON.
 """
 
 from __future__ import annotations
 
-JS = """
+import json
+
+from stealth_chrome_devtools_mcp.embedded import login_join
+
+#: ``login_join``'s words and paths as page-side regular expressions.
+_JOIN_JS = (
+    f"const JOIN_WORDS = new RegExp({json.dumps(login_join.WORDS)}, 'i');\n"
+    f"const JOIN_PATH = new RegExp({json.dumps(login_join.PATH)}, 'i');\n"
+)
+
+JS = (
+    _JOIN_JS
+    + """
 // An identifier-first page (login_identifier): ONE text field of a form, no password
 // field yet, that says it is an identifier and does not say it is a search.
 const IDENTIFIER = new RegExp(
@@ -40,10 +61,20 @@ const SEARCHY = new RegExp('search|query|keyword|(^|[^a-z])q([^a-z]|$)', 'i');
 const wordsOf = (el) => ['name', 'id', 'placeholder', 'aria-label', 'title']
     .map((attribute) => attrOf.call(el, attribute) || '')
     .concat(Array.from(el.labels || []).map(textIn)).join(' ');
+// What the form around ``el`` says it is for: its submit controls' words, its action
+// (read as an attribute: a field named ``action`` answers for the property).
+const joinsNotEnters = (el) => {
+    const action = attrOf.call(el.form, 'action') || '';
+    const buttons = submitters(el.form).map((b) => [textIn(b), attrOf.call(b, 'value'),
+        attrOf.call(b, 'aria-label'), attrOf.call(b, 'title')].join(' '));
+    return JOIN_WORDS.test([wordsOf(el), action].concat(buttons).join(' '))
+        || JOIN_PATH.test(action.split(/[?#]/)[0]);
+};
 const identifierFirst = () => {
     if (passwords.length) return [];
     return inputs.filter((el) => {
         if (isOtp(el) || !textual(el) || !el.form || !submits(el)) return false;
+        if (joinsNotEnters(el)) return false;
         const words = wordsOf(el);
         const searchy = el.type === 'search' || SEARCHY.test(words)
             || !!el.closest('[role=search], search');
@@ -52,6 +83,23 @@ const identifierFirst = () => {
         return alone && !searchy && IDENTIFIER.test(words);
     });
 };
+// The username is a guess from the field's words alone: nothing hints it (no
+// ``autocomplete``, no ``type=email``) and no password field follows it.
+const identifierOnly = () => !passwords.length
+    && !inputs.some((el) => !isOtp(el) && textual(el) && named(el))
+    && identifierFirst().length > 0;
 """
+)
 
-__all__ = ["JS"]
+
+def strong_form(state: dict[str, bool], _url: str = "") -> bool:
+    """Whether a reading of the page shows a form to use AT ONCE: a password or one-time
+    code, or a username the page hints. A username that is only a guess from a lone
+    field's words (``username_strong`` false) waits for the page to settle, so the form
+    a script draws a moment later is not passed over for it. A reading without the key
+    (``username_strong``) is a strong one."""
+    username = state["username"] and state.get("username_strong", True)
+    return bool(username or state["password"] or state["otp"])
+
+
+__all__ = ["JS", "strong_form"]

@@ -13,10 +13,13 @@ only ``--via LABEL`` made one, and a person had to know the label. Here ``add`` 
 
 ``1`` (or Enter) is the login it always was. A provider is then matched to the
 account logins the vault holds for it (a password login whose site is the provider's):
-the only one is used, several are listed with their usernames to choose from, and when
-there is none the account's email and password are asked for and stored as a login of
-its own, so the next site that signs in with it asks nothing. ``--with NAME`` answers
-the question on the command line, and is how a script says it.
+at a terminal they are listed with their usernames, with "another account" last, and
+Enter is the first (without a terminal the only one is used, and input that ends picks
+none); when there is none the account's email and password are asked for and stored as
+a login of its own, so the next site that signs in with it asks nothing. An account
+whose hosts lack one the provider asks for its password on (``vault add google.com``
+has no ``accounts.google.com``) is used as it is, with the command that records it.
+``--with NAME`` answers the question on the command line, and is how a script says it.
 
 The question is asked only at a terminal and only when the command line has not
 already said (``--via``, ``--user``, ``--login-url``, ``--password-stdin``). A provider
@@ -136,6 +139,12 @@ def ask(args: argparse.Namespace) -> str | None:
     from stealth_chrome_devtools_mcp.cli_login import _fill, _RefusedError
 
     method = getattr(args, "method", None)
+    if method == PASSWORD and args.via:
+        raise _RefusedError(
+            f"--with {PASSWORD} and --via exclude each other: --via signs in through "
+            "another login, which is not a username and password of its own",
+            code=2,
+        )
     if method in PROVIDERS:
         if stray := _stray(args):
             raise _RefusedError(
@@ -180,27 +189,60 @@ def _account(
 
     provider = PROVIDERS[key]
     have = accounts(provider, entries)
-    terminal = sys.stdin.isatty()
-    if not have and not terminal:
+    if not sys.stdin.isatty():  # nobody to ask: the only account, else a refusal
+        if len(have) == 1:
+            return _warn_hosts(provider, have[0], entries)
+        if have:
+            names = ", ".join(have)
+            raise _RefusedError(
+                f"the vault has {len(have)} {provider.name} accounts ({names})",
+                hint="name the one to sign in through: --via LABEL",
+            )
         raise _RefusedError(
             f"the vault has no {provider.name} account",
             hint=f"add it first: stealthy vault add {provider.site}",
         )
-    if len(have) == 1:
-        return have[0]
-    if have and not terminal:
-        raise _RefusedError(
-            f"the vault has {len(have)} {provider.name} accounts ({', '.join(have)})",
-            hint="name the one to sign in through: --via LABEL",
-        )
     chosen = _NEW
-    if have:
+    if have:  # Enter is the first account, even when it is the only one
         rows = [
             (label, f"{label}  ({entries[label].get('username')})") for label in have
         ]
         rows.append((_NEW, f"another {provider.name} account"))
-        chosen = _menu(f"which {provider.name} account?", rows) or have[0]
-    return chosen if chosen != _NEW else _new_account(args, key, entries)
+        chosen = _menu(f"which {provider.name} account?", rows)
+        if chosen is None:  # input ended: no account is a guess
+            raise _RefusedError(
+                f"no answer to which {provider.name} account",
+                hint="name the one to sign in through: --via LABEL",
+            )
+    if chosen == _NEW:
+        return _new_account(args, key, entries)
+    return _warn_hosts(provider, chosen, entries)
+
+
+def _warn_hosts(
+    provider: Provider, label: str, entries: dict[str, dict[str, object]]
+) -> str:
+    """*label*, after saying so when its login cannot be typed on one of *provider*'s
+    sign-in hosts (a login added as ``vault add google.com`` has only google.com and
+    www.google.com). Nothing is changed: the command that records them is printed."""
+    from stealth_chrome_devtools_mcp import cli_style
+    from stealth_chrome_devtools_mcp.embedded import vault_site
+
+    try:
+        have = vault_site.hosts_of(entries[label])
+    except vault_site.SiteError:
+        return label  # a hand-edited entry: the vault's own check says so
+    missing = [host for host in provider.hosts if host not in have]
+    if missing:
+        edit = vault_site.allow_command(label, [*have, *missing[:-1]], missing[-1])
+        print(
+            cli_style.warn(
+                f"{label!r} cannot be typed on {', '.join(missing)}, where "
+                f"{provider.name} asks for its password"
+            )
+        )
+        print(cli_style.dim(f"  to allow it: {edit}"))
+    return label
 
 
 def _new_account(
