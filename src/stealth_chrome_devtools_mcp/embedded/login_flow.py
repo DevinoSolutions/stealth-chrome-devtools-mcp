@@ -34,8 +34,8 @@ presses. It is in no exception message, log call, return value or audit line, an
 document with the form again, or the same document with the field emptied) is a
 rejected password: the entry is frozen (:func:`vault_store.freeze`) so no caller
 retries it into an account lockout, until a person runs ``stealthy login edit``.
-A username step that does not advance, or a password input on ANOTHER page with no
-new error (:mod:`login_step`), is ``needs_user``, never a freeze.
+A username step that does not advance, or a password input alone on ANOTHER page with
+no new error (:mod:`login_step`, which also holds the label), is ``needs_user``.
 """
 
 from __future__ import annotations
@@ -93,10 +93,13 @@ FORBIDDEN_FLAGS = browser_trust.FORBIDDEN_FLAGS
 FIELD_WAIT_S = 15.0
 OUTCOME_WAIT_S = 15.0
 RELOAD_WAIT_S = 8.0
-#: The longest a whole login may take; a two-step login with every wait spent is about
-#: 70 s, which leaves about 50 s to FIND the form. A site-only entry's walk is bounded
-#: by ``login_discover.SITE_BUDGET_S`` (45 s); a login URL's wait, its second visit
-#: (:data:`FIELD_WAIT_S`, :data:`RELOAD_WAIT_S`) and ``FALLBACK_BUDGET_S`` (25 s): 48 s.
+#: The longest a whole login may take: finding the form, then typing it. Finding it is
+#: at most 50 s: a login URL's wait, its second visit and their re-reads (15 + 8 + 2 s)
+#: and the walk, ``login_session.already``'s look at the home page inside it
+#: (``FALLBACK_BUDGET_S``, 25 s); a site-only entry's look and walk are
+#: ``SITE_BUDGET_S`` (45 s). A two-step login with every wait spent is about 70 s (15 s
+#: after each step, 10 s asking the home page, the rest typing: ``login_live`` waits 4 s
+#: a field at most). 50 + 70 = 120 s.
 LOGIN_BUDGET_S = 120.0
 #: The longest the caller waits for the cleanup (clear, close, verify). The cleanup
 #: itself is not cancelled: it ends the seal when it finishes.
@@ -257,9 +260,12 @@ async def _run(
     if entry.get("frozen"):
         command = login_cause.command(f"stealthy login edit {label}")
         raise ToolError(FROZEN_REFUSAL.format(command=command))
+    if held := login_step.cooling(label):  # a step after the password awaits a person
+        return _answer(label, "needs_user", held, 0)
     answer, windows, closed = await sealed(
         browser_manager, instance_id, lambda tab: _sealed_login(tab, entry)
     )
+    login_step.note(label, *answer)
     result = _answer(label, answer[0], answer[1], windows)
     if not closed:
         result["detail"] = f"{result['detail']}{UNCLOSED_NOTE}"
@@ -680,9 +686,11 @@ async def _find_form(
     trusted = login_discover.trusted_hosts(site)  # + the hosts a person recorded
     if login_url is None:
         trusted |= frozenset(hosts)
+    began = time.monotonic()
     signed, walk = await login_session.already(ops(tab, hosts, site=site), home)
     if signed:
         return "already_logged_in", signed  # a session: no sign-in link is followed
+    budget = login_session.remaining(budget, began)  # the look is part of the walk
     found = await login_discover.discover(walk, home, trusted, budget)
     if isinstance(found, login_discover.Found):
         _FORM_HOST.set(urllib.parse.urlsplit(found.url).hostname or "")
@@ -901,40 +909,32 @@ async def _outcome(
     :data:`_REJECT_SETTLE_S`; an emptied field alone is ``needs_user`` at the end."""
     deadline = time.monotonic() + OUTCOME_WAIT_S
     settled = 0
-    rejection = login_evidence.Rejection(_REJECT_POLLS, _REJECT_SETTLE_S)
+    watch = login_step.Watch(_REJECT_POLLS, _REJECT_SETTLE_S)
     typed_at = baseline.at or baseline.login_url
     while True:
         state, url, loader = await _snapshot(tab, hosts)
         land(hosts, url)
         if loader is None:
             settled = 0
-            rejection.reset()
+            watch.reset()
         else:
             reloaded = loader != before
             if state["otp"] and not state["password"]:
                 return "needs_totp", "a one-time code is being asked for"
             if state["password"]:
                 settled = 0
-                new_error = bool(state.get("error")) and not baseline.error
-                step = login_step.new_step(typed_at, url, new_error)
-                if rejection.confirmed(step or reloaded or new_error):
-                    if step:  # the password was taken: another step, never a freeze
-                        return "needs_user", login_step.SECOND_STEP
-                    return (
-                        "rejected",
-                        "the login form came back after the attempt"
-                        + ("" if reloaded else " with an error showing"),
-                    )
+                if said := watch.read(typed_at, url, state, baseline.error, reloaded):
+                    return said  # a step is never a freeze (:mod:`login_step`)
             elif state["username"] and reloaded:
                 return "needs_user", "the page went back to its first step"
             elif _left(url, hosts) or reloaded:
-                rejection.reset()
+                watch.reset()
                 settled += 1
                 if settled >= _STABLE_POLLS:
                     return await _verdict(tab, hosts, url, baseline)
             else:
                 settled = 0
-                rejection.reset()
+                watch.reset()
         if time.monotonic() >= deadline:
             return "needs_user", "the page gave no clear answer within the time limit"
         await asyncio.sleep(POLL_S)

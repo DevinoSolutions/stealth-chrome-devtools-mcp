@@ -45,7 +45,10 @@ def _signs_out(
     record: dict[str, object], allowed: Callable[[str], bool] | None
 ) -> bool:
     href = str(record.get("href") or "")
-    parts = urllib.parse.urlsplit(href)
+    try:
+        parts = urllib.parse.urlsplit(href)
+    except ValueError:  # ``http://[``: a page can write any href; not a sign-out
+        return False
     scheme = parts.scheme.lower()
     if scheme in ("http", "https"):
         on_logout_path = bool(_LOGOUT_PATH.search(parts.path))
@@ -62,6 +65,13 @@ def _signs_out(
     # A button, an empty or "#" or javascript: href, or a page of the site that is not
     # a logout path: it is what it SAYS, in a few words.
     return _says_sign_out(record)
+
+
+def is_control(record: dict[str, object]) -> bool:
+    """Whether the record names itself in a few words (every words field it has is
+    short): a button or a menu entry, not a sentence of content that mentions it."""
+    fields = [str(record.get(f) or "") for f in ("text", "label", "title")]
+    return any(fields) and all(len(words) <= _CONTROL_WORDS for words in fields)
 
 
 def has_sign_out(

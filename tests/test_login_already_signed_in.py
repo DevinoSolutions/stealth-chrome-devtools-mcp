@@ -14,12 +14,19 @@ on local pages in ``test_login_session_chrome.py``.
 
 from __future__ import annotations
 
+import asyncio
+import time
+from types import SimpleNamespace
+
 import pytest
 
 from stealth_chrome_devtools_mcp.embedded import (
     login_discover,
     login_flow,
+    login_form,
     login_session,
+    login_signout,
+    page_natives,
 )
 
 ENTRY = {"site": "amazon.ca", "hosts": ["www.amazon.ca"], "username": "u"}
@@ -138,3 +145,145 @@ async def test_the_walk_after_a_home_with_no_session_does_not_load_it_again():
     await walk.navigate("https://amazon.ca/")
     await walk.navigate("https://amazon.ca/ap/signin")
     assert loads == ["https://amazon.ca/", "https://amazon.ca/ap/signin"]
+
+
+# ------------------------------------------- a hidden "sign in" is an offer (M3)
+
+HIDDEN_SIGN_IN = {"text": "Sign in", "label": "", "title": "", "href": "/signin"}
+SWITCH = {
+    "text": "Switch Accounts",
+    "label": "",
+    "title": "",
+    "href": "https://www.amazon.ca/ap/signin?switch_account=picker",
+}
+HELP = {
+    "text": "Need help? Learn how to sign in to your account and recover your password",
+    "label": "",
+    "title": "",
+    "href": "https://www.amazon.ca/help/sign-in",
+}
+
+
+def test_a_closed_menu_holding_both_sign_in_and_sign_out_is_not_a_session():
+    """A signed-out header's template: both are in the DOM, neither has a box."""
+    assert not login_session.signed(
+        NO_FIELDS, [HELLO], [SIGN_OUT], _allowed, [SIGN_OUT, HIDDEN_SIGN_IN]
+    )
+
+
+def test_hidden_switch_accounts_on_a_page_with_a_way_out_is_still_a_session():
+    """The amazon.ca signed-in page: its hidden menu holds Switch Accounts and Sign Out."""
+    assert login_session.signed(
+        NO_FIELDS, [HELLO], [SIGN_OUT], _allowed, [SWITCH, SIGN_OUT]
+    )
+
+
+def test_a_long_help_sentence_that_mentions_signing_in_is_content_not_an_offer():
+    assert login_session.signed(
+        NO_FIELDS, [HELLO], [SIGN_OUT], _allowed, [SIGN_OUT, HELP]
+    )
+
+
+# ------------------------------------------- an anchor that cannot be parsed (M1)
+
+
+@pytest.mark.parametrize("href", ["http://[", "https://[::1", "http://[bad]/logout"])
+def test_an_anchor_whose_href_cannot_be_parsed_is_not_a_sign_out(href):
+    row = {"text": "Sign Out", "label": "", "title": "", "href": href}
+    assert login_signout.has_sign_out([row]) is False
+    assert login_signout.has_sign_out([row], _allowed) is False
+
+
+def test_one_unparseable_anchor_does_not_hide_the_others():
+    bad = {"text": "Sign Out", "label": "", "title": "", "href": "http://["}
+    assert login_signout.has_sign_out([bad, SIGN_OUT], _allowed) is True
+    assert login_session.signed(NO_FIELDS, [HELLO], [bad, SIGN_OUT], _allowed)
+
+
+# ------------------------------------------- the one way a page is read (M2)
+
+
+class _Tab:
+    """``send`` answers from a script: the frame tree, then each evaluation."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+
+    async def send(self, _command, **_kwargs):
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def _tree():
+    return SimpleNamespace(frame=SimpleNamespace(id_="F"))
+
+
+def _no_context():
+    from nodriver.core.connection import ProtocolException
+
+    return ProtocolException(
+        {"code": -32000, "message": "Cannot find context with specified id"}
+    )
+
+
+@pytest.fixture
+def _worlds(monkeypatch):
+    async def world(_tab, _frame):
+        return 1
+
+    monkeypatch.setattr(login_form, "_world", world)
+    monkeypatch.setattr(login_form, "CONTEXT_RETRY_S", 0)
+
+    async def never(*_args, **_kwargs):
+        raise AssertionError("a page was read outside login_form._evaluate")
+
+    monkeypatch.setattr(page_natives, "run_in_world", never)
+
+
+async def test_anchors_survive_a_navigation_between_the_world_and_the_read(_worlds):
+    """Chrome -32000 "context with specified id": the world is asked for again."""
+    answer = SimpleNamespace(value=[SIGN_OUT, "not a row"])
+    tab = _Tab(_tree(), _no_context(), (answer, None))
+    assert await login_session.anchors(tab) == [SIGN_OUT]
+
+
+async def test_anchors_of_a_page_with_no_world_are_none(_worlds):
+    tab = _Tab(_tree(), *[_no_context() for _ in range(login_form.CONTEXT_TRIES)])
+    assert await login_session.anchors(tab) == []
+
+
+def test_the_sign_outs_are_the_anchors_that_say_so():
+    assert login_session.sign_outs([HELLO, SIGN_OUT, HIDDEN_SIGN_IN]) == [SIGN_OUT]
+
+
+# ------------------------------------------- the look is part of the walk's budget (L3)
+
+
+async def test_the_walk_gets_the_budget_the_look_at_the_home_page_left(monkeypatch):
+    """``already`` loads and reads the home page BEFORE the walk: its time is the walk's
+    to give up, or a slow site could pass the login's whole budget after the password."""
+    spent = []
+
+    async def already(ops, _home):
+        await asyncio.sleep(0.3)
+        return None, ops
+
+    async def discover(_ops, _home, _trusted, budget):
+        spent.append(budget)
+        return "nothing"
+
+    monkeypatch.setattr(login_session, "already", already)
+    monkeypatch.setattr(login_discover, "discover", discover)
+    await login_flow._find_form(None, dict(ENTRY), HOSTS)
+    assert spent[0] < login_discover.SITE_BUDGET_S - 0.25
+    assert spent[0] > login_discover.SITE_BUDGET_S - 5.0
+
+
+def test_a_walk_is_never_left_with_nothing():
+    long_ago = time.monotonic() - 1000.0
+    assert login_session.remaining(25.0, long_ago) == login_session.WALK_FLOOR_S
+    assert login_session.remaining(25.0, time.monotonic()) == pytest.approx(
+        25.0, abs=0.5
+    )

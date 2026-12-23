@@ -199,11 +199,11 @@ class Web:
         return True
 
 
-async def _no_sign_outs(self, _tab):
-    return []  # a page of this fake has no sign-out anchor (login_session)
+async def _no_anchors(self, _tab):
+    return []  # a page of this fake has no anchor beyond its records (login_session)
 
 
-Web.sign_outs = _no_sign_outs
+Web.anchors = _no_anchors
 
 
 @pytest.fixture
@@ -215,7 +215,7 @@ def web(monkeypatch):
         monkeypatch.setattr(login_form, "probe", site.probe)
         monkeypatch.setattr(login_form, "link_records", site.records)
         monkeypatch.setattr(login_form, "link_element", site.element)
-        monkeypatch.setattr(login_session, "sign_outs", site.sign_outs)
+        monkeypatch.setattr(login_session, "anchors", site.anchors)
         monkeypatch.setattr(login_discover, "synthetic_click", site.click)
         return site
 
@@ -857,10 +857,13 @@ async def test_a_site_only_login_walks_for_its_site_budget_and_a_url_for_the_fal
     web({LOGIN: {}})
     await find(site_entry())
     await find(url_entry(LOGIN, ["accounts.example.com"], "example.com"))
-    assert spent == [
-        ("https://amazon.ca/", login_discover.SITE_BUDGET_S),
-        ("https://accounts.example.com/", login_discover.FALLBACK_BUDGET_S),
+    # the look at the home page (``login_session.already``) comes out of the budget
+    assert [home for home, _budget in spent] == [
+        "https://amazon.ca/",
+        "https://accounts.example.com/",
     ]
+    assert spent[0][1] == pytest.approx(login_discover.SITE_BUDGET_S, abs=2.0)
+    assert spent[1][1] == pytest.approx(login_discover.FALLBACK_BUDGET_S, abs=2.0)
 
 
 def test_finding_the_form_and_typing_it_fit_the_login_budget():

@@ -40,6 +40,11 @@ SIGNED_OUT_ACCOUNT_ONLY = (
 #: A hidden sign-out in the template, and the "Sign in" a signed-out visitor sees.
 SIGNED_OUT_WITH_HIDDEN_SIGN_OUT = """<html><body><a href="/signin">Sign in</a>
 <div style="display:none"><a href="/sign-out">Sign Out</a></div></body></html>"""
+#: A signed-out header's closed menu: "Sign in" and "Sign Out" both in the DOM, neither
+#: with a box, and nothing visible that offers a sign-in.
+SIGNED_OUT_WITH_BOTH_HIDDEN = """<html><body><a href="/account">Account</a>
+<div style="display:none"><a href="/signin">Sign in</a>
+<a href="/sign-out">Sign Out</a></div></body></html>"""
 WITH_A_FORM = """<html><body><form action="/x" method=post>
 <input name=password type=password autocomplete=current-password></form>
 <div style="display:none"><a href="/sign-out">Sign Out</a></div></body></html>"""
@@ -48,6 +53,7 @@ PAGES = {
     "/signed-in": SIGNED_IN_HOME,
     "/account-only": SIGNED_OUT_ACCOUNT_ONLY,
     "/hidden-sign-out-and-sign-in": SIGNED_OUT_WITH_HIDDEN_SIGN_OUT,
+    "/hidden-both": SIGNED_OUT_WITH_BOTH_HIDDEN,
     "/form": WITH_A_FORM,
 }
 
@@ -129,7 +135,8 @@ async def test_a_hidden_sign_out_menu_is_read_and_the_home_is_a_session(
 
 
 @pytest.mark.parametrize(
-    "path", ["/account-only", "/hidden-sign-out-and-sign-in", "/form"]
+    "path",
+    ["/account-only", "/hidden-sign-out-and-sign-in", "/hidden-both", "/form"],
 )
 async def test_a_page_without_the_evidence_is_not_a_session(
     site, tmp_path, loopback, path

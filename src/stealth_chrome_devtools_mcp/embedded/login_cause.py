@@ -47,8 +47,9 @@ CAUSES: dict[str, str] = {
     "typing_failed": "a field did not take the typed text, so nothing was submitted",
     "no_password_step": "the page did not ask for a password after the username",
     "code_needed": "the site asked for a one-time code",
-    "second_step": "the site took the password and is now asking for another step (a "
-    "security question or another check), so nothing was frozen",
+    "second_step": "the site may have taken the password and now asks for another step "
+    "(a security question or another check), so nothing was frozen and the label is "
+    "not tried again for a while",
     "password_rejected": "the site refused the password (the login is frozen)",
     "not_confirmed": "the password was submitted but the page gave no clear sign of a "
     "signed-in session",
@@ -73,7 +74,8 @@ _FIX: dict[str, str] = {
     "typing_failed": _WATCH,
     "no_password_step": _WATCH,
     "code_needed": _WATCH,
-    "second_step": _WATCH,
+    # never a command that submits the password again: read what happened instead
+    "second_step": _WHY,
     "password_rejected": "`stealthy login edit {label}`",
     "not_confirmed": _WATCH,
     "timed_out": _WATCH,
