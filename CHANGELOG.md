@@ -20,6 +20,12 @@ All four stored logins tried on 2026-12-23 failed, and one was frozen on a rejec
 - **Added.** At a terminal, `vault add` asks "how do you sign in to SITE?": password, Google, Microsoft or LinkedIn (`--with` answers it in a script). A provider answer picks that provider's account from the vault, or adds it on the spot (email and password, typed twice), and stores a "sign in with" login through it; before, only `--via LABEL` could. A new provider account is allowed on the provider's own sign-in hosts (`accounts.google.com`, `login.microsoftonline.com`, `login.live.com`), and an existing one that lacks them is used unchanged with a warning that prints the `stealthy login edit LABEL --host ...` command. `--with password --via LABEL` is refused; so is an answer cut off by end of input (`cli_login_method.py`).
 - **Changed for scripts:** none. The question is not asked without a terminal or when `--via`, `--user`, `--login-url`, `--password-stdin` or `--with` is given.
 
+### Dependencies and CI
+
+- **docutils 0.22.4 -> 0.23.2** (a locked transitive dependency through `fastmcp` -> `cyclopts` -> `rich-rst`), for CVE-2026-144963 and CVE-2026-144966 (fixed in 0.23.1). The lock changes that one package only.
+- **pillow 13.0.0 stays**, with CVE-2026-137940 ignored in the security audit: no fixed release existed on 2026-12-23, and the flaw is in `ImageMath` integer divide and modulo, which this package never imports (`PIL.Image` only, for screenshot compression). The ignore is to be dropped when a fixed pillow ships.
+- **CPython 3.14.11 fixed the Proactor teardown itself** (`_call_connection_lost` now guards `shutdown` with `except ConnectionError`). `proactor_teardown` already leaves a body it does not know unpatched and logs one WARNING at start; the test that expected every 3.14 to match the 3.13 reference now expects that refusal on a fixed body. On Windows with Python 3.14.11 or later the patch is therefore not installed and the WARNING is logged; not measured on such a machine.
+
 ## 2.1.80
 
 ### Two callers opening one fresh browser connection at once no longer freeze the backend (T-26669)

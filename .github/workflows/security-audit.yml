@@ -43,5 +43,9 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Export the locked requirements
         run: uv export --frozen --no-hashes --all-extras --no-emit-project -o "$RUNNER_TEMP/locked-requirements.txt"
+      # CVE-2026-137940 (pillow 13.0.0, the newest release, no fixed version on
+      # 2026-12-23): ImageMath integer divide/modulo of INT32_MIN by -1 crashes the
+      # process. This package imports only PIL.Image (take_screenshot's PNG
+      # compression) and never ImageMath. Drop the ignore when a fixed pillow ships.
       - name: pip-audit the locked set
-        run: uvx pip-audit==2.10.1 --requirement "$RUNNER_TEMP/locked-requirements.txt" --no-deps --disable-pip
+        run: uvx pip-audit==2.10.1 --requirement "$RUNNER_TEMP/locked-requirements.txt" --no-deps --disable-pip --ignore-vuln CVE-2026-137940

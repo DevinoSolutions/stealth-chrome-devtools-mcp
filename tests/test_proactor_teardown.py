@@ -22,6 +22,7 @@ Two levels, both held to the same assertion (the socket is closed):
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import socket
 import struct
@@ -99,10 +100,12 @@ RESET = ConnectionResetError(10054, "reset by peer", None, 10054)
 
 class TestTheStockBodyIsRecognised:
     def test_this_pythons_stock_body_matches_a_reference(self):
-        """Every CI Python (3.11-3.13 here, 3.14 compared) is one of the two."""
-        assert proactor_teardown._detach_takes_transport(STOCK) is (
-            sys.version_info >= (3, 13)
-        )
+        """Every CI Python (3.11-3.13 here, 3.14 compared) is one of the two, until
+        CPython fixes the body itself: 3.14.11 wraps ``shutdown`` in
+        ``except ConnectionError``, and that body is refused whole (not patched)."""
+        fixed_upstream = "except ConnectionError" in inspect.getsource(STOCK)
+        expected = None if fixed_upstream else sys.version_info >= (3, 13)
+        assert proactor_teardown._detach_takes_transport(STOCK) is expected
 
     def test_a_body_that_is_neither_is_refused_whole(self):
         def other(self, exc):
