@@ -56,7 +56,12 @@ from nodriver import cdp
 from nodriver.core import element as nodriver_element
 from nodriver.core.connection import ProtocolException
 
-from stealth_chrome_devtools_mcp.embedded import login_join, login_signout, page_natives
+from stealth_chrome_devtools_mcp.embedded import (
+    login_identifier,
+    login_join,
+    login_signout,
+    page_natives,
+)
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 
 if TYPE_CHECKING:
@@ -244,10 +249,13 @@ const errors = () => Array.from(document.querySelectorAll(
 )).filter((el) => visible(el) && (
     attrOf.call(el, 'aria-invalid') === 'true' || textIn(el).trim() !== ''
 ));
+"""
+    + login_identifier.JS
+    + """
 const usernames = () => {
     const direct = inputs.filter((el) => !isOtp(el) && textual(el) && named(el));
     if (direct.length) return direct;
-    if (!passwords.length) return [];
+    if (!passwords.length) return identifierFirst();
     const password = passwords[0];
     const siblings = inputs.filter(
         (el) => el.form === password.form && !isOtp(el) && textual(el)

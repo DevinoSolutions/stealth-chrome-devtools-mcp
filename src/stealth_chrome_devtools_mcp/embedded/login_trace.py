@@ -104,6 +104,12 @@ def start(label: str = "") -> contextvars.Token[_Trace | None]:
     return _CURRENT.set(trace)
 
 
+def label() -> str:
+    """The label of the login now running in this task, or ``""``."""
+    trace = _CURRENT.get()
+    return trace.label if trace is not None else ""
+
+
 def live(label: str) -> list[Step] | None:
     """The steps so far, scrubbed, of the newest login of ``label`` that is still
     running; ``None`` when none is. The same steps its result will carry."""
