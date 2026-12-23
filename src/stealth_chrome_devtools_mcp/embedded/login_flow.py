@@ -12,15 +12,15 @@ OUTCOME, never a credential: ``logged_in``, ``already_logged_in``, ``needs_totp`
    (``background=True``), marked internal and sealed. It is never adopted by
    ``tab_binding``, so the network interceptor and dynamic hooks never arm it;
 3. navigate to the entry's ``login_url`` and wait up to :data:`FIELD_WAIT_S` for a
-   field (:mod:`login_form`); an entry with no ``login_url`` (T-22231) opens its
-   site's home page and finds the form itself (:mod:`login_discover`), and so does
-   one whose ``login_url`` shows no form, from that URL's own host, for less time;
+   field (:mod:`login_form`); an entry with no ``login_url`` (T-22231) opens its site's
+   home page and, unless that is a session (:mod:`login_session`),
+   finds the form itself (:mod:`login_discover`), as does one that shows none;
 4. before EACH field, re-read that frame's URL from the browser (not from page
    script) and require :func:`origin_allowed`; a page that fails it gets nothing
    typed and the call raises;
 5. type with :func:`login_frames.type_checked` (real key events, the field checked
-   before each), :func:`login_frames.before_enter` (focus the field again, re-read where
-   the form sends: after the username too), Enter, wait up to :data:`OUTCOME_WAIT_S`;
+   before each; :func:`login_live.wait` first), :func:`login_frames.before_enter`
+   (field focused again, form target re-read), Enter, wait :data:`OUTCOME_WAIT_S`;
 6. in ``finally``, always: clear every password field, close the tab, drop the
    seal. A call cancelled mid-login still runs the cleanup to its end.
 
@@ -34,7 +34,8 @@ presses. It is in no exception message, log call, return value or audit line, an
 document with the form again, or the same document with the field emptied) is a
 rejected password: the entry is frozen (:func:`vault_store.freeze`) so no caller
 retries it into an account lockout, until a person runs ``stealthy login edit``.
-A username step that does not advance is ``needs_user``, never a freeze.
+A username step that does not advance, or a password input on ANOTHER page with no
+new error (:mod:`login_step`), is ``needs_user``, never a freeze.
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ import contextvars
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from nodriver import cdp
 
@@ -60,8 +61,11 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_freeze,
     login_home,
     login_launch,
+    login_live,
     login_seal,
+    login_session,
     login_settle,
+    login_step,
     login_trace,
     secret_registry,
     tab_open,
@@ -676,9 +680,10 @@ async def _find_form(
     trusted = login_discover.trusted_hosts(site)  # + the hosts a person recorded
     if login_url is None:
         trusted |= frozenset(hosts)
-    found = await login_discover.discover(
-        ops(tab, hosts, site=site), home, trusted, budget
-    )
+    signed, walk = await login_session.already(ops(tab, hosts, site=site), home)
+    if signed:
+        return "already_logged_in", signed  # a session: no sign-in link is followed
+    found = await login_discover.discover(walk, home, trusted, budget)
     if isinstance(found, login_discover.Found):
         _FORM_HOST.set(urllib.parse.urlsplit(found.url).hostname or "")
         return found
@@ -776,16 +781,7 @@ async def _after_username(
     return "needs_user", "the page did not ask for a password after the username"
 
 
-class _Baseline(NamedTuple):
-    """What the page looked like just before Enter on the password."""
-
-    urls: list[str]
-    marks: frozenset[login_evidence.Mark]
-    login_url: str
-    error: bool
-    #: Where the walk to the form started, or ``None`` for an entry's own login URL:
-    #: it decides which page a later visit asks whether the sign-in took.
-    home: str | None = None
+_Baseline = login_step.Baseline
 
 
 async def _password_step(
@@ -803,7 +799,7 @@ async def _password_step(
     url, before = await _main(tab)
     urls = login_evidence.urls_for(hosts, url)
     marks = await login_evidence.session_marks(tab, urls)
-    baseline = _Baseline(urls, marks, form_url, bool(typed.get("error")), home)
+    baseline = _Baseline(urls, marks, form_url, bool(typed.get("error")), home, url)
     _at("checking where the form sends the password, again")
     await login_frames.before_enter(tab, _gate(hosts), field, "password")
     _at("pressing Enter after the password")
@@ -871,7 +867,7 @@ async def _type_into(
         raise ToolError(why)
     value = text.reveal() if isinstance(text, secret_registry.Secret) else str(text)
     _at(f"waiting for the {kind} field's frame")
-    await login_form.wait_for_frame(tab, frame_id)
+    await login_live.wait(tab, frame_id)
     _at(f"typing the {kind}")
     if kind == "username":
         login_trace.typed_username(value)
@@ -906,6 +902,7 @@ async def _outcome(
     deadline = time.monotonic() + OUTCOME_WAIT_S
     settled = 0
     rejection = login_evidence.Rejection(_REJECT_POLLS, _REJECT_SETTLE_S)
+    typed_at = baseline.at or baseline.login_url
     while True:
         state, url, loader = await _snapshot(tab, hosts)
         land(hosts, url)
@@ -919,7 +916,10 @@ async def _outcome(
             if state["password"]:
                 settled = 0
                 new_error = bool(state.get("error")) and not baseline.error
-                if rejection.confirmed(reloaded or new_error):
+                step = login_step.new_step(typed_at, url, new_error)
+                if rejection.confirmed(step or reloaded or new_error):
+                    if step:  # the password was taken: another step, never a freeze
+                        return "needs_user", login_step.SECOND_STEP
                     return (
                         "rejected",
                         "the login form came back after the attempt"

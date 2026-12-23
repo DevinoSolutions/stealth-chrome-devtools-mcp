@@ -23,6 +23,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_form,
     login_launch,
     login_pin,
+    login_session,
     login_signout,
     login_trace,
     vault_site,
@@ -198,6 +199,13 @@ class Web:
         return True
 
 
+async def _no_sign_outs(self, _tab):
+    return []  # a page of this fake has no sign-out anchor (login_session)
+
+
+Web.sign_outs = _no_sign_outs
+
+
 @pytest.fixture
 def web(monkeypatch):
     def make(pages, redirects=None):
@@ -207,10 +215,13 @@ def web(monkeypatch):
         monkeypatch.setattr(login_form, "probe", site.probe)
         monkeypatch.setattr(login_form, "link_records", site.records)
         monkeypatch.setattr(login_form, "link_element", site.element)
+        monkeypatch.setattr(login_session, "sign_outs", site.sign_outs)
         monkeypatch.setattr(login_discover, "synthetic_click", site.click)
         return site
 
     monkeypatch.setattr(login_flow, "POLL_S", 0.0)
+    monkeypatch.setattr(login_session, "POLL_S", 0.0)
+    monkeypatch.setattr(login_session, "WAIT_S", 0.05)
     monkeypatch.setattr(login_flow, "FIELD_WAIT_S", 0.05)
     monkeypatch.setattr(login_flow, "RELOAD_WAIT_S", 0.05)
     monkeypatch.setattr(login_discover, "POLL_S", 0.0)
