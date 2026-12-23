@@ -1,0 +1,211 @@
+"""An identifier-first page: a lone username field is the form (2026-12-23, Best Buy).
+
+Real Chrome on local pages, as ``test_login_form.py``. ``https://marketplace.bestbuy.ca/login``
+(Mirakl) is ONE plain text field, ``<input type=text name=username id=username
+required placeholder="Your login">``, in a ``<form action="/authenticate" method=POST
+autocomplete=off>`` with a "Next" submit button, and no ``autocomplete`` hint on the
+input: the probe read ``username: false`` (a text field counted only beside a password
+field, or when it said ``autocomplete=username`` or was ``type=email``), so the login
+never typed the username and never reached the password step.
+
+The other half is just as pinned: a lone text field is NOT the form when it is a search
+box (Newegg's partner home page has two, outside any form), outside a form, or says
+nothing about being an identifier (a postcode, a first name).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import http.server
+import threading
+
+import pytest
+
+from e2e_helpers import (
+    get_fn,
+    integration_pytestmark,
+    sandbox_kwargs,
+    warmup_once,
+)
+from stealth_chrome_devtools_mcp.embedded import login_form
+from stealth_chrome_devtools_mcp.embedded import tool_runtime as runtime
+
+pytestmark = integration_pytestmark()
+
+#: What the real page serves (field attributes, wrapping form, hidden CSRF token and the
+#: submit button), measured 2026-12-23; no secret and no script.
+BESTBUY = """<form action="/authenticate" method="POST" id="loginForm"
+  class="cssform form-horizontal" autocomplete="off">
+  <input type="hidden" name="_csrf" value="not-a-real-token">
+  <input type="text" id="username" name="username" required="true"
+    class="form-control" placeholder="Your login" value="">
+  <button type="submit" id="submitButton" class="btn btn-lg btn-primary">Next</button>
+</form>"""
+
+PAGES = {
+    "/bestbuy": BESTBUY,
+    # the same page with the field's hints moved to other places
+    "/by-id": """<form action="/a" method=post><input type=text id=login_id>
+      <button type=submit>Next</button></form>""",
+    "/by-aria-label": """<form action="/a" method=post><input type=text
+      aria-label="Email or user ID"><button type=submit>Continue</button></form>""",
+    "/by-placeholder": """<form action="/a" method=post><input type=text
+      placeholder="Your login"><button type=submit>Next</button></form>""",
+    "/by-name-in-french": """<form action="/a" method=post><input type=text
+      name=identifiant><button type=submit>Suivant</button></form>""",
+    "/with-checkbox": """<form action="/a" method=post><input type=text name=username>
+      <label><input type=checkbox name=remember> Remember me</label>
+      <button type=submit>Next</button></form>""",
+    # Newegg's partner home page (measured): two text boxes outside any form, a
+    # checkbox, and a link to register; none is a sign-in form
+    "/newegg-home": """<input type=text placeholder="Search">
+      <input type=checkbox autocomplete=off>
+      <input type=text maxlength=100 placeholder="Find Service" id=partner-search-input>
+      <button type=button>GO</button>
+      <a href="/register">CREATE A NEWEGG ACCOUNT</a>""",
+    "/not-in-a-form": """<input type=text name=username id=u><button>Next</button>""",
+    "/search-form": """<form action="/s"><input type=text name=q placeholder="Search">
+      <button type=submit>Go</button></form>""",
+    "/search-type": """<form action="/s"><input type=search name=username>
+      <button type=submit>Go</button></form>""",
+    "/search-landmark": """<form action="/s" role=search><input type=text name=email>
+      <button type=submit>Go</button></form>""",
+    "/search-by-email": """<form action="/s"><input type=text
+      placeholder="Search by email"><button type=submit>Go</button></form>""",
+    "/postcode": """<form action="/a"><input type=text name=postcode
+      placeholder="Postal code"><button type=submit>Find a store</button></form>""",
+    "/first-name": """<form action="/a"><input type=text name=firstname
+      placeholder="First name"><button type=submit>Subscribe</button></form>""",
+    "/two-text-fields": """<form action="/a"><input type=text name=username>
+      <input type=text name=lastname><button type=submit>Next</button></form>""",
+    "/no-submit": """<form action="/a"><input type=text name=username></form>""",
+    "/hidden-lone": """<form action="/a"><input type=text name=username
+      style="display:none"><button type=submit>Next</button></form>""",
+    "/decoy-beside": """<form action="/a"><input type=text name=username id=real>
+      <button type=submit>Next</button></form>
+      <div style="position:absolute;left:-9999px"><form action="/b">
+      <input type=text name=user_name><button type=submit>x</button></form></div>""",
+    # a form that already has a password field: the old rule, unchanged
+    "/with-password": """<form action="/a"><input type=text id=u name=whatever>
+      <input type=password id=p><button type=submit>Sign in</button></form>""",
+}
+
+
+@pytest.fixture(autouse=True)
+async def _warmup():
+    await warmup_once()
+    yield
+
+
+@pytest.fixture(scope="module")
+def site():
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = PAGES.get(self.path.split("?")[0])
+            self.send_response(200 if body is not None else 404)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write((body or "").encode())
+
+        def log_message(self, *args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+@contextlib.asynccontextmanager
+async def _tab_on(site, path, tmp_path):
+    spawn, close = get_fn("spawn_browser"), get_fn("close_instance")
+    spawned = await spawn(
+        headless=True,
+        user_data_dir=str(tmp_path / "login-form"),
+        **sandbox_kwargs(),
+    )
+    iid = spawned["instance_id"]
+    try:
+        await get_fn("navigate")(instance_id=iid, url=f"{site}{path}")
+        tab = await runtime.browser_manager.get_tab(iid)
+        assert tab is not None
+        yield tab
+    finally:
+        await close(instance_id=iid)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/bestbuy",
+        "/by-id",
+        "/by-aria-label",
+        "/by-placeholder",
+        "/by-name-in-french",
+        "/with-checkbox",
+        "/decoy-beside",
+    ],
+)
+async def test_a_lone_identifier_field_in_a_form_is_the_username(site, tmp_path, path):
+    async with _tab_on(site, path, tmp_path) as tab:
+        state = await login_form.probe(tab)
+        found = await login_form.find_field(tab, "username")
+    assert state["username"] is True
+    assert state["password"] is False
+    assert found is not None
+
+
+async def test_bestbuys_field_is_the_one_found_and_it_is_not_called_hinted(
+    site, tmp_path
+):
+    """The page does not say ``autocomplete=username``, so the walk still takes it only
+    as a last resort (``login_discover._kind``: ``weak``), as a text field alone ever was."""
+    async with _tab_on(site, "/bestbuy", tmp_path) as tab:
+        state = await login_form.probe(tab)
+        element, _frame = await login_form.find_field(tab, "username")
+        assert await element.apply("(e) => e.id") == "username"
+    assert state["username_hinted"] is False
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/newegg-home",
+        "/not-in-a-form",
+        "/search-form",
+        "/search-type",
+        "/search-landmark",
+        "/search-by-email",
+        "/postcode",
+        "/first-name",
+        "/two-text-fields",
+        "/no-submit",
+        "/hidden-lone",
+    ],
+)
+async def test_a_lone_text_field_that_is_not_an_identifier_form_is_not_the_form(
+    site, tmp_path, path
+):
+    async with _tab_on(site, path, tmp_path) as tab:
+        state = await login_form.probe(tab)
+        found = await login_form.find_field(tab, "username")
+    assert state["username"] is False
+    assert found is None
+
+
+async def test_the_decoy_beside_the_real_field_is_not_the_one_typed_into(
+    site, tmp_path
+):
+    async with _tab_on(site, "/decoy-beside", tmp_path) as tab:
+        element, _frame = await login_form.find_field(tab, "username")
+        assert await element.apply("(e) => e.id") == "real"
+
+
+async def test_a_form_with_a_password_field_is_read_as_it_always_was(site, tmp_path):
+    async with _tab_on(site, "/with-password", tmp_path) as tab:
+        state = await login_form.probe(tab)
+        element, _frame = await login_form.find_field(tab, "username")
+        assert await element.apply("(e) => e.id") == "u"
+    assert state["username"] is True
+    assert state["password"] is True

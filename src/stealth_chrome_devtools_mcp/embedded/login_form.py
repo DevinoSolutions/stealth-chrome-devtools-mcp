@@ -56,7 +56,12 @@ from nodriver import cdp
 from nodriver.core import element as nodriver_element
 from nodriver.core.connection import ProtocolException
 
-from stealth_chrome_devtools_mcp.embedded import login_signout, page_natives
+from stealth_chrome_devtools_mcp.embedded import (
+    login_identifier,
+    login_join,
+    login_signout,
+    page_natives,
+)
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 
 if TYPE_CHECKING:
@@ -244,10 +249,13 @@ const errors = () => Array.from(document.querySelectorAll(
 )).filter((el) => visible(el) && (
     attrOf.call(el, 'aria-invalid') === 'true' || textIn(el).trim() !== ''
 ));
+"""
+    + login_identifier.JS
+    + """
 const usernames = () => {
     const direct = inputs.filter((el) => !isOtp(el) && textual(el) && named(el));
     if (direct.length) return direct;
-    if (!passwords.length) return [];
+    if (!passwords.length) return identifierFirst();
     const password = passwords[0];
     const siblings = inputs.filter(
         (el) => el.form === password.form && !isOtp(el) && textual(el)
@@ -791,12 +799,6 @@ _NOT_A_WAY_IN = re.compile(
     r"(avec|con|mit) (google|apple|facebook|microsoft|github)",
     re.IGNORECASE,
 )
-#: A way to join, not to enter: it lowers a score, it does not cancel a "sign in".
-_JOIN = re.compile(
-    r"sign[\s-]?up|register|create (an )?account|subscribe|newsletter|forgot|"
-    r"inscri|cr[ée]er un compte|registrar|crear cuenta|registrieren",
-    re.IGNORECASE,
-)
 _HREF_SIGN_IN = re.compile(
     r"sign[-_]?in|log[-_]?in|logon|connexion|/session/new", re.IGNORECASE
 )
@@ -831,8 +833,10 @@ def _score(record: dict[str, object]) -> int:
         score += _SCORES["href"]
     elif _HREF_ACCOUNT.search(href):
         score += _SCORES["account"] // 2
-    if score and _JOIN.search(everything):
-        score += _SCORES["join"]
+    if score and (login_join.says_join(everything) or login_join.leads_to_join(href)):
+        # A way to join, not to enter (``login_join``): it lowers the score of words
+        # that also say "sign in", and is no way at all when nothing else says it.
+        score = score + _SCORES["join"] if _SIGN_IN.search(f"{text} {hint}") else 0
     return score
 
 
