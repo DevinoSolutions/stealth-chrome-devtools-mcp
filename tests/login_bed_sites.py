@@ -165,6 +165,13 @@ REAUTH_PASSWORD = """<h1>Sign in</h1><p>Alice <a href="/__S__/switch">Change</a>
 
 ALERT = '<div role="alert">Your password is incorrect</div>'
 
+#: A site whose only sign-in is "Continue with Fakegle", a provider on the bed's OTHER
+#: listener (``login_bed_provider``). Its ``/callback`` signs in only for a code the
+#: provider issued.
+FAKEGLE_LOGIN = """<h1>Sign in to Shop</h1>
+<p><a id=fg href="__OTHER__/authorize?back=__MAIN__/callback">Continue with Fakegle</a></p>
+<p><a href="/about">About</a></p>"""
+
 #: shape -> the body of its ``/<shape>/login`` page (signed out).
 LOGIN_PAGES = {
     "single": ONE_FORM,
@@ -184,6 +191,7 @@ LOGIN_PAGES = {
     "frame_cross_origin": '<iframe src="__OTHER__/form" width=500 height=300></iframe>',
     "newegg_both": ONE_FORM,
     "newegg_register_only": ONE_FORM,
+    "provider_site": FAKEGLE_LOGIN,
 }
 SHAPES = (*LOGIN_PAGES, "reauth")
 
@@ -197,6 +205,7 @@ class Bed:
         self.gets: list[str] = []
         self.posts: list[dict[str, str]] = []
         self.sessions: set[str] = set()
+        self.provider = None  #: a ``login_bed_provider.FakeProvider`` on ``other``
         self.main: http.server.ThreadingHTTPServer | None = None
         self.other: http.server.ThreadingHTTPServer | None = None
 
@@ -253,10 +262,20 @@ def _handler(bed: Bed):
                 body.replace("/__S__/", "/")
                 .replace("__U__", user)
                 .replace("__OTHER__", bed.url("", other=True))
+                .replace("__MAIN__", bed.url(""))
+            )
+
+        def _provider_request(self):
+            """Whether this request is for the provider (the ``other`` listener of a bed
+            that has one): the provider's pages are served by it."""
+            return bed.provider is not None and (
+                self.server.server_port == bed.other.server_port
             )
 
         def do_GET(self):
             bed.gets.append(self.path)
+            if self._provider_request():
+                return bed.provider.get(self, bed)
             shape, sub = bed.shape, self.path.split("?")[0].strip("/")
 
             def fill(body):
@@ -267,6 +286,11 @@ def _handler(bed: Bed):
                 return self._send(200, "SIGNED-IN" if signed_in else "SIGNED-OUT")
             if sub == "grant":
                 return self._send(200, "granted", [self._session(shape)])
+            if sub == "callback" and bed.provider is not None:
+                code = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
+                if code.get("code") in bed.provider.codes:
+                    return self._go("/home", [self._session(shape)])
+                return self._send(403, "no", title="Refused")
             if sub == "home":
                 if not signed_in:
                     return self._go("/login")
@@ -333,6 +357,8 @@ def _handler(bed: Bed):
             )
             path = self.path.split("?")[0]
             bed.posts.append({"path": path, **fields})
+            if self._provider_request():
+                return bed.provider.post(self, fields)
             shape, sub = bed.shape, path.strip("/")
             if sub == "user":
                 step = self._fill(shape, PASSWORD_STEP, fields.get("username", ""))

@@ -29,10 +29,12 @@ import asyncio
 import contextlib
 import dataclasses
 import json
+import re
 from pathlib import Path
 
 import pytest
 
+import login_bed_provider as fakegle
 import login_bed_sites as sites
 from e2e_helpers import (
     eval_js,
@@ -45,6 +47,7 @@ from e2e_helpers import (
 from stealth_chrome_devtools_mcp.embedded import (
     backend_registry,
     display_context,
+    login_providers,
     tool_runtime,
     vault_crypto,
     vault_store,
@@ -376,3 +379,196 @@ async def test_a_login_in_the_default_session_reaches_every_new_clone(
         if await _whoami(clone, bed) != "SIGNED-IN":
             problems.append("a clone spawned after default closed: signed out")
     assert not problems, "; ".join(problems) + story
+
+
+# ------------------------------------------------ a provider login that stores no password
+#
+# "Continue with <provider>" for a profile that is ALREADY signed in at the provider by
+# hand (owner, 2026-12-24): the entry holds the site, the provider and the account to
+# pick, and nothing secret. The provider is a fake one on the bed's other listener
+# (``login_bed_provider``), registered for the length of one test through the provider
+# table's data (``login_providers.PROVIDERS``); production lists only real ones.
+
+
+@dataclasses.dataclass(frozen=True)
+class ProviderCase:
+    id: str
+    outcome: str
+    cause: str
+    cookie: bool  #: is the SITE's session cookie in the profile afterwards
+    picked: tuple[str, ...] = ()  #: the accounts the provider was told were chosen
+    posts: tuple[str, ...] = ()  #: exactly the paths POSTed to, on either listener
+    never: tuple[str, ...] = ()  #: paths that must never be requested
+    account: str = fakegle.OWNER  #: what the entry names
+    accounts: tuple[str, ...] = (
+        fakegle.OWNER,
+        fakegle.OTHER,
+    )  #: signed in at the provider
+    provider_session: bool = True  #: the profile is signed in at the provider
+    consent: bool = False
+    allow_consent: bool = False
+    reauth: bool = False
+    grant: bool = False  #: the profile is signed in at the SITE before the login
+    start: str = "login"
+    red: str = ""
+
+
+PROVIDER_CASES = [
+    ProviderCase(
+        "signed_in_and_listed",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OWNER,),
+    ),
+    ProviderCase(
+        "found_through_the_home_page",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OWNER,),
+        start="",
+    ),
+    ProviderCase(
+        "the_second_account_is_picked_by_name",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OTHER,),
+        account=fakegle.OTHER,
+    ),
+    ProviderCase(
+        "the_account_is_matched_without_regard_to_case",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OWNER,),
+        account=fakegle.OWNER.upper(),
+    ),
+    ProviderCase(
+        "provider_signed_out",
+        "needs_user",
+        "provider_signed_out",
+        False,
+        never=("/chooser", "/pick"),
+    ),
+    ProviderCase(
+        "account_not_among_those_signed_in",
+        "needs_user",
+        "provider_account_missing",
+        False,
+        accounts=(fakegle.OTHER, "third@example.test"),
+        never=("/pick",),
+    ),
+    ProviderCase(
+        "consent_shown_and_not_allowed",
+        "needs_user",
+        "provider_consent",
+        False,
+        picked=(),
+        consent=True,
+    ),
+    ProviderCase(
+        "consent_shown_and_allowed",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OWNER,),
+        posts=("/consent",),
+        consent=True,
+        allow_consent=True,
+    ),
+    ProviderCase(
+        "the_provider_asks_for_its_password",
+        "needs_user",
+        "provider_reauth",
+        False,
+        reauth=True,
+        never=("/chooser", "/pick"),
+    ),
+    ProviderCase(
+        "the_site_is_already_signed_in",
+        "already_logged_in",
+        "signed_in",
+        True,
+        grant=True,
+        never=("/authorize", "/chooser", "/pick"),
+    ),
+]
+
+
+def _provider_entry(bed, case):
+    return {
+        "kind": "provider",
+        "site": "127.0.0.1",
+        "provider": "fakegle",
+        "account": case.account,
+        "allow_consent": case.allow_consent,
+        "login_url": bed.url(f"/{case.start}"),
+    }
+
+
+def _fakegle(bed):
+    """The test provider's row in the provider table: Google's selectors, the fake's
+    own origin (the bed's other listener) and the words of its button."""
+    return login_providers.PROVIDERS["google"]._replace(
+        name="Fakegle",
+        origins=(bed.url("", other=True),),
+        button=re.compile(r"\bcontinue with fakegle\b", re.IGNORECASE),
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            case,
+            id=case.id,
+            marks=[pytest.mark.xfail(reason=case.red, strict=True)] if case.red else [],
+        )
+        for case in PROVIDER_CASES
+    ],
+)
+async def test_provider_account(case, bed_for, monkeypatch):
+    bed = bed_for("provider_site")
+    bed.provider = fakegle.FakeProvider(
+        case.accounts, consent=case.consent, reauth=case.reauth
+    )
+    monkeypatch.setitem(login_providers.PROVIDERS, "fakegle", _fakegle(bed))
+    unlocked_vault({bed.shape: _provider_entry(bed, case)})
+    async with _browser() as (iid, _spawned):
+        if case.provider_session:  # a person signed in at the provider by hand
+            await get_fn("navigate")(
+                instance_id=iid, url=bed.url("/signin", other=True)
+            )
+        if case.grant:
+            await get_fn("navigate")(instance_id=iid, url=bed.url("/grant"))
+            assert await _whoami(iid, bed) == "SIGNED-IN"
+        bed.gets.clear()
+        bed.posts.clear()
+        result = await _login(iid, bed.shape)
+        story = _story(result, bed)
+        signed_in = await _whoami(iid, bed) == "SIGNED-IN"
+    entry = vault_store.entry(bed.shape)
+    wrong = []
+    if result.get("outcome") != case.outcome:
+        wrong.append(f"outcome {result.get('outcome')!r}, wanted {case.outcome!r}")
+    if result.get("cause") != case.cause:
+        wrong.append(f"cause {result.get('cause')!r}, wanted {case.cause!r}")
+    if signed_in != case.cookie:
+        wrong.append(f"site session cookie: {signed_in}, wanted {case.cookie}")
+    if tuple(bed.provider.picked) != case.picked:
+        wrong.append(f"accounts picked {bed.provider.picked}, wanted {case.picked}")
+    posted = tuple(post["path"] for post in bed.posts)
+    if posted != case.posts:
+        wrong.append(f"POSTs {posted}, wanted {case.posts}")
+    wrong.extend(
+        f"{path} was requested, and must never be"
+        for path in case.never
+        if bed.fetched(path)
+    )
+    if entry.get("frozen"):
+        wrong.append("the login was frozen: a provider login never is")
+    if "password" in entry or "username" in entry:
+        wrong.append("the entry holds a secret")
+    assert not wrong, "; ".join(wrong) + story
