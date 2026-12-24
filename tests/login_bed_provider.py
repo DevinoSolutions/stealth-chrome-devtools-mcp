@@ -53,8 +53,10 @@ class FakeProvider:
         *,
         consent: bool = False,
         reauth: bool = False,
+        signed_out: tuple[str, ...] = (),
     ) -> None:
         self.accounts = accounts
+        self.signed_out = signed_out  #: listed in the chooser, marked "Signed out"
         self.consent = consent
         self.reauth = reauth
         self.sessions: dict[str, tuple[str, ...]] = {}
@@ -80,10 +82,11 @@ class FakeProvider:
             target = "/pick?" + urllib.parse.urlencode(
                 {"account": account, "back": back}
             )
+            mark = "<div>Signed out</div>" if account in self.signed_out else ""
             rows.append(
                 f'<li><div role=link tabindex=0 data-identifier="{account}" '
                 f'onclick="location.href=\'{html.escape(target)}\'" style="cursor:pointer;'
-                f'padding:8px"><div>Account</div><div>{account}</div></div></li>'
+                f'padding:8px"><div>Account</div><div>{account}</div>{mark}</div></li>'
             )
         rows.append(
             '<li><div role=link tabindex=0 style="cursor:pointer;padding:8px">'

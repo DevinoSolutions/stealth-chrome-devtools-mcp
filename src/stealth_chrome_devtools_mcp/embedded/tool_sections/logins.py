@@ -106,12 +106,16 @@ async def login(instance_id: str, label: str) -> dict[str, object]:
 
     A provider login with an account ("Continue with Google", no password stored)
     needs the browser's profile to be signed in at the provider already, by a
-    person. The backend presses the site's Continue-with-<provider> button, picks
-    the stored account in the provider's chooser and, only when the login allows
-    it, presses the consent button; it never types on the provider's pages. A
-    provider that is signed out, does not list the account or asks for its
-    password or another check is needs_user, with cause provider_signed_out,
-    provider_account_missing or provider_reauth, and nothing is typed or frozen.
+    person. A site that already shows a session is already_logged_in. Otherwise
+    the backend presses the site's Continue-with-<provider> button, picks the
+    stored account in the provider's chooser and, only when the login allows it,
+    presses the consent button; it never types anywhere. A provider that is
+    signed out, does not list the account, asks for its password or another check
+    or shows a consent screen the login does not allow is needs_user, with cause
+    provider_signed_out, provider_account_missing (only a count of the accounts
+    offered is said), provider_reauth or provider_consent; a site with no such
+    button is provider_button_missing and pages that were not read are
+    provider_stuck. Nothing is typed or frozen.
 
     Args:
         instance_id (str): Browser instance ID.

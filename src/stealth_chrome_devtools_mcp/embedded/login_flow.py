@@ -13,8 +13,8 @@ OUTCOME, never a credential: ``logged_in``, ``already_logged_in``, ``needs_totp`
    ``tab_binding``, so the network interceptor and dynamic hooks never arm it;
 3. navigate to the entry's ``login_url`` and wait up to :data:`FIELD_WAIT_S` for a
    field (:mod:`login_form`); an entry with no ``login_url`` (T-22231) opens its site's
-   home page and, unless that is a session (:mod:`login_session`),
-   finds the form itself (:mod:`login_discover`), as does one that shows none;
+   home page and, unless that is a session (:mod:`login_session`), finds the form itself
+   (:mod:`login_discover`), as does one that shows none;
 4. before EACH field, re-read that frame's URL from the browser (not from page
    script) and require :func:`origin_allowed`; a page that fails it gets nothing
    typed and the call raises;
@@ -93,13 +93,11 @@ FORBIDDEN_FLAGS = browser_trust.FORBIDDEN_FLAGS
 FIELD_WAIT_S = 15.0
 OUTCOME_WAIT_S = 15.0
 RELOAD_WAIT_S = 8.0
-#: The longest a whole login may take: finding the form, then typing it. Finding it is
-#: at most 50 s: a login URL's wait, its second visit and their re-reads (15 + 8 + 2 s)
-#: and the walk, ``login_session.already``'s look at the home page inside it
-#: (``FALLBACK_BUDGET_S``, 25 s); a site-only entry's look and walk are
-#: ``SITE_BUDGET_S`` (45 s). A two-step login with every wait spent is about 70 s (15 s
-#: after each step, 10 s asking the home page, the rest typing: ``login_live`` waits 4 s
-#: a field at most). 50 + 70 = 120 s.
+#: The longest a whole login may take: finding the form (at most 50 s: a login URL's
+#: waits and re-reads, 15 + 8 + 2 s, and the walk with ``login_session.already``'s look
+#: inside it, ``FALLBACK_BUDGET_S`` 25 s or a site-only entry's ``SITE_BUDGET_S`` 45 s),
+#: then typing it (a two-step login with every wait spent is about 70 s). 50 + 70 =
+#: 120 s. A provider login (``login_provider_account``) types nothing: about 100 s.
 LOGIN_BUDGET_S = 120.0
 #: The longest the caller waits for the cleanup (clear, close, verify). The cleanup
 #: itself is not cancelled: it ends the seal when it finishes.
@@ -222,8 +220,8 @@ async def run(
 
 def _explain(error: ToolError, outcome: str) -> dict[str, str]:
     """End a refusal's message with its fix and the trace as one line (when a step was
-    taken); the cause, fix and sentence the audit line keeps. Once per error: a
-    provider's login runs another through :func:`run`."""
+    taken); the cause, fix and sentence the audit line keeps. Once per error (a
+    provider's login runs another through :func:`run`)."""
     if done := vars(error).get("login_facts"):
         return done
     login_trace.finish(outcome)
@@ -295,15 +293,13 @@ async def sealed(
     windows = 0
     closed_before = debug_port_guard.closed_windows(browser)
     try:
-        # If the guard ends mid-login (its connection dropped, the browser lives)
-        # the login is cancelled, its cleanup clears what it typed, and the caller
-        # is told why.
+        # A guard that ends mid-login (its connection dropped, the browser lives)
+        # cancels it, its cleanup clears what it typed, and the caller is told why.
         async with debug_port_guard.watch(browser):
-            # Every page wait inside has its own bound, but a CDP call has none:
-            # one Chrome never answers (a key event that opened a popup, a tab that
-            # closed under a command) would hold the login, its seal and the
-            # caller for ever. The whole login is bounded, and the cleanup below
-            # still runs when it is.
+            # A page wait has its own bound but a CDP call has none: one Chrome never
+            # answers (a key event that opened a popup, a tab closed under a command)
+            # would hold the login and its seal for ever. The whole login is bounded,
+            # and the cleanup below still runs when it is.
             budget = asyncio.timeout(LOGIN_BUDGET_S)
             try:
                 async with budget:
@@ -365,8 +361,8 @@ async def _open_sealed_tab(browser: Browser, instance_id: str) -> Tab:
         login_seal.seal_tab(instance_id, str(tab.target.target_id))
         # Headed, a tab opened BEHIND the current one reads hidden and drops keys
         # (Chrome 158, measured): focus emulation (F-1011) fixes that. Never adopted
-        # (``tab_binding``), so armed here, before the first navigation, and kept
-        # clear of the site's own service worker, whose cache an agent can write.
+        # (``tab_binding``), so armed here, before its first navigation, and kept
+        # clear of the site's service worker (its cache is writable by an agent).
         await window_sizing.enable_focus_emulation(tab)
         await tab_open.bypass_service_workers(tab)
     except BaseException:
@@ -416,6 +412,10 @@ async def _provider(
     caller: str,
     entry: dict[str, object],
 ) -> LoginResult:
+    if "via" not in entry:  # signed in at the provider by hand: no password to type
+        from stealth_chrome_devtools_mcp.embedded import login_provider_account as acct
+
+        return await acct.run(browser_manager, instance_id, label, entry)
     via = str(entry["via"])
     login_trace.note(via=via)
     try:

@@ -58,6 +58,8 @@ class Provider(NamedTuple):
     reauth_path: re.Pattern[str]
     #: The words of a consent screen's button that lets the sign-in go on.
     consent: re.Pattern[str]
+    #: The words a chooser row says when its account is listed but no longer signed in.
+    signed_out: re.Pattern[str]
 
 
 _GOOGLE_BUTTON = re.compile(
@@ -81,6 +83,10 @@ PROVIDERS: dict[str, Provider] = {
         reauth_path=re.compile(r"/(challenge|reauth)(/|$)"),
         consent=re.compile(
             r"^(continue|allow|accept|confirm|agree|yes)\b", re.IGNORECASE
+        ),
+        signed_out=re.compile(
+            r"\b(signed out|d[ée]connect[ée]|sesi[óo]n cerrada|abgemeldet)\b",
+            re.IGNORECASE,
         ),
     ),
 }

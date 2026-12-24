@@ -100,7 +100,9 @@ class Ops(NamedTuple):
     or Chrome's own ``net::ERR_`` name), the main frame's ``(URL, loader id)``, the
     host gate on a URL, a note of where the main frame landed
     (``vault_site.DiscoveryHosts.land``), the login's step tracker and the login's
-    ``site`` (``""`` when a refusal need not name a host of it)."""
+    ``site`` (``""`` when a refusal need not name a host of it). ``found`` is the
+    walk's other end: a page it is looking for that is no form (a provider login's
+    "Continue with ..." button), asked of the tab before the form test."""
 
     tab: Tab
     navigate: Callable[[str], Awaitable[str | None]]
@@ -109,6 +111,7 @@ class Ops(NamedTuple):
     land: Callable[[str], None]
     at: Callable[[str], None]
     site: str = ""
+    found: Callable[[Tab], Awaitable[bool]] | None = None
 
 
 class Blocked(NamedTuple):
@@ -200,6 +203,14 @@ def _blocked_link(ops: Ops, records: list[dict[str, object]]) -> Blocked | None:
     return None
 
 
+async def _wanted(ops: Ops, kind: str) -> bool:
+    """Whether the page is the one the walk is after: its form, or, for a walk with a
+    ``found`` question (a provider login's button), what that says instead."""
+    if ops.found is None:
+        return kind == "form"
+    return await ops.found(ops.tab)
+
+
 async def _page(
     ops: Ops, trusted: Container[str], followed: set[tuple[object, ...]], hop: int
 ) -> Found | dict[str, object] | Blocked | str:
@@ -227,7 +238,7 @@ async def _page(
             0
         ] == url:  # a page that changed under the read is re-read
             kind = _kind(state, hop)
-            if kind == "form":
+            if await _wanted(ops, kind):
                 return Found(state, url, url)
             records = await login_form.link_records(ops.tab)
             ranked = login_form.rank_links(

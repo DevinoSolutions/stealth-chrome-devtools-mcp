@@ -408,6 +408,8 @@ class ProviderCase:
     consent: bool = False
     allow_consent: bool = False
     reauth: bool = False
+    signed_out: tuple[str, ...] = ()  #: listed by the chooser as "Signed out"
+    shape: str = "provider_site"  #: the site; "single" has a password form only
     grant: bool = False  #: the profile is signed in at the SITE before the login
     start: str = "login"
     red: str = ""
@@ -450,7 +452,24 @@ PROVIDER_CASES = [
         "needs_user",
         "provider_signed_out",
         False,
+        provider_session=False,
         never=("/chooser", "/pick"),
+    ),
+    ProviderCase(
+        "the_site_has_no_button_for_the_provider",
+        "needs_user",
+        "provider_button_missing",
+        False,
+        shape="single",
+        never=("/authorize",),
+    ),
+    ProviderCase(
+        "the_account_is_listed_but_signed_out",
+        "needs_user",
+        "provider_signed_out",
+        False,
+        signed_out=(fakegle.OWNER,),
+        never=("/pick",),
     ),
     ProviderCase(
         "account_not_among_those_signed_in",
@@ -530,9 +549,12 @@ def _fakegle(bed):
     ],
 )
 async def test_provider_account(case, bed_for, monkeypatch):
-    bed = bed_for("provider_site")
+    bed = bed_for(case.shape)
     bed.provider = fakegle.FakeProvider(
-        case.accounts, consent=case.consent, reauth=case.reauth
+        case.accounts,
+        consent=case.consent,
+        reauth=case.reauth,
+        signed_out=case.signed_out,
     )
     monkeypatch.setitem(login_providers.PROVIDERS, "fakegle", _fakegle(bed))
     unlocked_vault({bed.shape: _provider_entry(bed, case)})
