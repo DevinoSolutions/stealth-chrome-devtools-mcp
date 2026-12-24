@@ -11,6 +11,8 @@ from nodriver import Tab
 from stealth_chrome_devtools_mcp.embedded import (
     click_target,
     control_state,
+    frame_reach,
+    frame_scope,
     page_natives,
     script_evaluation,
     scroll_position,
@@ -246,9 +248,15 @@ class DOMHandler:
         selector: str,
         text_match: str | None = None,
         timeout: int = 10000,  # noqa: ASYNC109  plan_M7
+        frame: str | None = None,
     ) -> dict[str, Any]:
         """
-        Click an element with smart retry logic.
+        Click an element with smart retry logic, in the page or in a frame.
+
+        The selector is searched in the page's own document first, then in its frames
+        (``frame_reach``); ``frame`` (a part of a frame's URL) picks one when several
+        match, and the answer of a click in a frame carries ``frame_url``.
+        ``text_match`` is matched in the page itself, never in a frame.
 
         Where the click WENT belongs to ``click_target``; what lives here is the
         ORDER (F-876). The aim is read once, AFTER ``scroll_into_view`` and
@@ -279,6 +287,7 @@ class DOMHandler:
             text_match (Optional[str]): Match element by text content.
             timeout (int): Timeout in milliseconds, for the whole resolution
                 across re-runs (the text path spends it too).
+            frame (Optional[str]): Part of the URL of the frame to click in.
 
         Returns:
             Dict[str, Any]: where the click went — see ``click_target.record``.
@@ -290,24 +299,35 @@ class DOMHandler:
                 failed after input may have reached the page (at once).
         """
         try:
+            if text_match and frame:
+                raise ToolError("text_match cannot be used with frame")
 
-            async def attempt(budget: float) -> tuple[dict[str, object], str]:
+            async def attempt(
+                budget: float,
+            ) -> tuple[dict[str, object], str, str | None]:
                 if text_match:
-                    element = await resolve_by_text(
+                    found = await resolve_by_text(
                         tab, text_match, best_match=True, timeout=budget
                     )
+                    if not found:
+                        raise ToolError(f"Element not found: {selector}")
+                    at = frame_reach.Reached(tab, None, None, None, found)
                 else:
-                    element = await resolve_element(tab, selector, timeout=budget)
-                if not element:
-                    raise ToolError(f"Element not found: {selector}")
-                await element.scroll_into_view()
-                await asyncio.sleep(0.5)
-                aim = await DOMHandler._aim(element, selector)
-                dispatch = await DOMHandler._dispatch_click(tab, element, selector, aim)
-                return aim, dispatch
+                    at = await frame_reach.find(
+                        tab, selector, frame, budget, resolve_element
+                    )
+                element = at.element
+                with frame_scope.within(at.tab, at.scope):
+                    await element.scroll_into_view()
+                    await asyncio.sleep(0.5)
+                    aim = await DOMHandler._aim(element, selector)
+                    dispatch = await DOMHandler._dispatch_click(
+                        at.tab, element, selector, aim
+                    )
+                return aim, dispatch, at.url
 
             try:
-                aim, dispatch = await retry_detached(
+                aim, dispatch, url = await retry_detached(
                     f"click {selector!r}", attempt, timeout / 1000
                 )
             except Exception as exc:
@@ -329,7 +349,8 @@ class DOMHandler:
                     ) from exc
                 raise
 
-            return click_target.record(selector, aim, dispatch)
+            record = click_target.record(selector, aim, dispatch)
+            return record if url is None else {**record, "frame_url": url}
 
         except Exception as e:
             raise ToolError(f"Failed to click element: {e!s}")
@@ -500,7 +521,8 @@ class DOMHandler:
         parse_newlines: bool = False,
         shift_enter: bool = False,
         guard: Callable[[Any, str | None], Awaitable[None]] | None = None,
-    ) -> bool:
+        frame: str | None = None,
+    ) -> bool | dict[str, Any]:
         """
         Type text with human-like delays and optional newline parsing.
 
@@ -519,6 +541,8 @@ class DOMHandler:
             parse_newlines (bool): If True, parse \n as Enter key presses.
             shift_enter (bool): If True, use Shift+Enter instead of Enter
                 (for chat apps).
+            frame: A part of the URL of the frame the field is in, for a selector
+                that matches in more than one (``frame_reach``).
             guard: Called with the resolved field and the frame it is in (``None``:
                 the page itself) before the first key; it raises to stop the call.
                 ``type_secret`` (:mod:`secret_typing`) is its one user: its host
@@ -526,7 +550,8 @@ class DOMHandler:
                 copy of it.
 
         Returns:
-            bool: True \u2014 the characters were typed AND the page took them.
+            bool: True \u2014 the characters were typed AND the page took them; for a
+                field in a frame, ``{"typed": True, "frame_url": ...}`` instead.
 
         Raises:
             ToolError: the selector resolved to nothing, the element could not
@@ -534,25 +559,24 @@ class DOMHandler:
                 element's text did not move.
         """
         try:
-            element = await resolve_element(tab, selector)
-            if not element:
-                raise ToolError(f"Element not found: {selector}")
+            async with frame_reach.reach(
+                tab, selector, frame, resolve=resolve_element
+            ) as at:
+                if guard is not None:
+                    await guard(at.element, at.frame_id)
 
-            if guard is not None:
-                await guard(element, None)
+                await text_entry.type_lines(
+                    at.tab,
+                    at.element,
+                    selector,
+                    text,
+                    clear_first=clear_first,
+                    delay=delay_ms / 1000,
+                    parse_newlines=parse_newlines,
+                    shift_enter=shift_enter,
+                )
 
-            await text_entry.type_lines(
-                tab,
-                element,
-                selector,
-                text,
-                clear_first=clear_first,
-                delay=delay_ms / 1000,
-                parse_newlines=parse_newlines,
-                shift_enter=shift_enter,
-            )
-
-            return True
+            return True if at.url is None else {"typed": True, "frame_url": at.url}
 
         except Exception as e:
             raise ToolError(f"Failed to type text: {e!s}")

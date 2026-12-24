@@ -93,14 +93,14 @@ def _masking_secrets(func):
     ``execute_script("pw.value")``, ``get_page_content`` and the network record of the
     form's POST, so a guarantee that stops at ``type_secret``'s own return is not one.
     ``section_tool`` is where every return passes, so the masking is here and not in
-    the tools. An error's message is masked in place (``args``), the exception itself
-    is the one that was raised. With nothing registered a call pays one truthiness
-    check and gets its own object back.
+    the tools. An error's message is masked in place (``args``): the exception itself is
+    the one that was raised, with its cause chain, which error classification reads.
+    With nothing registered a call pays one truthiness check and gets its own object
+    back.
     """
 
-    def masked_error(error: Exception) -> Exception:
+    def mask_in_place(error: Exception) -> None:
         error.args = tuple(secret_registry.redact_value(arg) for arg in error.args)
-        return error
 
     if inspect.iscoroutinefunction(func):
 
@@ -109,7 +109,8 @@ def _masking_secrets(func):
             try:
                 return secret_registry.redact_value(await func(*args, **kwargs))
             except Exception as error:
-                raise masked_error(error) from None
+                mask_in_place(error)
+                raise  # the same exception, its cause chain and traceback intact
 
         return async_wrapper
 
@@ -118,7 +119,8 @@ def _masking_secrets(func):
         try:
             return secret_registry.redact_value(func(*args, **kwargs))
         except Exception as error:
-            raise masked_error(error) from None
+            mask_in_place(error)
+            raise
 
     return sync_wrapper
 

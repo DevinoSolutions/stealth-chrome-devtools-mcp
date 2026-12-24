@@ -18,7 +18,7 @@ prose document — plan, finding, or README — can qualify anything.
 > row names.
 
 **Read that number carefully, in both directions.** It does *not* say
-99 tools are untested. Every served tool
+100 tools are untested. Every served tool
 is driven against **real Chrome** by the E2E suite — a set-equality
 tripwire keeps that coverage complete, and §5 shows each tool's actual
 evidence. What those tools lack is a *per-tool* assertion over the
@@ -169,7 +169,7 @@ version. Installing over an existing installation is unqualified.
 
 - served by the registry: **103**
 - `release-qualified-success`: **3**
-- `served-unqualified`: **99**
+- `served-unqualified`: **100**
 - `not-served`: **0**
 
 A tool is `release-qualified-success` only when a row names the precise
@@ -260,6 +260,7 @@ exists at this SHA.
 | `scroll_page` | element-interaction | served-unqualified | E2E-covered against **real Chrome** through the in-process seam; not verified over the stdio transport | F-776 |
 | `select_option` | element-interaction | served-unqualified | E2E-covered against **real Chrome** through the in-process seam; not verified over the stdio transport | E8-1 |
 | `take_screenshot` | element-interaction | served-unqualified | E2E-covered against **real Chrome** through the in-process seam; not verified over the stdio transport | F-776 |
+| `type_secret` | element-interaction | served-unqualified | **none** — an explicit coverage-manifest exemption | F-776 |
 | `type_text` | element-interaction | served-unqualified | E2E-covered against **real Chrome** through the in-process seam; not verified over the stdio transport | E7-1/E8-3/E8-4 |
 | `upload_file` | element-interaction | served-unqualified | E2E-covered against **real Chrome** through the in-process seam; not verified over the stdio transport | F-776 |
 | `wait_for_element` | element-interaction | served-unqualified | E2E-covered against **real Chrome** through the in-process seam; not verified over the stdio transport | F-776 |

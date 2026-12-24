@@ -38,6 +38,7 @@ from e2e_helpers import (
 )
 from stealth_chrome_devtools_mcp.embedded import (
     logging_setup,
+    login_flow,
     secret_registry,
     vault_crypto,
     vault_store,
@@ -98,6 +99,11 @@ def site():
             arm = {"focus": TAKES_FOCUS}.get(query.get("arm", [""])[0], NO_ARM)
             if parts.path == "/signin":
                 self._send(PAGE.replace("{action}", action).replace("__ARM__", arm))
+            elif parts.path == "/framed":
+                self._send(
+                    f'<html><body><iframe src="{query["src"][0]}" width=420 '
+                    "height=240></iframe></body></html>"
+                )
             else:
                 self._send("<html><body>ok</body></html>")
 
@@ -395,5 +401,99 @@ async def test_the_vault_file_is_refused_as_a_source_and_nothing_is_typed(
             )
 
         assert await eval_js(iid, "document.getElementById('pw').value") == ""
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def _open_framed(site, top_host: str, frame_host: str) -> str:
+    """A page on ``top_host`` whose only sign-in form is an iframe on ``frame_host``
+    (another site, so Chrome serves it from another process)."""
+    spawned = await get_fn("spawn_browser")(headless=True, **sandbox_kwargs())
+    iid = spawned["instance_id"]
+    src = urllib.parse.quote(site.url("/signin", host=frame_host), safe="")
+    await navigate_and_settle(iid, site.url(f"/framed?src={src}", host=top_host))
+    return iid
+
+
+async def _typed_in_the_frame(site, tmp_path, outside, backend_log, caplog, iid, hosts):
+    unlocked_vault(
+        {"work": password_entry(site=hosts[0], hosts=hosts, password=SECRET)}
+    )
+    answer = await get_fn("type_secret")(
+        instance_id=iid, selector="#pw", source="vault:work"
+    )
+    assert answer["typed"] is True
+    await _submit(iid, site)
+    assert [post["password"] for post in site.posts] == [SECRET]
+    assert (
+        await _everywhere_else(iid, tmp_path, outside, answer, backend_log, caplog)
+        == []
+    )
+    return answer
+
+
+async def test_a_vault_password_is_typed_into_a_frame_of_the_page_its_login_allows(
+    site, tmp_path, outside, tmp_empty_root, backend_log, caplog
+):
+    """The production host gate (http only on 127.0.0.1) with a same-process frame."""
+    caplog.set_level(logging.DEBUG)
+    iid = await _open_framed(site, "127.0.0.1", "127.0.0.1")
+    try:
+        answer = await _typed_in_the_frame(
+            site, tmp_path, outside, backend_log, caplog, iid, ["127.0.0.1"]
+        )
+        assert answer["frame_url"] == site.url("/signin")
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_a_vault_password_is_typed_into_a_frame_another_process_serves(
+    site, tmp_path, outside, tmp_empty_root, backend_log, caplog, monkeypatch
+):
+    """The gate's scheme rule is relaxed for the test (it admits ``https`` and
+    ``127.0.0.1`` only, and one loopback address cannot be two sites); what is under
+    test is that the field's own frame, an out-of-process one, is the URL judged."""
+
+    def any_scheme(url: str, hosts: list[str]) -> bool:
+        return urllib.parse.urlsplit(url).hostname in hosts
+
+    monkeypatch.setattr(login_flow, "origin_allowed", any_scheme)
+    caplog.set_level(logging.DEBUG)
+    iid = await _open_framed(site, "a.localhost", "b.localhost")
+    try:
+        answer = await _typed_in_the_frame(
+            site,
+            tmp_path,
+            outside,
+            backend_log,
+            caplog,
+            iid,
+            ["a.localhost", "b.localhost"],
+        )
+        assert answer["frame_url"] == site.url("/signin", "b.localhost")
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_a_vault_password_is_not_typed_into_a_frame_on_a_host_its_login_does_not_allow(
+    site, tmp_empty_root
+):
+    iid = await _open_framed(site, "a.localhost", "b.localhost")
+    unlocked_vault(
+        {
+            "work": password_entry(
+                site="a.localhost", hosts=["a.localhost"], password=SECRET
+            )
+        }
+    )
+    try:
+        with pytest.raises(ToolError, match="the form's frame") as c:
+            await get_fn("type_secret")(
+                instance_id=iid, selector="#pw", source="vault:work"
+            )
+
+        assert not _leaks("the refusal", str(c.value))
+        await _submit(iid, site)  # the frame's own button: the form posts what it holds
+        assert [post["password"] for post in site.posts] == [""]
     finally:
         await get_fn("close_instance")(instance_id=iid)

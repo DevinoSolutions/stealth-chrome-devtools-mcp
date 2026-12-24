@@ -106,3 +106,37 @@ async def test_nothing_registered_changes_nothing():
         return payload
 
     assert await reads() is payload
+
+
+async def test_an_error_keeps_its_cause_chain_and_stays_the_same_exception():
+    """Error classification (what Sentry drops, what a caller retries) walks
+    ``__cause__``: the masking must not cut it."""
+    secret_registry.register(MARKER)
+    cause = ValueError("the underlying failure")
+    raised = ToolError(f"failed with {MARKER}")
+
+    @_tool
+    async def fails():
+        raise raised from cause
+
+    with pytest.raises(ToolError) as caught:
+        await fails()
+
+    assert caught.value is raised
+    assert caught.value.__cause__ is cause
+    assert MARKER not in str(caught.value)
+
+
+def test_a_sync_error_keeps_its_cause_chain_too():
+    secret_registry.register(MARKER)
+    cause = ValueError("the underlying failure")
+
+    @_tool
+    def fails():
+        raise ToolError(f"failed with {MARKER}") from cause
+
+    with pytest.raises(ToolError) as caught:
+        fails()
+
+    assert caught.value.__cause__ is cause
+    assert MARKER not in str(caught.value)

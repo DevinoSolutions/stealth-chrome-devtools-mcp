@@ -204,16 +204,18 @@ async def type_secret(  # noqa: PLR0913  PERMANENT(the tool's own arguments)
     type_text: TypeText,
     clear_first: bool = True,
     delay_ms: int = 50,
+    frame: str | None = None,
 ) -> dict[str, object]:
     """Type the secret ``source`` names into ``selector`` through ``type_text`` (the
-    DOM handler's own), and answer ``{"typed": True}``."""
+    DOM handler's own), and answer what it answered: ``{"typed": True}``, with the
+    ``frame_url`` of a field that is in a frame."""
     loaded = await asyncio.to_thread(load, source)
 
     async def guard(field: Field, frame_id: str | None) -> None:
         await gate(tab, loaded, field, frame_id)
 
     try:
-        await type_text(
+        answer = await type_text(
             tab,
             selector,
             loaded.secret.reveal(),
@@ -222,8 +224,9 @@ async def type_secret(  # noqa: PLR0913  PERMANENT(the tool's own arguments)
             False,
             False,
             guard=guard,
+            frame=frame,
         )
     except ToolError as error:
         # Whatever deeper code said, nothing registered leaves in it.
         raise ToolError(secret_registry.redact(str(error))) from None
-    return {"typed": True}
+    return answer if isinstance(answer, dict) else {"typed": True}

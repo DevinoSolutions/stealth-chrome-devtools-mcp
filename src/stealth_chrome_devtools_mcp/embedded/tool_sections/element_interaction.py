@@ -123,15 +123,20 @@ async def click_element(
     selector: str,
     text_match: str | None = None,
     timeout: int = 10000,
+    frame: str | None = None,
 ) -> dict[str, Any]:
     """
     Click an element, and report where the click actually went.
 
     Args:
         instance_id (str): Browser instance ID.
-        selector (str): CSS selector or XPath.
-        text_match (Optional[str]): Click element with matching text.
+        selector (str): CSS selector or XPath. One the page itself does not match is
+            searched in its frames (same-origin, cross-origin and nested ones); the
+            answer then carries "frame_url". A selector that matches in more than one
+            frame is refused, naming them: pass frame to pick one.
+        text_match (Optional[str]): Click element with matching text (in the page itself, never in a frame).
         timeout (int): Timeout in ms (default 10000, max 60000). Clicks rarely need more than 5s — only increase for dynamically loaded elements. Values above 60000 are capped.
+        frame (Optional[str]): A part of the URL of the frame to click in (query included), for a selector that matches in several frames.
 
     Returns:
         Dict[str, Any]: {"selector", "dispatch", "point", "size", "target", "hit",
@@ -147,7 +152,7 @@ async def click_element(
     timeout = rt._clamp_timeout(timeout, default=10_000)
     tab = await _require_tab(rt.browser_manager, instance_id)
     return await rt._with_cdp_timeout(
-        rt.dom_handler.click_element(tab, selector, text_match, timeout),
+        rt.dom_handler.click_element(tab, selector, text_match, timeout, frame),
         instance_id=instance_id,
     )
 
@@ -223,31 +228,44 @@ async def type_text(
     delay_ms: int = 50,
     parse_newlines: bool = False,
     shift_enter: bool = False,
-) -> bool:
+    frame: str | None = None,
+) -> bool | dict[str, Any]:
     """
     Type text into an input field.
 
     Args:
         instance_id (str): Browser instance ID.
-        selector (str): CSS selector or XPath.
+        selector (str): CSS selector or XPath. One the page itself does not match is
+            searched in its frames (same-origin, cross-origin and nested ones), so a
+            sign-in form in an iframe is typed into like any other. A selector that
+            matches in more than one frame is refused, naming them: pass frame.
         text (str): Text to type.
         clear_first (bool): Clear field before typing.
         delay_ms (int): Delay between keystrokes in milliseconds.
         parse_newlines (bool): If True, parse \n as Enter key presses.
         shift_enter (bool): If True, use Shift+Enter instead of Enter (for chat apps).
+        frame (Optional[str]): A part of the URL of the frame the field is in (query included), for a selector that matches in several frames.
 
     Returns:
-        bool: True — the characters were typed AND the field's own read-back
-            showed them land. Raises if the element's text did not move (a
-            readonly/range/color control, a non-editable element, or a script
-            that cancels the input).
+        bool | Dict[str, Any]: True — the characters were typed AND the field's own
+            read-back showed them land. For a field in a frame,
+            {"typed": True, "frame_url": ...} (the frame's URL without its query).
+            Raises if the element's text did not move (a readonly/range/color control,
+            a non-editable element, or a script that cancels the input).
     """
     if isinstance(delay_ms, str):
         delay_ms = int(delay_ms)
     tab = await _require_tab(rt.browser_manager, instance_id)
     return await rt._with_cdp_timeout(
         rt.dom_handler.type_text(
-            tab, selector, text, clear_first, delay_ms, parse_newlines, shift_enter
+            tab,
+            selector,
+            text,
+            clear_first,
+            delay_ms,
+            parse_newlines,
+            shift_enter,
+            frame=frame,
         ),
         timeout=60,
         instance_id=instance_id,
@@ -260,6 +278,7 @@ async def type_secret(
     source: str,
     clear_first: bool = True,
     delay_ms: int = 50,
+    frame: str | None = None,
 ) -> dict[str, Any]:
     """
     Type a secret you cannot see into an input field.
@@ -272,7 +291,8 @@ async def type_secret(
 
     Args:
         instance_id (str): Browser instance ID.
-        selector (str): CSS selector or XPath of the field.
+        selector (str): CSS selector or XPath of the field. Searched in the page's frames
+            as type_text does; the login's host check then reads the frame's own URL.
         source (str): Where the secret is. "vault:LABEL" is that stored login's
             password (list_logins shows the labels): only while the vault is unlocked,
             only into a page that login allows (the check login makes: the field's
@@ -283,9 +303,10 @@ async def type_secret(
             files. A file has no hosts to check: where it is typed is your decision.
         clear_first (bool): Clear field before typing.
         delay_ms (int): Delay between keystrokes in milliseconds.
+        frame (Optional[str]): A part of the URL of the frame the field is in, as for type_text.
 
     Returns:
-        Dict[str, Any]: {"typed": True} when the characters were typed AND the field's
+        Dict[str, Any]: {"typed": True} (plus "frame_url" for a field in a frame) when the characters were typed AND the field's
             own read-back showed them land; never the value or its length. Raises when
             nothing was typed, or the field did not take it.
     """
@@ -301,6 +322,7 @@ async def type_secret(
                 type_text=rt.dom_handler.type_text,
                 clear_first=clear_first,
                 delay_ms=delay_ms,
+                frame=frame,
             ),
             timeout=60,
             instance_id=instance_id,
