@@ -25,7 +25,13 @@ from stealth_chrome_devtools_mcp.embedded import (
     vault_store,
 )
 from test_cli_login import FakeStdin, Terminal, decrypted
-from vault_helpers import PASSPHRASE, make_vault, password_entry, reset
+from vault_helpers import (
+    PASSPHRASE,
+    make_vault,
+    password_entry,
+    provider_entry,
+    reset,
+)
 
 TOKEN = "t" * 43
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -306,19 +312,19 @@ def test_a_backend_that_disagrees_about_the_vault_existing_is_not_used(term, fle
     assert fleet.adds() == []
 
 
-def test_without_a_terminal_the_route_is_not_used(term, fleet, monkeypatch):
-    """The passphrase-less path is for a person at a terminal, as unlock is."""
+def test_without_a_terminal_the_route_is_used_and_no_passphrase_is_asked(term, fleet):
+    """The passphrase is a person's, typed once at `unlock`; what an agent with no
+    terminal needs is the password on stdin, and nothing is asked of it."""
     unlocked_vault()
-    before = requests_before_the_passphrase(monkeypatch, fleet)
     code = term.run(
         "add", "shop.example", "--user", USER, "--password-stdin",
-        hidden=[PASSPHRASE], stdin=FakeStdin(PASSWORD + "\n", tty=False),
+        stdin=FakeStdin(PASSWORD + "\n", tty=False),
     )  # fmt: skip
     assert code == 0, term.err
-    assert term.prompts == ["vault passphrase: "]
-    assert fleet.adds() == []
-    assert before == [0]  # no census question, no status, no add
+    assert term.prompts == [] and term.asked == []
+    assert fleet.adds() == [1]
     assert decrypted()["shop"]["password"] == PASSWORD
+    assert PASSWORD not in term.out + term.err
 
 
 def test_no_backend_at_all_is_the_old_path(term, monkeypatch):
@@ -676,3 +682,75 @@ def test_add_prints_the_hosts_before_the_prompts_and_where_it_may_be_typed_after
     assert "added" not in before_prompt
     out = before_prompt + term.out
     assert out.index("added shop") < out.index("it may be typed on")
+
+
+# ------------------------------------------------- edit and list, with the key held
+
+
+def edit(term, *argv, **kwargs):
+    return term.run("edit", "work", *argv, **kwargs)
+
+
+def test_an_unlocked_backend_takes_an_edit_without_the_passphrase(term, fleet):
+    unlocked_vault()
+    code = edit(term, "--password", hidden=["fresh-pw", "fresh-pw"])
+    assert code == 0, term.err
+    assert not asked_passphrase(term)
+    assert decrypted()["work"]["password"] == "fresh-pw"
+    assert [m for _p, m, path in fleet.sent if path == vault_routes.EDIT_PATH] == [
+        "POST"
+    ]
+    assert "fresh-pw" not in term.out + term.err
+
+
+def test_an_edit_that_names_the_site_or_a_username_shown_asks_for_the_passphrase(
+    term, fleet
+):
+    unlocked_vault()
+    assert edit(term, "--show-username", hidden=[PASSPHRASE]) == 0, term.err
+    assert asked_passphrase(term)
+    assert decrypted()["work"]["show_username"] is True
+    assert not [1 for _p, _m, path in fleet.sent if path == vault_routes.EDIT_PATH]
+
+
+def test_an_edit_that_would_move_the_stored_password_is_the_passphrases(term, fleet):
+    unlocked_vault()
+    code = edit(
+        term, "--login-url", "https://evil.example/signin", "--host", "evil.example"
+    )
+    assert code == 2
+    assert "--ask-passphrase" in term.err
+    assert decrypted()["work"] == password_entry()
+
+
+def test_a_backend_that_declines_an_edit_leaves_the_passphrase_path(term, fleet):
+    unlocked_vault()
+    fleet.status[1] = {"exists": True, "unlocked": True, "expires_in": None}
+    vault_store.lock()  # the backend (this process) lost the key before the edit
+    assert edit(term, "--user", USER, hidden=[PASSPHRASE]) == 0, term.err
+    assert asked_passphrase(term)
+    assert decrypted()["work"]["username"] == USER
+
+
+def test_a_field_of_the_other_kind_is_refused_by_name_and_nothing_changes(term, fleet):
+    unlocked_vault({"work": password_entry(), "gh": provider_entry(via="work")})
+    code = term.run("edit", "gh", "--user", USER)
+    assert code == 2
+    assert "username do not apply to a provider login" in term.err
+    assert decrypted()["gh"] == provider_entry(via="work")
+
+
+def test_list_is_answered_by_an_unlocked_backend_with_what_the_tool_shows(term, fleet):
+    unlocked_vault()
+    assert term.run("list") == 0, term.err
+    assert not asked_passphrase(term)
+    assert "work" in term.out
+    assert password_entry()["password"] not in term.out
+    assert password_entry()["username"] not in term.out
+
+
+def test_list_with_usernames_asks_for_the_passphrase(term, fleet):
+    unlocked_vault()
+    assert term.run("list", "--usernames", hidden=[PASSPHRASE]) == 0, term.err
+    assert asked_passphrase(term)
+    assert password_entry()["username"] in term.out

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### An agent can set the vault up: `add_login`, `edit_login` and `stealthy login add | edit | list` need no terminal once a person has unlocked it
+
+The owner's rule changed: an agent must be able to help set the vault up. What stays: a password is never returned to an agent and never written to a log. What goes: the rule that only a person at a terminal can put one in. The passphrase is unchanged; a person types it, once, with `stealthy login unlock`.
+
+- **`stealthy login add` no longer hangs without a terminal.** With `--password-stdin` and a backend of this release holding the vault unlocked, `add` finishes with no prompt of any kind. Cause: with no terminal `secret_prompt.read_secret` fell to `getpass`, which on Windows reads the console and not the pipe, so the command waited for ever with no output. `read_secret` now refuses without a terminal (`NoTerminalError`) and reads nothing; `add` refuses in one sentence naming `stealthy login unlock` when the vault is locked, and names the missing `--user` or `--password-stdin` when one is not given. A walk of the site's sign-in form (which opens a browser a person watches) is skipped without a terminal; `stealthy login pin` records the hosts later.
+- **`stealthy login edit` and `list` go through the unlocked backend too.** `edit` sends a change (`--password-stdin`, `--user`, `--login-url`, `--host`, `--home-url`; as before, an edit clears a frozen login) to the backend (`POST /_stealth/vault/edit`), `list` asks it for what the `list_logins` tool shows (`GET /_stealth/vault/list`). A change that would let a stored password be typed on a host the login did not allow is refused unless the same call replaces the password; `--site`, `--show-username`, `list --usernames`, provider logins and `--ask-passphrase` stay on the passphrase path. `status`, `audit` and `why` never needed a passphrase and do not now.
+- **Two new tools, `add_login` and `edit_login` (104 tools).** Both work only while the vault is unlocked (a locked one is a `ToolError` telling a person to run `stealthy login unlock`), share the one write home (`vault_store.add_entry` / `edit_entry`, `vault_edit` for what the fields mean) with the CLI, and return the label, site, hosts and field names, never the password or the username. `edit_login(label, unfreeze=True)` clears a frozen login. The password is registered for masking before anything else touches it, and `tests/test_login_write_tools_never_leak.py` sends a unique marker through a real backend and a real MCP client (success, FastMCP validation failure, our own refusal, a taken label, a refused edit, a missing login, a locked vault) and finds it in no log, debug view, export or audit file; the audit line names the fields, never a value.
+- **Docs:** README "First run: from no vault to ten logins, with an agent".
+
 ### Vault logins: six defects from one night of four failed sign-ins (T-28747)
 
 All four stored logins tried on 2026-12-23 failed, and one was frozen on a rejection that never happened. Each defect below has a test that failed before its fix.

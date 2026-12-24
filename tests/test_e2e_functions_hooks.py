@@ -567,6 +567,11 @@ E2E_EXEMPT: dict[str, str] = {
     # `login` against a local login site in real Chrome (integration lane).
     "list_logins": "needs an unlocked vault; tests/test_logins_tools.py, tests/test_login_flow.py",
     "login": "needs an unlocked vault; tests/test_logins_tools.py, tests/test_login_flow.py",
+    # The two writers need an unlocked vault as well; tests/test_login_write_tools.py
+    # pins them through the registry and tests/test_login_write_tools_never_leak.py
+    # drives both over a real backend and a real MCP client.
+    "add_login": "needs an unlocked vault; tests/test_login_write_tools.py, tests/test_login_write_tools_never_leak.py",
+    "edit_login": "needs an unlocked vault; tests/test_login_write_tools.py, tests/test_login_write_tools_never_leak.py",
 }
 
 
@@ -574,7 +579,7 @@ def test_e2e_coverage_manifest():
     """The E2E suite covers every registered section tool (partition tripwire)."""
     assert server_mod is not None, "server module failed to load"
     all_names = {name for names in server_mod.SECTION_TOOLS.values() for name in names}
-    assert len(all_names) == 102
+    assert len(all_names) == 104
 
     covered = set(E2E_COVERED)
     exempt = set(E2E_EXEMPT)

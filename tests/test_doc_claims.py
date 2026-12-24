@@ -361,11 +361,11 @@ class TestLoadBearingSymbols:
 
 
 class TestDocumentedToolCount:
-    def test_docs_say_102_and_registry_agrees(self):
+    def test_docs_say_104_and_registry_agrees(self):
         registry_total = sum(len(v) for v in server.SECTION_TOOLS.values())
-        assert registry_total == 102
+        assert registry_total == 104
         assert tool_registry.SECTION_TOOLS is server.SECTION_TOOLS
-        # every root doc that cites a tool count cites 102 (no 90/94/96/97/99 left)
+        # every root doc that cites a tool count cites 104 (no 90/94/96/97/99/102 left)
         text = _doc_text()
         for stale in (
             "90 tools",
@@ -374,9 +374,10 @@ class TestDocumentedToolCount:
             "97 tools",
             "99 tools",
             "100 tools",
+            "102 tools",
         ):
             assert stale not in text, f"stale tool count '{stale}' still in docs"
-        assert "102 tools" in text
+        assert "104 tools" in text
 
     def test_no_doc_cites_a_stale_count_in_the_other_phrasings(self):
         """The tool count is also written as "The tool count is N", "the N tool
@@ -385,9 +386,9 @@ class TestDocumentedToolCount:
         import re
 
         stale = re.compile(
-            r"tool count is (?!102(?!\d))\d+|the (?!102(?!\d))\d+ tool bodies|"
-            r"The (?!102(?!\d))\d+ bodies|the (?!102(?!\d))\d+-count|"
-            r"binds all (?!102(?!\d))\d+ names|All (?!FOURTEEN(?![A-Z]))[A-Z]+ sections:"
+            r"tool count is (?!104(?!\d))\d+|the (?!104(?!\d))\d+ tool bodies|"
+            r"The (?!104(?!\d))\d+ bodies|the (?!104(?!\d))\d+-count|"
+            r"binds all (?!104(?!\d))\d+ names|All (?!FOURTEEN(?![A-Z]))[A-Z]+ sections:"
         )
         found = stale.findall(_doc_text())
         assert not found, f"stale tool count in the docs: {found}"
