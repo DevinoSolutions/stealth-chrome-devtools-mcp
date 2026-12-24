@@ -89,6 +89,7 @@ import asyncio
 from typing import TYPE_CHECKING, NamedTuple
 
 from nodriver import cdp
+from nodriver.core.connection import ProtocolException
 
 from stealth_chrome_devtools_mcp.embedded import click_target, page_natives
 from stealth_chrome_devtools_mcp.embedded.element_resolution import ElementDisconnected
@@ -353,6 +354,59 @@ EDITABLE_JS = (
     + page_natives.NATIVE_JS
     + "\nreturn native(HTMLElement, 'isContentEditable').call(field); }"
 )
+
+
+#: ``(field) => string | null``: tag, ``type``, ``id`` and ``name`` of the focused
+#: element of ``field``'s own tree (its document, or the shadow root it is in),
+#: ``null`` when nothing holds it. Through the interface: a page cannot answer for it.
+HOLDER_JS = (
+    "(field) => {"
+    + page_natives.NATIVE_JS
+    + """
+const root = native(Node, 'getRootNode').call(field);
+const kind = native(Node, 'nodeType').call(root) === 11 ? ShadowRoot : Document;
+const active = native(kind, 'activeElement').call(root);
+if (active === null) return null;
+const get = (name) => native(Element, 'getAttribute').call(active, name) || '';
+return [native(Element, 'tagName').call(active), get('type'), get('id'),
+    get('name')].join('\\u0001');
+}"""
+)
+
+#: The attributes :data:`HOLDER_JS` reads after the tag, in its order.
+HOLDER_ATTRS = ("type", "id", "name")
+
+#: The longest attribute of the holder a sentence carries.
+_HOLDER_CAP = 40
+
+
+def _shown(attribute: str) -> str:
+    """One attribute of a page's element as a sentence may carry it: printable ASCII
+    only, cut. It is a name the page chose, never text a person or this tool typed."""
+    clean = "".join(c if c.isascii() and c.isprintable() else "?" for c in attribute)
+    return clean if len(clean) <= _HOLDER_CAP else clean[:_HOLDER_CAP] + "..."
+
+
+async def holder(element: Element) -> str:
+    """What holds the focus of ``element``'s tree, as ``<input type="text" id="x">``
+    (tag, then the attributes it has among ``type``, ``id`` and ``name``), ``the page
+    body`` when the body or nothing does. ``""`` when it cannot be read: the caller's
+    sentence then says less, never something it does not know."""
+    try:
+        answer = await page_natives.run(element, HOLDER_JS)
+    except (ProtocolException, page_natives.ReadError):
+        return ""
+    if answer is None:
+        return "the page body"
+    if not isinstance(answer, str):
+        return ""
+    tag, *rest = answer.split("\u0001")
+    if tag in ("BODY", "HTML"):
+        return "the page body"
+    given = [
+        f'{n}="{_shown(v)}"' for n, v in zip(HOLDER_ATTRS, rest, strict=False) if v
+    ]
+    return f"<{_shown(tag).lower()}{''.join(' ' + g for g in given)}>"
 
 
 async def no_editor_focused(element: Element) -> bool:
