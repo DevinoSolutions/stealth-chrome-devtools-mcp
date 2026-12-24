@@ -239,36 +239,6 @@ def _validate_provider_entry(
         raise _fail(label, "via must name a password entry")
 
 
-#: Words this server's own answers are made of. A password equal to one would be masked
-#: out of every answer for as long as the backend lives, so a caller who sent one would
-#: break the tools' output for everyone. Compared lower case.
-# T-28747: switch this to the shared helper that owns "words of this server's own
-# answers" (the one the secret registry refuses) when it lands; this is the one place.
-_PROTOCOL_WORDS = frozenset(
-    [
-        "instance_id",
-        "tab_id",
-        "success",
-        "error",
-        "status",
-        "message",
-        "result",
-        "data",
-        "label",
-        "site",
-        "hosts",
-        "fields",
-        "logins",
-        "added",
-        "edited",
-        "true",
-        "false",
-        "none",
-        "null",
-    ]
-)
-
-
 def password_problem(value: object) -> str | None:
     """Why *value* cannot be a password the backend takes without the passphrase, else
     ``None``: not text, not :data:`PASSWORD_MIN` to :data:`PASSWORD_MAX` characters
@@ -278,12 +248,9 @@ def password_problem(value: object) -> str | None:
     was sent."""
     if not isinstance(value, str) or not PASSWORD_MIN <= len(value) <= PASSWORD_MAX:
         return f"a password must be {PASSWORD_MIN} to {PASSWORD_MAX} characters"
-    if value.lower() in _PROTOCOL_WORDS:
-        return (
-            "that password is a word the server's own answers are made of "
-            "(it would be hidden from every answer); choose another"
-        )
-    return None
+    from stealth_chrome_devtools_mcp.embedded import secret_registry
+
+    return secret_registry.protocol_word_refusal(value, "that password")
 
 
 def problem(field: str, value: str) -> str | None:

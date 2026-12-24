@@ -291,7 +291,7 @@ async def test_a_password_that_is_a_word_of_the_servers_answers_is_refused(
         ("add_login", {"site": "a.example", "username": USER}),
         ("edit_login", {"label": "work"}),
     ):
-        with pytest.raises(ToolError, match="word the server") as caught:
+        with pytest.raises(ToolError, match="word this server") as caught:
             await call_tool(server_mod, tool, password=password, **arguments)
         assert password not in str(caught.value)
     assert secret_registry._needles == before
@@ -319,7 +319,7 @@ def test_the_routes_refuse_such_a_password_too(client, password):
         headers=AUTH,
     )
     for reply in (added, edited):
-        assert reply.status_code == 400 and "word the server" in reply.text
+        assert reply.status_code == 400 and "word this server" in reply.text
         assert password not in reply.json()["error"]  # (the key itself is "error")
     assert secret_registry.redact(password) == password
     assert set(stored()) == {"work"}
