@@ -25,7 +25,7 @@ USER = "someone@example.test"
 
 #: ``add``'s question about how the login signs in (``cli_login_method``); Enter, the
 #: first choice, is a login with its own username and password.
-HOW = "choice (1-4; Enter is 1): "
+HOW = "choice (1-5; Enter is 1): "
 
 
 @pytest.fixture(autouse=True)

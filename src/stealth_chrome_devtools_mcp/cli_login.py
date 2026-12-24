@@ -53,6 +53,7 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 from stealth_chrome_devtools_mcp import (
+    cli_login_account,
     cli_login_device,
     cli_login_edit,
     cli_login_fleet,
@@ -188,7 +189,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     add.add_argument(
         "--allow-consent",
         action="store_true",
-        help="(--via) let a later phase accept a consent screen",
+        help="(--via, --provider) let a provider login press its consent button",
     )
     add.add_argument(
         "--ask-passphrase",
@@ -221,8 +222,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     )
     edit.add_argument("--user")
     edit.add_argument("--show-username", action=argparse.BooleanOptionalAction)
-    edit.add_argument("--via")
-    edit.add_argument("--allow-consent", action=argparse.BooleanOptionalAction)
+    cli_login_account.edit_flags(edit)  # --via, --provider, --account, --allow-consent
     edit.add_argument(
         "--password",
         action="store_true",

@@ -11,7 +11,9 @@ passes.
 
     {"entries": {"<label>": {"kind": "password", "site", "login_url", "hosts",
                              "username", "password", "show_username", "frozen"},
-                 "<label>": {"kind": "provider", "site", "via", "allow_consent"}}}
+                 "<label>": {"kind": "provider", "site", "via", "allow_consent"},
+                 "<label>": {"kind": "provider", "site", "provider", "account",
+                             "allow_consent", "login_url"}}}
 
 A password entry may leave out ``login_url`` (T-22231): it then names only its
 ``site`` and the backend finds the sign-in form itself. Its ``hosts`` (T-23723) are the
@@ -62,6 +64,7 @@ from typing import TYPE_CHECKING
 from stealth_chrome_devtools_mcp.embedded import (
     backend_registry,
     backend_token,
+    login_providers,
     secret_registry,
     vault_crypto,
     vault_edit,
@@ -231,12 +234,55 @@ def _validate_site_entry(label: str, entry: Entry) -> None:
 def _validate_provider_entry(
     label: str, entry: Entry, entries: dict[str, Entry]
 ) -> None:
+    """A provider login signs in through ``via`` (a password login the vault holds) OR
+    through ``provider`` and ``account`` (the browser is signed in at the provider
+    already, so nothing secret is stored): exactly one of the two."""
     if "password" in entry or "username" in entry:
         raise _fail(label, "a provider entry holds no secret and no username")
-    via = entry.get("via")
-    target = entries.get(via) if isinstance(via, str) else None
-    if not isinstance(target, dict) or target.get("kind") != "password":
-        raise _fail(label, "via must name a password entry")
+    way = [key for key in ("via", "provider", "account") if key in entry]
+    if "via" in way and len(way) > 1:
+        raise _fail(
+            label,
+            "a provider entry names either via (a password login to sign in through) "
+            "or provider and account (already signed in at the provider), not both",
+        )
+    if not way:
+        raise _fail(
+            label,
+            "a provider entry names via (a password login to sign in through) or "
+            "provider and account (already signed in at the provider)",
+        )
+    if "via" in way:
+        target = entries.get(entry["via"]) if isinstance(entry["via"], str) else None
+        if not isinstance(target, dict) or target.get("kind") != "password":
+            raise _fail(label, "via must name a password entry")
+        if "login_url" in entry:
+            raise _fail(label, "login_url applies to a provider and account login")
+        return
+    if len(way) != len(("provider", "account")):
+        raise _fail(label, "a provider and account login needs provider and account")
+    why = (
+        login_providers.provider_problem(entry["provider"])
+        or login_providers.account_problem(entry["account"])
+        or (None if "login_url" in entry else vault_site.site_problem(entry["site"]))
+        or _sign_in_page_problem(entry)
+    )
+    if why:
+        raise _fail(label, why)
+
+
+def _sign_in_page_problem(entry: Entry) -> str | None:
+    """Why an account login's ``login_url`` cannot be (https, no credentials, on the
+    login's own site or a subdomain of it), else ``None``; it is only ever opened."""
+    if "login_url" not in entry:
+        return None
+    host = login_url_host(entry["login_url"])
+    site = str(entry.get("site") or "").removeprefix("www.")
+    if host is None:
+        return "login_url must be an https:// URL without credentials"
+    if not vault_site.host_in_site(host, site):
+        return f"login_url must be on {site}'s site (or a subdomain of it)"
+    return None
 
 
 def password_problem(value: object) -> str | None:
@@ -254,13 +300,24 @@ def password_problem(value: object) -> str | None:
 
 
 def problem(field: str, value: str) -> str | None:
-    """Why *value* cannot be an entry's ``label`` or ``login_url`` (or a bare ``add``'s
-    first word, ``target``), else ``None``:
-    the CLI asks again at once, not after the secrets were typed."""
-    if field == "label" and not _LABEL_RE.fullmatch(value):
-        return "a label is 1-63 characters of a-z, 0-9 and '-', not starting with '-'"
-    if field == "login_url" and login_url_host(value) is None:
-        return "the sign-in page must be an https:// URL without credentials"
+    """Why *value* cannot be an entry's ``label``, ``login_url`` or ``account`` (or a
+    bare ``add``'s first word, ``target``), else ``None``: the CLI asks again at once,
+    not after the secrets were typed."""
+    wrong = {
+        "account": lambda: login_providers.account_problem(value),
+        "label": lambda: (
+            None
+            if _LABEL_RE.fullmatch(value)
+            else "a label is 1-63 characters of a-z, 0-9 and '-', not starting with '-'"
+        ),
+        "login_url": lambda: (
+            None
+            if login_url_host(value) is not None
+            else "the sign-in page must be an https:// URL without credentials"
+        ),
+    }
+    if field in wrong:
+        return wrong[field]()
     if field == "target":  # a bare `add`'s one question: read as its first word is
         try:
             word = vault_site.parse_target(value)
@@ -416,7 +473,7 @@ def public_entries() -> list[dict[str, object]]:
             "site": entry.get("site"),
         }
         if entry.get("kind") == "provider":
-            row["via"] = entry.get("via")
+            row.update(provider_shown(entry))
         if entry.get("kind") == "password":
             row.update(where_typed(entry))
         row["frozen"] = entry.get("frozen")
@@ -424,6 +481,30 @@ def public_entries() -> list[dict[str, object]]:
             row["username"] = entry.get("username")
         rows.append(row)
     return rows
+
+
+def provider_shown(entry: Entry) -> dict[str, object]:
+    """What a list and an answer show of a provider login: ``via``, or the ``provider``
+    and the ``account`` it is picked by (the email or username the provider shows for
+    it, which is not a secret), whether it may accept a consent screen and the host of
+    its sign-in page. Never a password: it has none."""
+    if "via" in entry:
+        return {"via": entry["via"]}
+    return {
+        "provider": entry.get("provider"),
+        "account": entry.get("account"),
+        "allow_consent": entry.get("allow_consent") is True,
+        "login_url_host": login_url_host(entry.get("login_url")),
+    }
+
+
+def shown(entry: Entry) -> dict[str, object]:
+    """What an add or an edit tells its caller of the login: where a password may be
+    typed (:func:`where_typed`), or what a provider login signs in with
+    (:func:`provider_shown`)."""
+    return (
+        provider_shown(entry) if entry.get("kind") == "provider" else where_typed(entry)
+    )
 
 
 def hosts_shown(entry: Entry) -> list[str]:
@@ -466,10 +547,10 @@ def where_typed(entry: Entry) -> dict[str, object]:
 
 
 def where_typed_now(label: str) -> dict[str, object]:
-    """:func:`where_typed` of the login *label* as the vault holds it now. Raises
+    """:func:`shown` of the login *label* as the vault holds it now. Raises
     :class:`VaultLocked`, or ``KeyError`` for an unknown label."""
     _header, entries = _load()
-    return where_typed(entries[label])
+    return shown(entries[label])
 
 
 def entry(label: str) -> Entry:
@@ -643,7 +724,8 @@ def entry_site_problem(entry: Entry, kept: frozenset[str] = frozenset()) -> str 
 
 
 def add_entry(label: str, entry: Entry, caller: str = ADD_CALLER) -> int:
-    """Add a NEW password login under the held key, through :func:`_rewrite`; returns
+    """Add a NEW password login, or a provider login that is signed in at the provider
+    already (it holds no secret), under the held key, through :func:`_rewrite`; returns
     how many logins the vault holds. **Add only**: a label that is there raises
     :class:`LabelTakenError` and the file is not touched, so no login can be replaced,
     edited or unfrozen this way. Raises :class:`VaultLocked`,
@@ -655,9 +737,18 @@ def add_entry(label: str, entry: Entry, caller: str = ADD_CALLER) -> int:
     if taint is not None:
         raise vault_mode.CallerError(vault_mode.TAINTED.format(tool=taint))
     validate({label: entry})
-    if entry.get("kind") != "password":
-        raise ValueError("only a password login is added this way")
-    if why := password_problem(entry.get("password")) or entry_site_problem(entry):
+    account = entry.get("kind") == "provider" and "provider" in entry
+    if entry.get("kind") != "password" and not account:
+        raise ValueError(
+            "only a password login or a provider login with an account is added "
+            "this way"
+        )
+    why = (
+        entry_site_problem(entry)
+        if account
+        else (password_problem(entry.get("password")) or entry_site_problem(entry))
+    )
+    if why:
         raise ValueError(why)
     count = 0
 
@@ -671,7 +762,12 @@ def add_entry(label: str, entry: Entry, caller: str = ADD_CALLER) -> int:
         count = len(entries)
 
     _rewrite(append, "the vault file kept changing; nothing was added")
-    where = f"site {entry['site']}; hosts {', '.join(vault_site.hosts_of(entry))}"
+    where = (
+        f"site {entry['site']}; provider {entry['provider']}; "
+        f"account {entry['account']}"
+        if account
+        else f"site {entry['site']}; hosts {', '.join(vault_site.hosts_of(entry))}"
+    )
     audit(label, "-", caller, "added", facts={"detail": where})
     return count
 

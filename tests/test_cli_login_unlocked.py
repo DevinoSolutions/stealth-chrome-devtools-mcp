@@ -38,8 +38,8 @@ AUTH = {"Authorization": f"Bearer {TOKEN}"}
 PASSWORD = "Sh0p-Pa55w0rd-marker"
 USER = "shopper@example.com"
 NOTE = "vault is unlocked, no passphrase needed"
-#: The lines `add` prints for "how do you sign in" (the question and its 4 choices).
-HOW_LINES = 5
+#: The lines `add` prints for "how do you sign in" (the question and its 5 choices).
+HOW_LINES = 6
 NO_BROWSER = "no browser opens in this test"
 LOOKING = "looking at how shop.example signs in (a browser opens; nothing is typed)"
 REAL_WALK = cli_login_pin.walk  # the ``Fleet`` fixture replaces it on the module

@@ -17,7 +17,10 @@ one pseudo-field ``unfreeze``, which clears a login that was rejected once:
 
 * a password login: ``site``, ``login_url``, ``home_url`` (``""`` clears it), ``hosts``
   (REPLACES the recorded ones), ``username``, ``show_username``, ``password``;
-* a provider login: ``via``, ``allow_consent`` (it holds no secret and no username).
+* a provider login: ``via`` (a password login to sign in through), or ``provider`` and
+  ``account`` (the browser is signed in at the provider already: no password is stored),
+  and ``allow_consent`` and, for the second, ``login_url``. Naming one way to sign in
+  drops the other (:func:`apply_changes`). It holds no secret and no username.
 
 The kind decides, and a field of the other kind is refused by name. A change to a login
 that names only its site follows ``login edit``'s rule: a page (``login_url``) makes it
@@ -40,7 +43,7 @@ if TYPE_CHECKING:
 PASSWORD_FIELDS = frozenset(
     ("site", "login_url", "home_url", "hosts", "username", "show_username", "password")
 )
-PROVIDER_FIELDS = frozenset(("via", "allow_consent"))
+PROVIDER_FIELDS = frozenset(("via", "allow_consent", "provider", "account"))
 #: ``unfreeze``: clear ``frozen`` on a password login (a provider is never frozen).
 UNFREEZE = "unfreeze"
 ALL_FIELDS = PASSWORD_FIELDS | PROVIDER_FIELDS | {UNFREEZE}
@@ -75,7 +78,7 @@ def check_kind(entry: dict[str, object], fields: Iterable[str]) -> None:
             f"{', '.join(unknown)}: not something a login's edit changes",
             tuple(unknown),
         )
-    wrong = PASSWORD_FIELDS - {"site"} if provider else PROVIDER_FIELDS
+    wrong = PASSWORD_FIELDS - {"site", "login_url"} if provider else PROVIDER_FIELDS
     stray = sorted(names & wrong)
     if stray:
         kind = "provider" if provider else "password"
@@ -118,6 +121,28 @@ def new_password_entry(  # noqa: PLR0913  PERMANENT(an entry's fields are its si
     return entry
 
 
+def new_provider_entry(
+    site: str,
+    provider: str,
+    account: str,
+    *,
+    login_url: str | None = None,
+    allow_consent: bool = False,
+) -> dict[str, object]:
+    """The provider login ``add`` builds for a browser that is signed in at the provider
+    already: the site, the provider, the account to pick, and no secret."""
+    entry: dict[str, object] = {
+        "kind": "provider",
+        "site": site,
+        "provider": provider,
+        "account": account,
+        "allow_consent": allow_consent,
+    }
+    if login_url:
+        entry["login_url"] = login_url
+    return entry
+
+
 def apply_changes(entry: dict[str, object], changes: dict[str, object]) -> None:
     """Change *entry* in place as ``login edit`` always has. A value of ``None`` is
     "not given". Raises :class:`EditError` for a field of the other kind or a field that
@@ -132,6 +157,8 @@ def apply_changes(entry: dict[str, object], changes: dict[str, object]) -> None:
     for field in ("site", "login_url", "username", "show_username", "via"):
         if field in given:
             entry[field] = given[field]
+    if provider:
+        _switch_way_in(entry, given)
     if "allow_consent" in given:
         entry["allow_consent"] = given["allow_consent"]
     if "hosts" in given:
@@ -146,6 +173,20 @@ def apply_changes(entry: dict[str, object], changes: dict[str, object]) -> None:
         entry["password"] = given["password"]
     if given.get(UNFREEZE) and not provider:
         entry["frozen"] = None
+
+
+def _switch_way_in(entry: dict[str, object], given: dict[str, object]) -> None:
+    """A provider login signs in through ``via`` OR through ``provider`` and
+    ``account``, never both: naming one way drops the other (with its sign-in page,
+    which only the account way has), and ``vault_store.validate`` asks for what the
+    new way needs."""
+    if "via" in given:
+        for field in ("provider", "account", "login_url"):
+            entry.pop(field, None)
+    for field in ("provider", "account"):
+        if field in given:
+            entry[field] = given[field]
+            entry.pop("via", None)
 
 
 def _names(value: object) -> list[str]:
