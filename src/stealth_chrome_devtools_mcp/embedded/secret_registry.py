@@ -26,6 +26,7 @@ can all import it without a cycle.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 import traceback
@@ -34,6 +35,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 if TYPE_CHECKING:
     import logging
+    from collections.abc import Iterator
 
 MASK = "[vault-secret]"
 #: Shorter values would mask ordinary words and prove nothing: a 3-character
@@ -45,6 +47,9 @@ _lock = threading.Lock()
 #: another thread sees the old tuple or the new one, never a half-built one.
 _needles: tuple[str, ...] = ()
 _registered: frozenset[str] = frozenset()
+#: Values masked only while a :func:`scoped` block runs, with how many blocks hold each
+#: (a value a caller handed over and that nothing has kept yet).
+_scoped: dict[str, int] = {}
 
 
 class Secret:
@@ -73,25 +78,64 @@ class Secret:
         raise TypeError("a Secret cannot be pickled or copied")
 
 
+def _rebuild() -> None:
+    """Set :data:`_needles` from what is registered and what a block holds. Called with
+    ``_lock`` held."""
+    global _needles  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
+    held = _registered | _scoped.keys()
+    forms = {form for original in held for form in _forms(original)}
+    _needles = tuple(sorted(forms, key=lambda form: (-len(form), form)))
+
+
 def register(value: str) -> None:
     """Start redacting ``value`` and its encoded forms. Values shorter than
     :data:`MIN_LENGTH` are ignored."""
-    global _needles, _registered  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
+    global _registered  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
     if not isinstance(value, str) or len(value) < MIN_LENGTH:
         return
     with _lock:
-        registered = _registered | {value}
-        forms = {form for original in registered for form in _forms(original)}
-        _registered = frozenset(registered)
-        _needles = tuple(sorted(forms, key=lambda form: (-len(form), form)))
+        _registered = _registered | {value}
+        _rebuild()
+
+
+@contextlib.contextmanager
+def scoped(value: object) -> Iterator[None]:
+    """Mask ``value`` for the length of a ``with`` block and not after it.
+
+    For a secret a caller GAVE and nothing has kept: a password handed to a write that
+    may be refused. Registering it for good first (what ``register`` does) lets a
+    caller who is refused turn the registry into an oracle and a nuisance: any string
+    of four characters sent as a "password" would be masked in every later answer,
+    ``instance_id`` included, for as long as the backend lives. Here it is forgotten on
+    EVERY way out of the block (a return, a refusal, any exception); one that the vault
+    went on to hold is registered by the vault's own write (``vault_store``), which
+    this does not undo, and one registered already stays so. A lock inside the block
+    forgets the registered values, not this one, until the block ends. A value that is
+    not a string, or is too short to mask, is a no-op."""
+    if not isinstance(value, str) or len(value) < MIN_LENGTH:
+        yield
+        return
+    with _lock:
+        _scoped[value] = _scoped.get(value, 0) + 1
+        _rebuild()
+    try:
+        yield
+    finally:
+        with _lock:
+            if _scoped[value] <= 1:
+                del _scoped[value]
+            else:
+                _scoped[value] -= 1
+            _rebuild()
 
 
 def clear() -> None:
-    """Forget every registered value (the vault was locked)."""
-    global _needles, _registered  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
+    """Forget every registered value (the vault was locked). A value a :func:`scoped`
+    block holds is masked until that block ends."""
+    global _registered  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
     with _lock:
         _registered = frozenset()
-        _needles = ()
+        _rebuild()
 
 
 def redact(text: str) -> str:

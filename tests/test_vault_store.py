@@ -395,6 +395,8 @@ def test_public_entry_shape():
         "label": "work",
         "kind": "password",
         "site": "example.com",
+        "hosts": ["accounts.example.com"],
+        "login_url_host": "accounts.example.com",
         "frozen": None,
     }
 

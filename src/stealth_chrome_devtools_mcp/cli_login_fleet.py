@@ -223,15 +223,32 @@ def _add_outcome(code: int, payload: dict[str, object]) -> tuple[str, str]:
     return DECLINED, f"HTTP {code}"
 
 
+def _where_sentence(payload: dict[str, object]) -> str:
+    """Where the password may be typed, from an ``edit`` answer's ``hosts`` and
+    ``login_url_host`` (``""`` when the backend named none: an older one)."""
+    from stealth_chrome_devtools_mcp.embedded import vault_site
+
+    hosts = payload.get("hosts")
+    page = payload.get("login_url_host")
+    if not isinstance(hosts, list) or not hosts:
+        return ""
+    return vault_site.gate_text(
+        "",
+        [str(h) for h in hosts],
+        page if isinstance(page, str) else None,
+    )
+
+
 def edit_through(
     backend: dict[str, object], label: str, changes: dict[str, object]
 ) -> tuple[str, str]:
     """Send a change to an EXISTING login to *backend*, which holds the key:
-    ``(EDITED, "")``, ``(MISSING | WIDENS | INVALID, why)`` when the vault refused it
-    for good, or ``(DECLINED, why)`` for anything else (locked meanwhile, tainted, an
-    older route, no answer; nothing was changed). The backend writes the file and
-    already holds the new key, so no :func:`refresh` follows. ``None`` values are not
-    sent."""
+    ``(EDITED, where)`` (*where*: one sentence saying where the password may now be
+    typed, or ``""`` from a backend that did not say), ``(MISSING | WIDENS | INVALID,
+    why)`` when the vault refused it for good, or ``(DECLINED, why)`` for anything else
+    (locked meanwhile, tainted, an older route, no answer; nothing was changed). The
+    backend writes the file and already holds the new key, so no :func:`refresh`
+    follows. ``None`` values are not sent."""
     from stealth_chrome_devtools_mcp.cli_login import _ask_one
     from stealth_chrome_devtools_mcp.embedded import vault_routes
 
@@ -249,7 +266,7 @@ def edit_through(
 def _edit_outcome(code: int, payload: dict[str, object]) -> tuple[str, str]:
     reason, error = payload.get("reason"), payload.get("error")
     if code == HTTPStatus.OK and payload.get("edited") is True:
-        return EDITED, ""
+        return EDITED, _where_sentence(payload)
     if code == HTTPStatus.CONFLICT:
         if reason in (MISSING, WIDENS, INVALID):
             return str(reason), str(error)

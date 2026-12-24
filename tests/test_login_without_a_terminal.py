@@ -261,8 +261,9 @@ def test_an_edit_that_moves_where_the_stored_password_is_typed_needs_the_passphr
     assert unlocked.entries()["work"] == password_entry()
 
 
-def test_an_edit_that_moves_the_host_while_replacing_the_password_is_taken(unlocked):
-    """The agent supplies the secret, so no stored one goes anywhere new."""
+def test_an_edit_that_moves_the_host_is_a_persons_even_with_a_new_password(unlocked):
+    """A new password does not lift the rule (review F3): a host left behind by an edit
+    that swapped in a junk password would get the real one when its owner restored it."""
     page = "https://accounts2.example.com/signin"
     code, out, err, _took = unlocked.cli(
         "edit",
@@ -274,11 +275,9 @@ def test_an_edit_that_moves_the_host_while_replacing_the_password_is_taken(unloc
         "--password-stdin",
         stdin=NEW_PASSWORD + "\n",
     )
-    assert code == 0, (out, err)
-    stored = unlocked.entries()["work"]
-    assert stored["login_url"] == page
-    assert stored["password"] == NEW_PASSWORD
-    assert "accounts2.example.com" in stored["hosts"]
+    assert code != 0, (out, err)
+    assert "--ask-passphrase" in err
+    assert unlocked.entries()["work"] == password_entry()
 
 
 # --------------------------------------------------------------------------- list
@@ -289,6 +288,10 @@ def test_list_is_answered_by_the_unlocked_backend_without_a_terminal(unlocked):
     assert code == 0, (out, err)
     assert "work" in out
     assert "example.com" in out
+    assert (
+        "hosts accounts.example.com" in out
+    )  # where it is typed, so a planted one shows
+    assert "sign-in page accounts.example.com" in out
     _hidden_nothing(out, err)
     assert password_entry()["password"] not in out + err
     assert password_entry()["username"] not in out + err

@@ -91,6 +91,12 @@ EDIT_CALLER = "stealthy login edit (unlocked backend)"
 TOOL_ADD_CALLER = "add_login tool"
 TOOL_EDIT_CALLER = "edit_login tool"
 
+#: The length of a password the backend takes without the passphrase (the tools and
+#: the routes; a person at the CLI has no such limit): at least what
+#: :mod:`secret_registry` can mask, at most what any site takes.
+PASSWORD_MIN = secret_registry.MIN_LENGTH
+PASSWORD_MAX = 1024
+
 _LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _HOST_RE = vault_site.HOST_RE
 _KINDS = ("password", "provider")
@@ -231,6 +237,16 @@ def _validate_provider_entry(
     target = entries.get(via) if isinstance(via, str) else None
     if not isinstance(target, dict) or target.get("kind") != "password":
         raise _fail(label, "via must name a password entry")
+
+
+def password_problem(value: object) -> str | None:
+    """Why *value* cannot be a password the backend takes without the passphrase, else
+    ``None``: not text, or not :data:`PASSWORD_MIN` to :data:`PASSWORD_MAX` characters
+    (shorter cannot be masked from a log; longer is not a password). The sentence names
+    the rule, never the value, so it may be told to a caller whatever was sent."""
+    if isinstance(value, str) and PASSWORD_MIN <= len(value) <= PASSWORD_MAX:
+        return None
+    return f"a password must be {PASSWORD_MIN} to {PASSWORD_MAX} characters"
 
 
 def problem(field: str, value: str) -> str | None:
@@ -381,9 +397,11 @@ def _expire() -> None:
 
 
 def public_entries() -> list[dict[str, object]]:
-    """What a model may see: label, kind, site, ``via`` (providers), ``frozen``
-    and, only when the owner set ``show_username``, the username. Never a
-    password. Raises :class:`VaultLocked`."""
+    """What a model may see: label, kind, site, ``hosts`` and ``login_url_host`` (a
+    password login: where its password may be typed, and the host of its sign-in page,
+    so a host an agent planted is SEEN), ``via`` (providers), ``frozen`` and, only when
+    the owner set ``show_username``, the username. Never a password. Raises
+    :class:`VaultLocked`."""
     _header, entries = _load()
     rows: list[dict[str, object]] = []
     for label in sorted(entries):
@@ -395,11 +413,43 @@ def public_entries() -> list[dict[str, object]]:
         }
         if entry.get("kind") == "provider":
             row["via"] = entry.get("via")
+        if entry.get("kind") == "password":
+            row.update(where_typed(entry))
         row["frozen"] = entry.get("frozen")
         if entry.get("kind") == "password" and entry.get("show_username") is True:
             row["username"] = entry.get("username")
         rows.append(row)
     return rows
+
+
+def hosts_shown(entry: Entry) -> list[str]:
+    """Where *entry*'s password may be typed, in order: none for a login with no
+    password, and for one whose site cannot say (a hand-edited file). The ONE reading
+    of that for a list, an answer and the widening check."""
+    if entry.get("kind") != "password":
+        return []
+    try:
+        return vault_site.hosts_of(entry)
+    except (vault_site.SiteError, KeyError, TypeError):
+        return []
+
+
+def where_typed(entry: Entry) -> dict[str, object]:
+    """``{"hosts": [...], "login_url_host": host | None}`` of a password login: every
+    place its password may be typed and the host of its sign-in page. What
+    ``list_logins``, ``stealthy login list`` and the answers of ``add_login`` and
+    ``edit_login`` show, so a host that was planted is seen. No secret."""
+    return {
+        "hosts": hosts_shown(entry),
+        "login_url_host": login_url_host(entry.get("login_url")),
+    }
+
+
+def where_typed_now(label: str) -> dict[str, object]:
+    """:func:`where_typed` of the login *label* as the vault holds it now. Raises
+    :class:`VaultLocked`, or ``KeyError`` for an unknown label."""
+    _header, entries = _load()
+    return where_typed(entries[label])
 
 
 def entry(label: str) -> Entry:
@@ -529,23 +579,46 @@ def freeze(label: str) -> None:
     _rewrite(mark, "the vault file kept changing; nothing was frozen")
 
 
-def entry_site_problem(entry: Entry) -> str | None:
+#: What a refusal says when a sign-in page or a host is of another site: the one thing
+#: an agent cannot do, and the one command a person runs.
+PAGE_ELSEWHERE = (
+    "the sign-in page must be on the login's site (or a subdomain of it): a person "
+    "adds a login for a page on another site with `stealthy login add` at a terminal"
+)
+HOST_ELSEWHERE = (
+    "every host a password may be typed on must be the login's site or a subdomain of "
+    "it: a person records any other with `stealthy login add` or `stealthy login "
+    "edit` at a terminal"
+)
+
+
+def entry_site_problem(entry: Entry, kept: frozenset[str] = frozenset()) -> str | None:
     """Why the entry's site cannot hold what it says (a sign-in page on another site, a
     recorded host of another site), else ``None``. Judged for every login the backend
-    adds without the passphrase, so a login cannot be created that sends a password
-    somewhere its site does not own."""
+    adds or edits without the passphrase, so a login cannot be created that sends a
+    password somewhere its site does not own.
+
+    **Every** host the entry records is judged, with a sign-in page or without one (a
+    page's host was judged alone before, and ``hosts`` beside it could name any site).
+    *kept* is what a person already allowed (an edit passes the login's hosts from
+    before it): those stay, whatever they are, and nothing of another site is ever
+    added to them."""
     site = str(entry["site"]).removeprefix("www.")
-    if host := login_url_host(entry.get("login_url")):
-        if vault_site.site_problem(entry["site"]) or not vault_site.host_in_site(
-            host, site
-        ):
-            return "the site must be the sign-in page's host, or a parent of it you own"
-    else:
-        named = entry.get("hosts")
-        if isinstance(named, list) and not all(
-            vault_site.host_in_site(str(h), site) for h in named
-        ):
-            return "a login that names only its site records only hosts of that site"
+    host = login_url_host(entry.get("login_url"))
+    if (
+        host
+        and host not in kept
+        and (
+            vault_site.site_problem(entry["site"])
+            or not vault_site.host_in_site(host, site)
+        )
+    ):
+        return PAGE_ELSEWHERE
+    named = entry.get("hosts")
+    if isinstance(named, list) and not all(
+        str(h) in kept or vault_site.host_in_site(str(h), site) for h in named
+    ):
+        return HOST_ELSEWHERE
     return None
 
 
@@ -564,7 +637,7 @@ def add_entry(label: str, entry: Entry, caller: str = ADD_CALLER) -> int:
     validate({label: entry})
     if entry.get("kind") != "password":
         raise ValueError("only a password login is added this way")
-    if why := entry_site_problem(entry):
+    if why := password_problem(entry.get("password")) or entry_site_problem(entry):
         raise ValueError(why)
     count = 0
 
@@ -583,17 +656,6 @@ def add_entry(label: str, entry: Entry, caller: str = ADD_CALLER) -> int:
     return count
 
 
-def _typing_hosts(entry: Entry) -> set[str]:
-    """Where *entry*'s password may be typed (none for a login with no password, and for
-    one whose site cannot say: a hand-edited file)."""
-    if entry.get("kind") != "password":
-        return set()
-    try:
-        return set(vault_site.hosts_of(entry))
-    except (vault_site.SiteError, KeyError, TypeError):
-        return set()
-
-
 def edit_entry(
     label: str, changes: dict[str, object], caller: str = EDIT_CALLER
 ) -> list[str]:
@@ -602,16 +664,18 @@ def edit_entry(
     :mod:`vault_edit`'s; what the backend takes without the passphrase is
     :data:`vault_edit.BACKEND_FIELDS`.
 
-    **It never moves a password somewhere new on the caller's say-so.** A change that
-    would let the login's STORED password be typed on a host it did not allow before
-    (a sign-in page or ``hosts`` on another host) is refused with
-    :class:`HostsWidenedError` unless the same change replaces the password: then the
-    caller supplied the secret and nothing stored goes anywhere. Narrowing, or choosing
-    among the hosts already allowed, is taken. Raises :class:`LabelMissingError`,
-    :class:`VaultLocked`, :class:`vault_mode.CallerError` (this backend ran caller
-    Python), ``ValueError`` (:class:`vault_edit.EditError`, or the result is not a valid
-    vault by :func:`validate`) or :class:`vault_crypto.VaultError`. Audited with the
-    label, who it came through and the NAMES of the fields, never a value."""
+    **It never moves a password somewhere new on the caller's say-so, and a new
+    password does not change that.** A change that would let the login be typed on a
+    host it did not allow before (a sign-in page or ``hosts`` on another host, or a
+    subdomain not recorded) is refused with :class:`HostsWidenedError`, whether or not
+    the same change replaces the password: a host left behind by an edit that swapped in
+    a junk password would receive the real one when its owner restored it. Narrowing,
+    or choosing among the hosts already allowed, is taken. Raises
+    :class:`LabelMissingError`, :class:`VaultLocked`, :class:`vault_mode.CallerError`
+    (this backend ran caller Python), ``ValueError`` (:class:`vault_edit.EditError`,
+    or the result is not a valid vault by :func:`validate`) or
+    :class:`vault_crypto.VaultError`. Audited with the label, who it came through
+    and the NAMES of the fields, never a value."""
     taint = vault_mode.ran()
     if taint is not None:
         raise vault_mode.CallerError(vault_mode.TAINTED.format(tool=taint))
@@ -620,6 +684,8 @@ def edit_entry(
         for field, value in changes.items()
         if value is not None and not (field == vault_edit.UNFREEZE and value is False)
     }
+    if "password" in given and (why := password_problem(given["password"])):
+        raise vault_edit.EditError(why, ("password",))
     outside = sorted(set(given) - vault_edit.BACKEND_FIELDS)
     if outside or not given:
         raise vault_edit.EditError(
@@ -632,12 +698,12 @@ def edit_entry(
         if label not in entries:
             raise LabelMissingError(label)
         target = entries[label]
-        before = _typing_hosts(target)
+        before = frozenset(hosts_shown(target))
         vault_edit.apply_changes(target, given)
         validate(entries)
-        if "password" not in given and _typing_hosts(target) - before:
+        if frozenset(hosts_shown(target)) - before:
             raise HostsWidenedError(label)
-        if why := entry_site_problem(target):
+        if why := entry_site_problem(target, before):
             raise ValueError(why)
 
     _rewrite(alter, "the vault file kept changing; nothing was edited")

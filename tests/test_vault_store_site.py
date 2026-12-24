@@ -121,6 +121,8 @@ def test_a_vault_of_entries_written_before_still_opens_and_behaves_the_same():
         "label": "work",
         "kind": "password",
         "site": "example.com",
+        "hosts": ["accounts.example.com"],
+        "login_url_host": "accounts.example.com",
         "frozen": None,
     }
     assert rows["shop"]["via"] == "work"
@@ -138,7 +140,14 @@ def test_list_logins_shows_the_site_of_a_site_only_entry_and_never_a_secret():
     key = write({"amazon": site_entry(show_username=False)})
     vault_store.unlock(key, None)
     assert vault_store.public_entries() == [
-        {"label": "amazon", "kind": "password", "site": "amazon.ca", "frozen": None}
+        {
+            "label": "amazon",
+            "kind": "password",
+            "site": "amazon.ca",
+            "hosts": ["amazon.ca", "www.amazon.ca"],
+            "login_url_host": None,
+            "frozen": None,
+        }
     ]
     assert SECRET not in repr(vault_store.public_entries())
 

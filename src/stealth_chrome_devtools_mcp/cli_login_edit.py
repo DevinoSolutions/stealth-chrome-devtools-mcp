@@ -123,9 +123,11 @@ def _said(args: argparse.Namespace) -> None:
 
 def _through(
     args: argparse.Namespace, backend: dict[str, object], password: str | None
-) -> bool:
-    """Send the edit to *backend*. ``True``: it took it. ``False``: it declined
-    (nothing was written, a dim line says why) and the passphrase path follows."""
+) -> str | None:
+    """Send the edit to *backend*. A string: it took it (the sentence saying where the
+    password may now be typed, ``""`` when the backend did not say). ``None``: it
+    declined (nothing was written, a dim line says why) and the passphrase path
+    follows."""
     from stealth_chrome_devtools_mcp import cli_login_fleet, cli_style
     from stealth_chrome_devtools_mcp.cli_login import _RefusedError
 
@@ -133,7 +135,7 @@ def _through(
         backend, args.label, _changes(args, password)
     )
     if outcome == cli_login_fleet.EDITED:
-        return True
+        return why
     if outcome == cli_login_fleet.MISSING:
         raise _RefusedError(f"there is no login {args.label!r}")
     if outcome in (cli_login_fleet.WIDENS, cli_login_fleet.INVALID):
@@ -148,7 +150,7 @@ def _through(
             ),
         )
     print(cli_style.dim(f"{why}; asking for the passphrase"))
-    return False
+    return None
 
 
 def _with_passphrase(
@@ -177,11 +179,7 @@ def _with_passphrase(
     _write(header, key, entries)
     cli_login_fleet.refresh(key)
     _said(args)
-    if (
-        (args.site or args.host)
-        and entry.get("kind") != "provider"
-        and entry.get("login_url") is None
-    ):
+    if entry.get("kind") != "provider":
         from stealth_chrome_devtools_mcp import cli_login_site
 
         print(cli_style.dim(f"{args.label}: {cli_login_site.gate_line(entry)}"))
@@ -189,6 +187,7 @@ def _with_passphrase(
 
 def cmd_edit(args: argparse.Namespace) -> int:
     """``stealthy login edit``; see the module docstring."""
+    from stealth_chrome_devtools_mcp import cli_style
     from stealth_chrome_devtools_mcp.cli_login import _LABEL, _fill, _password
 
     _fill(args, {"label": _LABEL})
@@ -197,8 +196,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
     password = None
     if backend is not None:
         password = _password(args) if wants else None
-        if _through(args, backend, password):
+        where = _through(args, backend, password)
+        if where is not None:
             _said(args)
+            if where:  # what the backend says it holds: the hosts, as they are now
+                print(cli_style.dim(f"{args.label}: {where}"))
             return 0
     _with_passphrase(args, wants, password)
     return 0
@@ -228,6 +230,13 @@ def _public_row(row: dict[str, object]) -> str:
     from stealth_chrome_devtools_mcp import cli_style
 
     detail = f"  via {row['via']}" if row.get("kind") == "provider" else ""
+    hosts = row.get("hosts")
+    if isinstance(
+        hosts, list
+    ):  # where the password may be typed: a planted one is seen
+        detail += f"  hosts {','.join(str(h) for h in hosts) or '(none)'}"
+        if page := row.get("login_url_host"):
+            detail += f"  sign-in page {page}"
     detail += f"  user {row['username']}" if row.get("username") else ""
     state = (
         cli_style.warn(f"FROZEN {row['frozen']}")

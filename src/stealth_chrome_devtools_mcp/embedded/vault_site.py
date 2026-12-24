@@ -211,11 +211,15 @@ class DiscoveryHosts(list[str]):
             kept.append(host)
 
 
-def gate_text(site: str, hosts: list[str] | None = None) -> str:
-    """One sentence for a person: where a site-only login may be typed (``hosts``
-    when the entry's are known, else the site and ``www.``)."""
+def gate_text(
+    site: str, hosts: list[str] | None = None, page: str | None = None
+) -> str:
+    """One sentence for a person: where a login may be typed (``hosts`` when the
+    entry's are known, else the site and ``www.``) and, when it has one, the host of its
+    sign-in page (``page``)."""
     where = hosts or default_hosts(site)
-    return "it may be typed on " + ", ".join(f"https://{h}/" for h in where) + " only"
+    text = "it may be typed on " + ", ".join(f"https://{h}/" for h in where) + " only"
+    return f"{text}; its sign-in page is on https://{page}/" if page else text
 
 
 def default_label(host: str) -> str:

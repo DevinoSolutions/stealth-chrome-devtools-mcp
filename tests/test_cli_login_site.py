@@ -318,12 +318,14 @@ def test_edit_site_says_where_a_site_only_login_may_now_be_typed(term):
     assert decrypted()["amazon"]["hosts"] == ["amazon.com", "www.amazon.com"]
 
 
-def test_edit_site_of_a_login_with_a_page_says_nothing_about_a_gate(term):
+def test_edit_site_of_a_login_with_a_page_says_where_it_is_typed(term):
     init(term)
     assert add(term, "amazon.ca", "--login-url", URL, "--user", USER) == 0
     code = term.run("edit", "amazon", "--site", "amazon.com", hidden=[PASSPHRASE])
     assert code == 0
-    assert "only" not in term.out  # its hosts are the page's, unchanged
+    # its hosts are the page's, unchanged, and an edit says them (review F3)
+    assert "typed on https://accounts.example.com/ only" in term.out
+    assert "sign-in page is on https://accounts.example.com/" in term.out
     assert decrypted()["amazon"]["hosts"] == ["accounts.example.com"]
 
 

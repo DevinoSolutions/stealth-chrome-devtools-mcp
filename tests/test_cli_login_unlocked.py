@@ -701,6 +701,9 @@ def test_an_unlocked_backend_takes_an_edit_without_the_passphrase(term, fleet):
         "POST"
     ]
     assert "fresh-pw" not in term.out + term.err
+    # and it says where the password may be typed, as the backend now holds it
+    assert "typed on https://accounts.example.com/ only" in term.out
+    assert "sign-in page is on https://accounts.example.com/" in term.out
 
 
 def test_an_edit_that_names_the_site_or_a_username_shown_asks_for_the_passphrase(
