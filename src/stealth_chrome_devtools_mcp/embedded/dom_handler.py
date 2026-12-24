@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -498,6 +499,7 @@ class DOMHandler:
         delay_ms: int = 50,
         parse_newlines: bool = False,
         shift_enter: bool = False,
+        guard: Callable[[Any, str | None], Awaitable[None]] | None = None,
     ) -> bool:
         """
         Type text with human-like delays and optional newline parsing.
@@ -517,6 +519,11 @@ class DOMHandler:
             parse_newlines (bool): If True, parse \n as Enter key presses.
             shift_enter (bool): If True, use Shift+Enter instead of Enter
                 (for chat apps).
+            guard: Called with the resolved field and the frame it is in (``None``:
+                the page itself) before the first key; it raises to stop the call.
+                ``type_secret`` (:mod:`secret_typing`) is its one user: its host
+                check runs here, so the secret goes through THIS path and not a
+                copy of it.
 
         Returns:
             bool: True \u2014 the characters were typed AND the page took them.
@@ -530,6 +537,9 @@ class DOMHandler:
             element = await resolve_element(tab, selector)
             if not element:
                 raise ToolError(f"Element not found: {selector}")
+
+            if guard is not None:
+                await guard(element, None)
 
             await text_entry.type_lines(
                 tab,

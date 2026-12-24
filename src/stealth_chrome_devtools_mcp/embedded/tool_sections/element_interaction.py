@@ -41,6 +41,10 @@ from typing import Any
 from nodriver import Tab
 from nodriver.core.connection import ProtocolException
 
+from stealth_chrome_devtools_mcp.embedded import (
+    secret_typing,
+    vault_store,
+)
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as rt
 from stealth_chrome_devtools_mcp.embedded.path_confinement import (
     discard_precreated,
@@ -53,6 +57,7 @@ from stealth_chrome_devtools_mcp.embedded.tool_errors import (
     ToolError,
     _require_tab,
 )
+from stealth_chrome_devtools_mcp.embedded.tool_sections.logins import LOCKED
 
 SECTION = "element-interaction"
 
@@ -247,6 +252,71 @@ async def type_text(
         timeout=60,
         instance_id=instance_id,
     )
+
+
+async def type_secret(
+    instance_id: str,
+    selector: str,
+    source: str,
+    clear_first: bool = True,
+    delay_ms: int = 50,
+) -> dict[str, Any]:
+    """
+    Type a secret you cannot see into an input field.
+
+    The backend reads the secret from `source` and types it exactly as type_text
+    types text (the field is focused and checked to hold the focus, and what it holds
+    is read back), so a password never passes through you: it is not in the answer,
+    an error, the backend log, the debug view or a network record. The one thing
+    that still tells a length is how long the call takes.
+
+    Args:
+        instance_id (str): Browser instance ID.
+        selector (str): CSS selector or XPath of the field.
+        source (str): Where the secret is. "vault:LABEL" is that stored login's
+            password (list_logins shows the labels): only while the vault is unlocked,
+            only into a page that login allows (the check login makes: the field's
+            frame, the page around it and where its form sends must be on the login's
+            hosts), and not for a login that is frozen. Any other value is the path of a
+            local file whose first line is the secret. The vault, its audit log, the
+            backend token, browser profiles and other credential stores are refused as
+            files. A file has no hosts to check: where it is typed is your decision.
+        clear_first (bool): Clear field before typing.
+        delay_ms (int): Delay between keystrokes in milliseconds.
+
+    Returns:
+        Dict[str, Any]: {"typed": True} when the characters were typed AND the field's
+            own read-back showed them land; never the value or its length. Raises when
+            nothing was typed, or the field did not take it.
+    """
+    if isinstance(delay_ms, str):
+        delay_ms = int(delay_ms)
+    tab = await _require_tab(rt.browser_manager, instance_id)
+    try:
+        return await rt._with_cdp_timeout(
+            secret_typing.type_secret(
+                tab,
+                selector,
+                source,
+                type_text=rt.dom_handler.type_text,
+                clear_first=clear_first,
+                delay_ms=delay_ms,
+            ),
+            timeout=60,
+            instance_id=instance_id,
+        )
+    except vault_store.VaultLocked:
+        raise ToolError(LOCKED) from None
+    except ToolError:
+        raise
+    except Exception as error:
+        # Its class only reaches the caller: the text of an unknown failure could
+        # carry the secret. The detail goes to the log, where the registry masks it.
+        rt.debug_logger.log_error("element-interaction", "type_secret", error)
+        raise ToolError(
+            f"type_secret failed unexpectedly ({type(error).__name__}); "
+            "the backend log has the detail"
+        ) from None
 
 
 async def paste_text(
@@ -658,6 +728,7 @@ TOOLS = (
     click_element,
     upload_file,
     type_text,
+    type_secret,
     paste_text,
     select_option,
     get_element_state,

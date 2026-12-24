@@ -574,7 +574,7 @@ def test_e2e_coverage_manifest():
     """The E2E suite covers every registered section tool (partition tripwire)."""
     assert server_mod is not None, "server module failed to load"
     all_names = {name for names in server_mod.SECTION_TOOLS.values() for name in names}
-    assert len(all_names) == 102
+    assert len(all_names) == 103
 
     covered = set(E2E_COVERED)
     exempt = set(E2E_EXEMPT)

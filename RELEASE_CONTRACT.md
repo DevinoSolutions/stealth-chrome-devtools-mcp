@@ -14,7 +14,7 @@ ledger, and the matrix from the required cells of the
 `release-evidence/v1` aggregate. Nothing here is hand-typed, and no
 prose document — plan, finding, or README — can qualify anything.
 
-> **At the release SHA recorded in the ledger, this gate qualifies 3 of the 102 served MCP tools**, on the cells each
+> **At the release SHA recorded in the ledger, this gate qualifies 3 of the 103 served MCP tools**, on the cells each
 > row names.
 
 **Read that number carefully, in both directions.** It does *not* say
@@ -167,7 +167,7 @@ version. Installing over an existing installation is unqualified.
 
 ## 5. The served tool surface
 
-- served by the registry: **102**
+- served by the registry: **103**
 - `release-qualified-success`: **3**
 - `served-unqualified`: **99**
 - `not-served`: **0**
