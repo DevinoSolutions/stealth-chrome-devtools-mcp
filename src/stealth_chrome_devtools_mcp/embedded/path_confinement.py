@@ -384,8 +384,50 @@ def _file_name_rule(real: str) -> str | None:
     return None
 
 
-def secret_location_rule(path: str | os.PathLike[str]) -> str | None:
-    """The label of the denied location *path* really lies in, or ``None``."""
+#: How a refusal names the one folder a screenshot may be written to (never its
+#: absolute path: that names the operating user, F-877).
+SCREENSHOT_FOLDER_LABEL = "~/.stealth-mcp/shots"
+
+
+def screenshot_dir() -> Path:
+    """The ONE folder under the stealth state directory a tool may write to:
+    ``<state dir>/shots``, the folder that looks made for screenshots. Nothing else
+    under the state directory is ever exempt (:func:`secret_location_rule`)."""
+    # Imported here, not at the top: see :func:`_secret_roots`.
+    from stealth_chrome_devtools_mcp.embedded import backend_registry
+
+    return backend_registry.STATE_DIR / "shots"
+
+
+def _exempt_folder(real: str, allow_under: Path | None) -> str | None:
+    """The real path of *allow_under* when *real* lies strictly inside it and the
+    folder IS where it says it is, else ``None``.
+
+    The folder is judged on its real path like everything else here, and it must be
+    the real path of its own parent plus its own name: a ``shots`` that is itself a
+    link (to the state directory, to ``logs/``) is no exemption for what it points at,
+    and a link INSIDE it is judged by where it points, because *real* is already the
+    resolved path of the file."""
+    if allow_under is None:
+        return None
+    folder = _real(allow_under)
+    declared = Path(_real(allow_under.parent)) / allow_under.name
+    if _fold(folder) != _fold(str(declared)):
+        return None
+    if _fold(real) == _fold(folder) or not _is_under(real, folder):
+        return None
+    return folder
+
+
+def secret_location_rule(
+    path: str | os.PathLike[str], *, allow_under: Path | None = None
+) -> str | None:
+    """The label of the denied location *path* really lies in, or ``None``.
+
+    *allow_under* (:func:`screenshot_dir`) lifts ONE thing: a denied root that lies
+    ABOVE that folder (the state directory) does not deny a path inside it. Every other
+    rule still does: a root equal to the folder or inside it, a file named like a
+    credential, a Chrome profile, a network path."""
     if os.name == "nt" and _remote_or_device(os.fspath(path)):
         return _REMOTE_RULE
     real = _real(path)
@@ -394,9 +436,18 @@ def secret_location_rule(path: str | os.PathLike[str]) -> str | None:
     by_name = _file_name_rule(real)
     if by_name is not None:
         return by_name
+    exempt = _exempt_folder(real, allow_under)
     for label, root in _secret_roots():
-        if _is_under(real, _real(root)):
-            return label
+        real_root = _real(root)
+        if not _is_under(real, real_root):
+            continue
+        if (
+            exempt is not None
+            and _fold(exempt) != _fold(real_root)
+            and _is_under(exempt, real_root)
+        ):
+            continue
+        return label
     return _profile_rule(real)
 
 
@@ -470,10 +521,14 @@ def code_location_rule(real: str) -> str | None:
     return None
 
 
-def refuse_write_path(path: str | os.PathLike[str], *, tool: str) -> Path:
+def refuse_write_path(
+    path: str | os.PathLike[str], *, tool: str, allow_under: Path | None = None
+) -> Path:
     """:func:`refuse_secret_path` for a file a tool WRITES: also refuses a code
     location and a code-like name. Returns the real path that was checked."""
-    real = refuse_secret_path(path, tool=tool, action="write to")
+    real = refuse_secret_path(
+        path, tool=tool, action="write to", allow_under=allow_under
+    )
     rule = code_name_rule(str(real)) or code_location_rule(str(real))
     if rule is not None:
         raise ToolError(
@@ -486,19 +541,32 @@ def refuse_write_path(path: str | os.PathLike[str], *, tool: str) -> Path:
     return real
 
 
-def refuse_secret_path(path: str | os.PathLike[str], *, tool: str, action: str) -> Path:
+def refuse_secret_path(
+    path: str | os.PathLike[str],
+    *,
+    tool: str,
+    action: str,
+    allow_under: Path | None = None,
+) -> Path:
     """Return the real path of *path*, or raise :class:`ToolError` naming the rule.
 
     *action* completes "refuses to ..." (``"attach"``, ``"write to"``). Use the
-    returned path, not *path*: it is the one that was checked.
+    returned path, not *path*: it is the one that was checked. *allow_under* is the
+    one folder the tool may write inside the state directory
+    (:func:`secret_location_rule`); the refusal then names it.
     """
-    rule = secret_location_rule(path)
+    rule = secret_location_rule(path, allow_under=allow_under)
     if rule is not None:
+        use = (
+            f" {tool} may write under {SCREENSHOT_FOLDER_LABEL}."
+            if allow_under is not None
+            else ""
+        )
         raise ToolError(
             f"{tool} refuses to {action} a file in {rule}: path tools may not "
             "touch credential stores, browser profiles, network or device "
             "paths or this server's own state (rule: secret-location "
-            "deny-list, F-1025). Choose a local path outside them."
+            "deny-list, F-1025). Choose a local path outside them." + use
         )
     return Path(_real(path))
 
@@ -565,7 +633,11 @@ def open_binary(
 
 
 def precreate_private(
-    path: str | os.PathLike[str], *, tool: str, overwrite: bool = False
+    path: str | os.PathLike[str],
+    *,
+    tool: str,
+    overwrite: bool = False,
+    allow_under: Path | None = None,
 ) -> tuple[Path, bool]:
     """The same checks as :func:`open_text`, leaving an empty owner-only file.
 
@@ -573,7 +645,7 @@ def precreate_private(
     ``(real path, created)``; *created* says whether this call made the file, so
     a failed write can remove exactly the empty file it left.
     """
-    real = refuse_write_path(path, tool=tool)
+    real = refuse_write_path(path, tool=tool, allow_under=allow_under)
     try:
         real.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -584,14 +656,24 @@ def precreate_private(
 
 
 async def precreate_private_off_loop(
-    path: str | os.PathLike[str], *, tool: str, overwrite: bool = False
+    path: str | os.PathLike[str],
+    *,
+    tool: str,
+    overwrite: bool = False,
+    allow_under: Path | None = None,
 ) -> tuple[Path, bool]:
     """:func:`precreate_private` on a worker thread: the rules resolve dozens of
     roots (a second on a cold disk), and the shared backend's event loop must not
     stall for that (T-19366, B6). A cancellation that lands while the thread works
     still gets the empty file it made removed."""
     task = asyncio.ensure_future(
-        asyncio.to_thread(precreate_private, path, tool=tool, overwrite=overwrite)
+        asyncio.to_thread(
+            precreate_private,
+            path,
+            tool=tool,
+            overwrite=overwrite,
+            allow_under=allow_under,
+        )
     )
     try:
         return await asyncio.shield(task)

@@ -46,6 +46,7 @@ from stealth_chrome_devtools_mcp.embedded.path_confinement import (
     discard_precreated,
     precreate_private_off_loop,
     refuse_secret_path,
+    screenshot_dir,
 )
 from stealth_chrome_devtools_mcp.embedded.tool_errors import (
     CallerError,
@@ -548,7 +549,7 @@ async def take_screenshot(
         instance_id (str): Browser instance ID.
         full_page (bool): Capture full page (not just viewport).
         format (str): Image format ('png' or 'jpeg').
-        file_path (Optional[str]): Optional file path to save screenshot to. Created owner-only (0600). Refused: a credential store, browser profile or this server's state; a folder code is loaded or started from (site-packages, the Python and virtual-environment trees, this package, startup and shell-profile folders); and a file name code runs by (.py, .pth, .bat, .ps1, .sh, .exe ...).
+        file_path (Optional[str]): Optional file path to save screenshot to. Created owner-only (0600). Refused: a credential store, browser profile or this server's state (except ~/.stealth-mcp/shots, the folder for screenshots, and only that one); a folder code is loaded or started from (site-packages, the Python and virtual-environment trees, this package, startup and shell-profile folders); and a file name code runs by (.py, .pth, .bat, .ps1, .sh, .exe ...).
         overwrite (bool): Replace `file_path` if it already exists (default: False,
             an existing file is refused).
 
@@ -573,7 +574,10 @@ async def take_screenshot(
 
     if file_path:
         save_path, created = await precreate_private_off_loop(
-            file_path, tool="take_screenshot", overwrite=overwrite
+            file_path,
+            tool="take_screenshot",
+            overwrite=overwrite,
+            allow_under=screenshot_dir(),
         )
         try:
             await _capture(
