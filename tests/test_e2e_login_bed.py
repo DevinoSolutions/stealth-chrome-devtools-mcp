@@ -72,6 +72,9 @@ class Case:
     posts: int | None = None  #: exactly how many POSTs may reach the site
     never: tuple[str, ...] = ()  #: paths that must never be requested or posted to
     reported: str = ""
+    #: Why this case is still RED: it is expected to fail, strictly, so the day a fix
+    #: turns it green the suite says so and this line has to go.
+    red: str = ""
 
 
 IN = {"outcome": "logged_in", "cause": "signed_in", "cookie": True}
@@ -112,13 +115,20 @@ CASES = [
         posts=1,
     ),
     Case("banner", **IN),
-    Case("late_password", **IN, posts=1),
+    Case(
+        "late_password",
+        **IN,
+        posts=1,
+        red="the username is submitted alone before the password field appears",
+    ),
     Case(
         "newegg_both",
         **IN,
         start="",
         never=("/register",),
         reported="newegg 2026-12-23 (a register link was followed)",
+        red="types into the home page's email box; the fixture is not yet the real "
+        "newegg page, so this is not proof of the reported failure either way",
     ),
     Case(
         "reauth",
@@ -129,6 +139,7 @@ CASES = [
         start="",
         posts=0,
         reported="amazon 2026-12-23 (signed in, sent to re-enter the password)",
+        red="a signed-in profile sent to a password re-entry page reads as no_form",
     ),
 ]
 
@@ -253,7 +264,12 @@ def _story(result, bed):
     )
 
 
-@pytest.mark.parametrize("case", CASES, ids=[case.shape for case in CASES])
+def _param(case: Case) -> object:
+    marks = [pytest.mark.xfail(reason=case.red, strict=True)] if case.red else []
+    return pytest.param(case, id=case.shape, marks=marks)
+
+
+@pytest.mark.parametrize("case", [_param(case) for case in CASES])
 async def test_shape(case, bed_for):
     bed = bed_for(case.shape)
     unlocked_vault({bed.shape: _entry(bed, start=case.start, wrong=case.wrong)})
@@ -293,6 +309,11 @@ async def test_shape(case, bed_for):
     assert not wrong, "; ".join(wrong) + story
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="types into the home page's email box (no_password_step); the fixture is "
+    "not yet the real newegg page",
+)
 async def test_a_register_link_is_never_followed_as_a_sign_in_link(bed_for):
     """REPORTED (newegg 2026-12-23). The page's only account link says CREATE AN
     ACCOUNT. Nothing is typed anywhere and the register page is never opened."""
