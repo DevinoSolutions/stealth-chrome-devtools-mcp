@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from stealth_chrome_devtools_mcp.embedded import secret_registry
 from stealth_chrome_devtools_mcp.embedded.cdp_element_cloner import cdp_element_cloner
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.embedded.response_handler import (
@@ -80,6 +81,9 @@ class FileBasedElementCloner:
             str: Absolute path to the saved file.
         """
         file_path = self.output_dir / filename
+        # What the page held may include a secret a tool typed into it: masked in the
+        # file as in every answer.
+        data = secret_registry.redact_value(data)
         with open(file_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
         return str(file_path.absolute())

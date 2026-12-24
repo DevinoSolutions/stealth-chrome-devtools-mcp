@@ -11,6 +11,7 @@ from typing import Any
 import nodriver as uc
 from nodriver import Tab
 
+from stealth_chrome_devtools_mcp.embedded import secret_registry
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.embedded.models import NetworkRequest, NetworkResponse
 from stealth_chrome_devtools_mcp.embedded.network_export import (
@@ -781,7 +782,9 @@ class NetworkInterceptor:
                         response_record(self._responses[req_id], hide)
                     )
 
-            payload = json.dumps(data, indent=2)
+            # A secret a tool typed into a page is in the form body of its own POST:
+            # masked in the file, as it is in every answer.
+            payload = json.dumps(secret_registry.redact_value(data), indent=2)
 
             def write() -> None:
                 with open_text(

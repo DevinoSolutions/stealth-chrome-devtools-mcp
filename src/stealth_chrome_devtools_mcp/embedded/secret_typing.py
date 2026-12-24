@@ -24,8 +24,9 @@ key-by-key read-back). There is no second typing path: a fix to ``type_text`` is
 here.
 
 **What never carries it, and what this does not give.** The value is registered with
-:mod:`secret_registry` before anything uses it, so a log record, the debug ring, an
-error report, a network record and every tool answer mask the literal and its
+:mod:`secret_registry` for :data:`SECRET_TTL_SECONDS` before anything uses it (a word
+the server's own answers are made of is refused instead), so a log record, the debug
+ring, an error report, a network record and every tool answer mask the literal and its
 URL-encoded and JSON-escaped forms from then on. What this module returns is
 ``{"typed": True}``: not the value and not its length. What it raises is a sentence that
 names no value, and the message of an error from deeper down is masked before it leaves.
@@ -68,6 +69,11 @@ MAX_FILE_BYTES = 4096
 #: The longest first line that is typed. Longer is not a password a person keeps in a
 #: file for this.
 MAX_SECRET_CHARS = 1024
+#: How long a typed secret stays masked in every answer, log and record: while a script
+#: can still read it back and a network record still holds the form's body. Not for the
+#: life of the backend (a file may hold any string), and not tied to a vault (there may
+#: be none).
+SECRET_TTL_SECONDS = 1800.0
 
 _SOURCE_HELP = "source must be the path of a file whose first line is the secret"
 _UTF8_BOM = "\ufeff"
@@ -152,7 +158,9 @@ def _from_file(text: str) -> str:
             f"type_secret: the first line of the file is longer than "
             f"{MAX_SECRET_CHARS} characters, so it is not read as a password"
         )
-    secret_registry.register(first)
+    if why := secret_registry.protocol_word_refusal(first, "type_secret: the secret"):
+        raise ToolError(why)
+    secret_registry.register_for(first, SECRET_TTL_SECONDS)
     return first
 
 

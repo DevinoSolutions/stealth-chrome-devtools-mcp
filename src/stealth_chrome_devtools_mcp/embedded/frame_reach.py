@@ -3,27 +3,36 @@
 A sign-in form is often an iframe (App Store Connect's ``idmsa.apple.com``, Newegg's
 ``secure.newegg.com``), and the page's own document holds none of its fields. A call
 that takes a ``frame`` argument (``type_text``, ``type_secret``, ``click_element``)
-asks :func:`reach` where its selector is. THE RULE, which keeps every call that names no
-frame safe:
+asks :func:`reach` where its selector is. THE RULE, which keeps every call that
+names no frame safe:
 
-1. **No ``frame``: the page's own document first, always.** It keeps the whole wait it
+1. **No ``frame``: the page's own document, for the WHOLE wait.** It has the wait it
    always had (``element_resolution.poll``'s), so a field the page draws late is waited
-   for, and a page that has no frame answers exactly as it always did.
-2. **A frame is looked in only after the page has had its chance**: when the page's
-   document has finished loading (``readyState`` is ``complete``) and still has no match
-   :data:`FRAME_GRACE_SECONDS` later. Before that a frame that already holds a match
-   (a third party's widget, say) cannot beat a page that is still drawing its own.
-3. **Automatically only in a frame of the page's own ORIGIN** (every frame on the way
-   down is too): the page's own content. A selector that matches ONLY in a frame of
-   another origin is refused, naming the frame(s) (:func:`_another_origin`), and the
-   caller passes ``frame=`` to act there, so a third party's frame is never acted in by
-   a call that did not ask for it. The frames are found by what Chrome reports and not
-   by page script: those of the tab's own process (its frame tree; each is resolved in
-   by :mod:`frame_scope`) and those Chrome serves from ANOTHER process (an iframe
-   target; nodriver exposes each as its own ``Tab``, so the call is made on that tab).
-4. **``frame=`` (a part of the frame's URL): the frames it names, any origin, at once.**
-   The page's own document is not asked, and the wait is the same.
-5. A selector that matches in more than one frame it may look in is refused, naming
+   for, and a page that has no frame answers exactly as it always did. No frame is asked
+   while the page could still produce the element within the caller's own timeout: a
+   frame that holds a match from the first moment (a third party's widget) never beats
+   a page element that appears at the third second.
+2. **When that wait is over, the frames, once.** A match in a frame of the page's own
+   ORIGIN (every frame on the way down is too, and an opaque origin, a sandboxed
+   ``srcdoc`` for one, is never the page's own) is acted in. A selector that matches
+   ONLY in a frame of another origin is refused, naming the frame(s)
+   (:func:`_another_origin`), and the caller passes ``frame=`` to act there, so a third
+   party's frame is never acted in by a call that did not ask for it. The origin is the
+   one Chrome reports for the frame's document (``Frame.securityOrigin``), not one read
+   from its URL, which ``about:srcdoc`` and ``about:blank`` do not carry. The frames are
+   found by what Chrome reports and not by page script: those of the tab's own process
+   (its frame tree; each is resolved in by :mod:`frame_scope`) and those Chrome serves
+   from ANOTHER process (an iframe target; nodriver exposes each as its own ``Tab``, so
+   the call is made on that tab). A caller that knows the field is in a frame passes
+   ``frame=`` and does not wait.
+3. **``frame=`` (a host or a path of the frame's URL): the frames it names, any origin,
+   at once.** The page's own document is not asked, and the wait is the same. A value
+   with no ``/`` is a HOST: the frame's host exactly or as a subdomain of it
+   (``github.com`` names ``login.github.com`` and not ``notgithub.com``); a value with a
+   ``/`` is a path, or a host and a path, matched against the frame's origin and path.
+   The query and fragment are never matched (``?next=https://github.com`` is not
+   ``github.com``). A blank ``frame`` (``""``, spaces) is no ``frame`` at all.
+4. A selector that matches in more than one frame it may look in is refused, naming
    them, because typing into the wrong one of two sign-in forms is worse than not
    typing.
 
@@ -36,7 +45,6 @@ from __future__ import annotations
 
 import contextlib
 import re
-import time
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlsplit
 
@@ -61,10 +69,6 @@ if TYPE_CHECKING:
 
 #: The longest URL an answer or an error carries.
 _URL_CAP = 200
-#: How long a page's document must have been ``complete``, with no match, before a frame
-#: is looked in for a call that named none. The poll is 0.5 s, so the page is asked
-#: about three times first.
-FRAME_GRACE_SECONDS = 1.0
 
 
 class Reached(NamedTuple):
@@ -88,7 +92,8 @@ class _Frame(NamedTuple):
     frame_id: str
     url: str
     scope: str | None
-    #: The frame and every frame on the way down to it are of the page's own origin.
+    #: The frame and every frame on the way down to it are of the page's own origin,
+    #: as Chrome reports it (an opaque origin is nobody's own).
     same_origin: bool
 
 
@@ -102,21 +107,21 @@ def shown(url: str) -> str:
     return f"{parts.scheme}://{host}{parts.path}"[:_URL_CAP]
 
 
-def _origin(url: str) -> tuple[str, str | None, int | None]:
-    """``url``'s origin as a comparable value: scheme, host and port (the scheme's
-    default when none is written). A URL that has no usable port is its own origin."""
-    parts = urlsplit(url)
-    try:
-        port = parts.port or {"http": 80, "https": 443}.get(parts.scheme)
-    except ValueError:
-        return (parts.scheme, parts.netloc, -1)
-    return (parts.scheme, parts.hostname, port)
+def _origin_of(frame: cdp.page.Frame) -> str | None:
+    """The security origin Chrome reports for ``frame``'s document, or ``None`` when
+    it is opaque: a sandboxed frame, a ``data:`` page, a ``file:`` one. Chrome writes an
+    opaque origin as ``null``, an empty string or ``://``, and none of them is the
+    page's own, nor equal to another opaque one."""
+    origin = str(getattr(frame, "security_origin", "") or "").strip().lower()
+    if origin in {"", "null", "://"} or "://" not in origin:
+        return None
+    return origin
 
 
-def _of_origin(url: str, page: tuple[str, str | None, int | None]) -> bool:
-    """Whether a frame at ``url`` is of the page's origin. ``about:blank`` and
-    ``about:srcdoc`` hold what their creator wrote and inherit its origin."""
-    return urlsplit(url).scheme == "about" or _origin(url) == page
+def _is_own(frame: cdp.page.Frame, parent_own: bool, page: str | None) -> bool:
+    """Whether ``frame`` is of the page's origin, with every frame above it."""
+    origin = _origin_of(frame)
+    return parent_own and page is not None and origin == page
 
 
 def _below(tree: cdp.page.FrameTree) -> list[cdp.page.Frame]:
@@ -156,7 +161,7 @@ async def _frames(tab: Tab) -> list[_Frame]:
     known: set[str] = set()
     own: dict[str, bool] = {}  # frame id -> it and every frame above it are the page's
     seen: set[str] = set()
-    page: tuple[str, str | None, int | None] | None = None
+    page: str | None = None
     #: The tab to read, and the frame that holds it (``None``: the page itself).
     pending: list[tuple[Tab, str | None]] = [(tab, None)]
     while pending:
@@ -173,19 +178,15 @@ async def _frames(tab: Tab) -> list[_Frame]:
         root = str(tree.frame.id_)
         known.add(root)
         if parent is None:
-            page = _origin(str(tree.frame.url))
-            own[root] = True
+            page = _origin_of(tree.frame)
+            own[root] = page is not None
         else:
-            own[root] = own.get(parent, False) and _of_origin(
-                str(tree.frame.url), page or ("", None, None)
-            )
+            own[root] = _is_own(tree.frame, own.get(parent, False), page)
             found.append(_Frame(owner, root, str(tree.frame.url), None, own[root]))
         for frame in _below(tree):
             identity = str(frame.id_)
             known.add(identity)
-            own[identity] = own.get(str(frame.parent_id), False) and _of_origin(
-                str(frame.url), page or ("", None, None)
-            )
+            own[identity] = _is_own(frame, own.get(str(frame.parent_id), False), page)
             if identity not in served:
                 found.append(
                     _Frame(owner, identity, str(frame.url), identity, own[identity])
@@ -220,30 +221,6 @@ def _listing(frames: list[_Frame]) -> str:
     return "\n".join(f"  {shown(f.url)}" for f in frames) or "  (none)"
 
 
-class _Loaded:
-    """Whether the page's document has been ``complete`` for :data:`FRAME_GRACE_SECONDS`
-    through the probes of one wait."""
-
-    def __init__(self) -> None:
-        self._since: float | None = None
-
-    async def past_grace(self, tab: Tab) -> bool:
-        try:
-            complete = await tab.evaluate("document.readyState") == "complete"
-        except Exception as error:  # noqa: BLE001  PERMANENT(a document that cannot be asked, mid-navigation, is not loaded; the page's own query raises for a dead connection)
-            debug_logger.log_debug(
-                "frame_reach", "_Loaded", f"readyState: {type(error).__name__}"
-            )
-            complete = False
-        if not complete:
-            self._since = None
-            return False
-        now = time.monotonic()
-        if self._since is None:
-            self._since = now
-        return now - self._since >= FRAME_GRACE_SECONDS
-
-
 async def _hits(
     frames: list[_Frame], selector: str, resolve: Resolve
 ) -> list[tuple[_Frame, Element]]:
@@ -255,7 +232,7 @@ def _another_origin(selector: str, hits: list[tuple[_Frame, Element]]) -> ToolEr
     return ToolError(
         f"{selector!r} is only in a frame of another origin than this page, not in "
         "its own document or in a frame of its origin, so nothing was done; pass "
-        "frame= (a part of the frame's URL, query included) to act in it. The frames "
+        "frame= (a host or a path of the frame's URL) to act in it. The frames "
         f"that match:\n{_listing([f for f, _ in hits])}"
     )
 
@@ -267,53 +244,114 @@ async def find(
     timeout: float | None,  # noqa: ASYNC109  PERMANENT(the one wait, element_resolution.poll's)
     resolve: Resolve = resolve_element,
 ) -> Reached:
-    loaded = _Loaded()
+    wanted = given(frame)
 
-    async def probe() -> Reached | None:
-        if frame is None:
-            if own := await resolve(tab, selector, timeout=0):
-                return Reached(tab, None, None, own)
-            if not await loaded.past_grace(tab):
-                return None  # the page may still be drawing it: no frame is asked yet
-        frames = [f for f in await _frames(tab) if _named(f, frame)]
-        # Named, any frame; not named, only the page's own origin, automatically.
-        hits = await _hits(
-            [f for f in frames if frame is not None or f.same_origin], selector, resolve
-        )
-        if not hits and frame is None:
-            strangers = await _hits(
-                [f for f in frames if not f.same_origin], selector, resolve
-            )
-            if strangers:
-                raise _another_origin(selector, strangers)
-        if len(hits) > 1:
-            raise ToolError(
-                f"{selector!r} matches in more than one frame, so nothing was done; "
-                "pass frame= (a part of the frame's URL, query included) to pick one. "
-                f"The frames that match:\n{_listing([f for f, _ in hits])}"
-            )
-        if not hits:
-            return None
-        (at, element) = hits[0]
-        element_lineage.keep(selector, element)
-        return Reached(at.tab, shown(at.url), at.scope, element)
+    async def own() -> Reached | None:
+        if element := await resolve(tab, selector, timeout=0):
+            return Reached(tab, None, None, element)
+        return None
 
-    found = await poll(probe, timeout)
-    if found:
-        return found
-    if frame is None:
+    async def named() -> Reached | None:
+        return await _in_frames(tab, selector, wanted, resolve)
+
+    if wanted is None:
+        # The page for the whole wait; the frames only when it is over.
+        if found := await poll(own, timeout):
+            return found
+        if found := await _in_frames(tab, selector, None, resolve):
+            return found
         raise ToolError(f"Element not found: {selector}")
+    if found := await poll(named, timeout):
+        return found
     frames = await _frames(tab)
-    if not any(_named(f, frame) for f in frames):
+    if not any(_named(f, wanted) for f in frames):
         raise ToolError(
-            f"no frame of this page has {frame!r} in its URL, so nothing was done. "
+            f"no frame of this page has {wanted!r} in its URL, so nothing was done. "
             f"The frames:\n{_listing(frames)}"
         )
-    raise ToolError(f"Element not found: {selector} (in the frames named {frame!r})")
+    raise ToolError(f"Element not found: {selector} (in the frames named {wanted!r})")
+
+
+async def _in_frames(
+    tab: Tab, selector: str, wanted: str | None, resolve: Resolve
+) -> Reached | None:
+    """One look in the frames: the named ones (any origin), or, with no name, those of
+    the page's origin, refusing by name a match only a frame of another origin has."""
+    frames = [f for f in await _frames(tab) if _named(f, wanted)]
+    hits = await _hits(
+        [f for f in frames if wanted is not None or f.same_origin], selector, resolve
+    )
+    if not hits and wanted is None:
+        strangers = await _hits(
+            [f for f in frames if not f.same_origin], selector, resolve
+        )
+        if strangers:
+            raise _another_origin(selector, strangers)
+    if len(hits) > 1:
+        raise ToolError(
+            f"{selector!r} matches in more than one frame, so nothing was done; "
+            "pass frame= (a host or a path of the frame's URL) to pick one. "
+            f"The frames that match:\n{_listing([f for f, _ in hits])}"
+        )
+    if not hits:
+        return None
+    (at, element) = hits[0]
+    element_lineage.keep(selector, element)
+    return Reached(at.tab, shown(at.url), at.scope, element)
+
+
+def given(frame: str | None) -> str | None:
+    """The ``frame`` a caller meant: ``None`` for none and for a blank one. Models send
+    ``""`` for an argument they leave out, and an empty string is a substring of every
+    URL, which named every frame and skipped the page's own document."""
+    stripped = (frame or "").strip()
+    return stripped or None
 
 
 def _named(frame: _Frame, wanted: str | None) -> bool:
-    return wanted is None or wanted.lower() in frame.url.lower()
+    """Whether ``frame``'s URL is what ``wanted`` names: a host (no ``/``) is the
+    frame's host or a parent domain of it; a path, or a host with a path, is matched
+    against the frame's own path. The query, the fragment and userinfo are never looked
+    at."""
+    wanted = given(wanted)
+    if wanted is None:
+        return True
+    want = wanted.lower()
+    parts = urlsplit(frame.url)
+    if parts.scheme == "about":
+        return want == f"{parts.scheme}:{parts.path}".lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if "://" in want:
+        wanted_parts = urlsplit(want)
+        return _host_named(wanted_parts.netloc, host, port) and _path_named(
+            wanted_parts.path, parts.path.lower()
+        )
+    if want.startswith("/"):
+        return _path_named(want, parts.path.lower())
+    name, slash, path = want.partition("/")
+    return _host_named(name, host, port) and (
+        not slash or _path_named(f"/{path}", parts.path.lower())
+    )
+
+
+def _host_named(wanted: str, host: str, port: int | None) -> bool:
+    """``wanted`` (a host, with a port when it has one) is ``host`` or a parent domain
+    of it."""
+    name, _, wanted_port = wanted.rpartition(":")
+    if not name or not wanted_port.isdigit():
+        name, wanted_port = wanted, ""
+    if wanted_port and int(wanted_port) != port:
+        return False
+    name = name.rstrip(".").lstrip("*.")
+    return bool(name) and (host == name or host.endswith(f".{name}"))
+
+
+def _path_named(wanted: str, path: str) -> bool:
+    return not wanted or wanted in path
 
 
 @contextlib.asynccontextmanager

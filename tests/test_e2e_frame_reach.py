@@ -29,6 +29,7 @@ differs between the cases is only which origin and which process the frame has.
 
 from __future__ import annotations
 
+import html
 import http.server
 import json
 import os
@@ -46,6 +47,7 @@ from e2e_helpers import (
     sandbox_kwargs,
     warmup_once,
 )
+from stealth_chrome_devtools_mcp.embedded import element_resolution
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as runtime
 
 pytestmark = integration_pytestmark()
@@ -143,8 +145,15 @@ def site():
                         frame=query["frame"], delay=query.get("delay", "700")
                     )
                 )
-            elif parts.path == "/form":
+            elif parts.path.startswith("/form"):
                 self._send(FORM.format(fid=query.get("fid", "")))
+            elif parts.path == "/srcdoc":
+                inner = html.escape(FORM.format(fid="srcdoc"), quote=True)
+                sandbox = " sandbox" if query.get("sandbox") else ""
+                self._send(
+                    f'<html><body><iframe{sandbox} srcdoc="{inner}" width=420 '
+                    "height=260></iframe></body></html>"
+                )
             else:
                 self._send("<html><body>ok</body></html>")
 
@@ -177,8 +186,11 @@ def site():
 
 
 @pytest.fixture(autouse=True)
-async def _warmup():
+async def _warmup(monkeypatch):
     await warmup_once()
+    # A call that names no frame waits out its whole timeout before its frames are asked
+    # (that is the rule); a shorter default keeps these tests quick and means the same.
+    monkeypatch.setattr(element_resolution, "_DEFAULT_WAIT_SECONDS", 4.0)
     yield
 
 
@@ -287,8 +299,8 @@ async def test_a_frame_drawn_late_is_waited_for(
 async def test_two_frames_that_both_match_are_refused_and_the_frame_argument_picks_one(
     site, tmp_empty_root, top_host, frame_host, kind
 ):
-    one = site.url("/form", frame_host, fid="one")
-    two = site.url("/form", frame_host, fid="two")
+    one = site.url("/form/one", frame_host, fid="one")
+    two = site.url("/form/two", frame_host, fid="two")
     iid = await _open(tmp_empty_root, site.top(top_host, [one, two]))
     try:
         # the page's own origin: ambiguous; another origin: not acted in unless named
@@ -298,15 +310,17 @@ async def test_two_frames_that_both_match_are_refused_and_the_frame_argument_pic
                 instance_id=iid, selector="#pw", text="marker-two", frame=None
             )
         message = str(caught.value)
-        assert message.count(site.url("/form", frame_host)) == 2, message
+        assert message.count(site.url("/form", frame_host)) == 2, message  # both listed
         assert "frame=" in message
         assert "marker-two" not in message
 
         typed = await get_fn("type_text")(
-            instance_id=iid, selector="#pw", text="marker-two", frame="fid=two"
+            instance_id=iid, selector="#pw", text="marker-two", frame="/form/two"
         )
-        assert typed["frame_url"] == site.url("/form", frame_host)
-        await get_fn("click_element")(instance_id=iid, selector="#go", frame="fid=two")
+        assert typed["frame_url"] == site.url("/form/two", frame_host)
+        await get_fn("click_element")(
+            instance_id=iid, selector="#go", frame="/form/two"
+        )
         assert await _posted(site) == [
             {"host": frame_host, "fid": "two", "user": "", "pw": "marker-two"}
         ]
@@ -497,11 +511,11 @@ async def test_a_field_the_page_draws_late_is_not_beaten_by_a_frame_that_has_one
 ):
     """The review's scenario: the page's own field is not there yet, a frame already
     has one that matches. The frame must not be acted in while the page is still
-    drawing: the page's document keeps its wait, and a frame is searched only once the
-    page has loaded and still has no match."""
+    drawing: the page's document keeps its whole wait (3 s here, beyond any grace a
+    frame could be given), and the frames are searched once it is over."""
     framed = site.url("/form", frame_host, fid="frame")
     iid = await _open(
-        tmp_empty_root, site.url("/late-own", top_host, frame=framed, delay="700")
+        tmp_empty_root, site.url("/late-own", top_host, frame=framed, delay="3000")
     )
     try:
         typed = await get_fn("type_text")(
@@ -552,5 +566,95 @@ async def test_a_field_only_a_frame_of_another_origin_has_is_refused_until_the_f
         await get_fn("click_element")(instance_id=iid, selector="#go", frame=frame_host)
         # nothing was typed by the refused calls: the field held only the named one
         assert [p["pw"] for p in await _posted(site)] == ["marker-yes"]
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize("blank", ["", "   "])
+async def test_a_blank_frame_is_no_frame_and_the_pages_own_field_is_used(
+    site, tmp_empty_root, blank
+):
+    """``frame=""`` is a substring of every URL: it used to name every frame, skip the
+    page's own document and the origin rule, and type into a third party's field."""
+    framed = site.url("/form", "b.localhost", fid="theirs")
+    iid = await _open(tmp_empty_root, site.top("a.localhost", [framed]))
+    try:
+        for call in (
+            get_fn("type_text")(
+                instance_id=iid, selector="#top_only", text="marker-own", frame=blank
+            ),
+        ):
+            assert await call is True  # the page's own field, no frame_url
+        assert await eval_js(iid, "document.getElementById('top_only').value") == (
+            "marker-own"
+        )
+        with pytest.raises(Exception, match="another origin"):
+            await get_fn("type_text")(
+                instance_id=iid, selector="#pw", text="marker-no", frame=blank
+            )
+        with pytest.raises(Exception, match="another origin"):
+            await get_fn("click_element")(instance_id=iid, selector="#go", frame=blank)
+        assert site.posts == []
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_a_sandboxed_srcdoc_frame_is_not_the_pages_own_origin(
+    site, tmp_empty_root
+):
+    """A webmail or preview shows untrusted HTML in a sandboxed ``srcdoc`` frame. Its URL
+    (``about:srcdoc``) says nothing about its origin; Chrome reports it opaque, so a call
+    that named no frame does not act in it."""
+    iid = await _open(tmp_empty_root, site.url("/srcdoc", "a.x.localhost", sandbox="1"))
+    try:
+        for call in (
+            get_fn("type_text")(
+                instance_id=iid, selector="#pw", text="marker-sb", clear_first=False
+            ),
+            get_fn("click_element")(instance_id=iid, selector="#go"),
+        ):
+            with pytest.raises(Exception, match="another origin"):
+                await call
+        assert site.posts == []
+        # named, it is acted in
+        typed = await get_fn("type_text")(
+            instance_id=iid,
+            selector="#pw",
+            text="marker-sb",
+            clear_first=False,
+            frame="about:srcdoc",
+        )
+        assert typed["frame_url"] == "about:srcdoc"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_an_unsandboxed_srcdoc_frame_is_the_pages_own_origin(
+    site, tmp_empty_root
+):
+    iid = await _open(tmp_empty_root, site.url("/srcdoc", "a.x.localhost"))
+    try:
+        typed = await get_fn("type_text")(
+            instance_id=iid, selector="#pw", text="marker-srcdoc"
+        )
+        assert typed["frame_url"] == "about:srcdoc"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_frame_names_a_host_and_never_a_substring_of_the_query(
+    site, tmp_empty_root
+):
+    framed = site.url("/form", "b.localhost", fid="theirs", next="http://a.localhost/")
+    iid = await _open(tmp_empty_root, site.top("c.localhost", [framed]))
+    try:
+        with pytest.raises(Exception, match="no frame of this page has"):
+            await get_fn("type_text")(
+                instance_id=iid, selector="#pw", text="x", frame="a.localhost"
+            )
+        typed = await get_fn("type_text")(
+            instance_id=iid, selector="#pw", text="marker-host", frame="localhost"
+        )
+        assert typed["frame_url"] == site.url("/form", "b.localhost")
     finally:
         await get_fn("close_instance")(instance_id=iid)

@@ -285,6 +285,42 @@ def test_a_file_secret_is_registered_so_every_sink_masks_it(tmp_path):
     assert secret_registry.redact(f"x {MARKER} y") == f"x {secret_registry.MASK} y"
 
 
+def test_a_file_secret_is_masked_for_a_bounded_time_and_then_forgotten(
+    tmp_path, monkeypatch
+):
+    """It used to stay registered until the vault locked, which with no vault is for the
+    life of the backend: any four-character string a file held would be masked in every
+    later answer for ever."""
+    monkeypatch.setattr(secret_typing, "SECRET_TTL_SECONDS", 0.3)
+    secret_registry.clear()
+
+    secret_typing.load(str(_file(tmp_path, f"{MARKER}\n")))
+    assert secret_registry.redact(MARKER) == secret_registry.MASK
+
+    import time
+
+    time.sleep(0.7)
+    assert secret_registry.redact(MARKER) == MARKER
+
+
+def test_the_default_lifetime_is_minutes_not_for_ever():
+    assert secret_typing.SECRET_TTL_SECONDS == 30 * 60  # the tool text says 30 minutes
+
+
+@pytest.mark.parametrize("word", ["true", "null", "success", "instance_id"])
+def test_a_word_of_the_servers_own_answers_is_refused_and_registers_nothing(
+    tmp_path, word
+):
+    secret_registry.note_protocol_words(["instance_id"])
+    secret_registry.clear()
+
+    with pytest.raises(ToolError, match="in its own answers") as caught:
+        secret_typing.load(str(_file(tmp_path, f"{word}\n")))
+
+    assert word not in str(caught.value)
+    assert secret_registry.redact(f"x {word} y") == f"x {word} y"
+
+
 def test_the_secret_does_not_render_by_accident(tmp_path):
     loaded = secret_typing.load(str(_file(tmp_path, f"{MARKER}\n")))
 
