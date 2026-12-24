@@ -130,6 +130,20 @@ def _frame_json(frame_id, url, parent=None):
     return out
 
 
+def _chrome_node(name: str, backend_id: int, children=(), **extra) -> dict[str, Any]:
+    """A ``DOM.Node`` as ``DOM.describeNode(pierce=True)`` answers it."""
+    return {
+        "nodeId": 0,
+        "backendNodeId": backend_id,
+        "nodeType": 1,
+        "nodeName": name,
+        "localName": name.lower(),
+        "nodeValue": "",
+        "children": list(children),
+        **extra,
+    }
+
+
 class CaptchaTab(FakeTab):
     """A page holding provider iframes, answering the CDP a scan sends.
 
@@ -156,6 +170,11 @@ class CaptchaTab(FakeTab):
         self.page_errors: list[dict[str, Any]] = []
         self.page_host = "site.test"
         self.lands = True
+        #: What Chrome (not the page) says of a box in the page: the node under the
+        #: press, and the candidate's whole subtree as ``DOM.describeNode`` pierces it
+        #: (``None``: the box and one inert child, the node under the press the child).
+        self.page_hit: int | None = 78
+        self.page_tree: dict[str, Any] | None = None
         #: The tabs of this browser: ``Target.getTargets`` lists the targets of
         #: the WHOLE browser, so each answers with every tab's out-of-process
         #: frames, each under its own tab's main frame. ``manager_with`` fills it.
@@ -278,6 +297,14 @@ class CaptchaTab(FakeTab):
                     "objectId": f"obj-{int(params['backendNodeId'])}",
                 }
             }
+        if method == "DOM.describeNode":
+            assert params["pierce"] is True and params["depth"] == -1
+            return {
+                "node": self.page_tree
+                or _chrome_node("DIV", 77, [_chrome_node("SPAN", 78)])
+            }
+        if method == "DOM.getNodeForLocation" and self.page_boxes and self.page_hit:
+            return {"backendNodeId": self.page_hit, "frameId": self.main}
         if method == "DOM.getNodeForLocation":
             # DOCUMENT coordinates, as Chrome takes them (measured).
             x, y = params["x"] - self.scroll[0], params["y"] - self.scroll[1]
@@ -306,6 +333,10 @@ class CaptchaTab(FakeTab):
             assert params["flatten"] is True
             self._by_id(params["targetId"])
             return {"sessionId": f"S-{params['targetId']}"}
+        if method == "Runtime.evaluate" and "stealth-captcha:candidate" in str(
+            params["expression"]
+        ):
+            return {"result": {"type": "object", "subtype": "node", "objectId": "cand"}}
         if method == "Runtime.evaluate" and params["contextId"] == PAGE_WORLD:
             return {"result": {"type": "object", "value": self._page_answer(params)}}
         if method == "Runtime.evaluate":

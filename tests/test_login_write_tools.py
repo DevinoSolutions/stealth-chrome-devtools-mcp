@@ -237,6 +237,11 @@ def test_the_edit_route_changes_a_login_and_answers_with_names_only(client):
         "fields": ["password"],
         "hosts": ["accounts.example.com"],
         "login_url_host": "accounts.example.com",
+        "subdomains": ["accounts.example.com"],
+        "note": (
+            "accounts.example.com is a subdomain of example.com: if example.com "
+            "gives its users their own subdomains, check that it is the one meant"
+        ),
     }
     assert stored()["work"]["password"] == PASSWORD
     assert PASSWORD not in reply.text
@@ -393,6 +398,11 @@ async def test_edit_login_changes_a_password_and_clears_a_frozen_login(server_mo
         "fields": ["password", "unfreeze"],
         "hosts": ["accounts.example.com"],
         "login_url_host": "accounts.example.com",
+        "subdomains": ["accounts.example.com"],
+        "note": (
+            "accounts.example.com is a subdomain of example.com: if example.com "
+            "gives its users their own subdomains, check that it is the one meant"
+        ),
     }
     assert stored()["work"]["password"] == PASSWORD
     assert stored()["work"]["frozen"] is None

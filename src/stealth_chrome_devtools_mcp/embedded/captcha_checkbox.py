@@ -15,9 +15,15 @@ and press treat as it treats a provider's.
 ``<input type=checkbox>`` or a ``role="checkbox"`` element with ``aria-checked``
 ``true``/``false``; visible (a box of 8-400 x 8-120 px, not ``display: none``, not
 ``visibility: hidden``, not transparent) and enabled; whose accessible name (its
-``aria-label``, ``aria-labelledby``, its ``<label>``, its ``title`` or, for a bare box,
-the small text beside it) says it is a human check -- ``HUMAN_PHRASES``, in English,
-French, Spanish and German. A box that is already checked is a hit the clicker leaves
+``aria-label``, ``aria-labelledby``, its ``<label>``, its ``title`` or, for a bare box
+with none of those, the small text beside it) IS a human check: it opens with a phrase
+of ``HUMAN_PHRASES`` (English, French, Spanish, German; first-person or imperative
+wording, no noun phrase), is short, has only a neutral tail, and none of the box's
+names holds a word of a consent or a settings page (``is_human_check``). It is never a
+box that holds or sits in a frame, link, button or label that presses another control,
+or in content a user wrote (a rendered task list), and a press must land on it, checked
+by the page's script AND by Chrome through every shadow root, right before the press
+(``lands_on``). A box that is already checked is a hit the clicker leaves
 alone and uses to learn a click passed. "Remember me", "I agree to the terms" and a
 newsletter box say none of that, so none is touched; nor is anything hidden, empty,
 disabled, checked or the size of a page. The page and its SAME-ORIGIN frames are
@@ -55,6 +61,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 from urllib.parse import urlsplit
 
 from nodriver import cdp
+from nodriver.core.connection import ProtocolException
 
 from stealth_chrome_devtools_mcp.embedded import (
     captcha_rules,
@@ -84,6 +91,8 @@ RETRY_AFTER: dict[str, float] = {CHECKBOX: 6.0, RULE: 6.0}
 
 #: THE one list of what a human-check box may call itself, lower case with a straight
 #: apostrophe (``normalize``): matched as whole words in the box's accessible name.
+#: First-person or imperative wording only: a noun phrase ("human verification") is as
+#: much the title of a setting or a section as a label, so it is not in the list.
 HUMAN_PHRASES: tuple[str, ...] = (
     # English
     "not a robot",
@@ -103,7 +112,6 @@ HUMAN_PHRASES: tuple[str, ...] = (
     "prove you are human",
     "prove you're human",
     "are you human",
-    "human verification",
     # French
     "je ne suis pas un robot",
     "je ne suis pas un bot",
@@ -113,14 +121,12 @@ HUMAN_PHRASES: tuple[str, ...] = (
     "que vous êtes humain",
     "que vous êtes un humain",
     "que vous êtes un être humain",
-    "vérification humaine",
     # Spanish
     "no soy un robot",
     "no soy un bot",
     "soy humano",
     "que eres humano",
     "que es humano",
-    "verificación humana",
     # German
     "ich bin kein roboter",
     "ich bin kein robot",
@@ -129,7 +135,6 @@ HUMAN_PHRASES: tuple[str, ...] = (
     "dass sie ein mensch sind",
     "dass du ein mensch bist",
     "dass sie kein roboter sind",
-    "menschliche verifizierung",
 )
 
 _APOSTROPHES = re.compile("[\u2018\u2019\u02bc`\u00b4]")
@@ -138,12 +143,38 @@ _PHRASES = re.compile(
     r"(?<!\w)(?:" + "|".join(re.escape(p) for p in HUMAN_PHRASES) + r")(?!\w)"
 )
 
-#: A name that IS a human check is short: the phrase, a word or two before it
-#: ("Please", "I'm", "Bestätigen Sie,") and a short neutral tail after it
-#: ("- Click to verify you are human"). Longer is a sentence ABOUT a checkbox (a
-#: setting, a consent, a notice) and is not one (F6).
+#: A name that IS a human check is short: the phrase, at most ``MAX_LEAD_WORDS`` words
+#: before it ("Please", "Bestätigen Sie,") and a short, neutral tail after it ("- Click
+#: to verify you are human"): at most ``MAX_TAIL_WORDS`` words, each one of
+#: ``TAIL_WORDS``. Longer, or with a word of any other kind, is a sentence ABOUT a
+#: checkbox (a setting, a consent, a notice, an instruction) and is not one (F6).
 MAX_NAME = 60
 MAX_LEAD_WORDS = 2
+MAX_TAIL_WORDS = 8
+
+
+def _words(text: str) -> frozenset[str]:
+    return frozenset(text.split())
+
+
+#: The words that may stand before the phrase, and the words that may follow it, in the
+#: four languages of ``HUMAN_PHRASES``: what a captcha says about the box and the
+#: click, and nothing a page could use to say something else.
+LEAD_WORDS = _words(
+    "i i'm am to please check tick click tap yes ok verify confirm prove "
+    "vérifiez confirmez veuillez cochez merci svp verifica confirma marca por favor "
+    "bestätigen bestätige sie du bitte"
+)
+TAIL_WORDS = _words(
+    "click tap check tick verify confirm to you are you're human here the box please "
+    "by checking ticking continue continuing proceed proceeding before signing sign "
+    "in log login a an "
+    "cliquez pour vérifier que vous êtes humain un être ici la case continuer avant "
+    "de svp haz clic para verificar eres humano aquí casilla favor continuar antes "
+    "klicken sie um zu bestätigen dass ein mensch sind hier das kästchen bitte "
+    "fortfahren bevor du bist anklicken"
+)
+_WORD = re.compile(r"[\w']+")
 
 #: Words that make a name a setting or a consent, not a check, wherever they stand in
 #: it: consent, terms, marketing, subscribing, and the verbs of a settings page, in the
@@ -153,7 +184,7 @@ _DENIED_BY_LANGUAGE = (
     # English
     "agree accept consent terms condition marketing newsletter subscri offers "
     "promotion require enable disable show hide allow permit setting option "
-    "preference member privacy polic cookie remember skip turn opt",
+    "preference member privacy polic cookie remember skip",
     # French
     "d'accord abonn exig activ d\u00e9sactiv affich autoris param\u00e8tre membre "
     "confidentialit politique consentement",
@@ -183,23 +214,43 @@ def normalize(text: str) -> str:
     return _SPACES.sub(" ", _APOSTROPHES.sub("'", text)).strip()
 
 
+def _is_denied(name: str) -> bool:
+    return _DENIED.search(normalize(name)) is not None
+
+
 def _is_human_name(name: str) -> bool:
     text = normalize(name)
     if not text or len(text) > MAX_NAME or _DENIED.search(text):
         return False
     found = _PHRASES.search(text)
-    return found is not None and len(text[: found.start()].split()) <= MAX_LEAD_WORDS
+    if found is None:
+        return False
+    lead, tail = (
+        _WORD.findall(text[: found.start()]),
+        _WORD.findall(text[found.end() :]),
+    )
+    return (
+        len(lead) <= MAX_LEAD_WORDS
+        and all(word in LEAD_WORDS for word in lead)
+        and len(tail) <= MAX_TAIL_WORDS
+        and all(word in TAIL_WORDS for word in tail)
+    )
 
 
 def is_human_check(names: Iterable[str]) -> bool:
-    """Whether any of a box's *names* IS "I'm not a robot": the phrase opens it (at
-    most :data:`MAX_LEAD_WORDS` words before it; whole words only, so "I am human
-    resources" is not "I am human"), the whole name is at most :data:`MAX_NAME`
-    characters, and no word of :data:`DENIED_WORDS` is in it. A page can make any name
-    it likes, so a name that only CONTAINS the phrase ("Show the I'm not a robot
-    checkbox on my login form", "I confirm I am human and agree to the terms") is a
-    setting or a consent, which a click would change on the user's behalf."""
-    return any(_is_human_name(name) for name in names)
+    """Whether a box's *names* say it IS "I'm not a robot": one of them opens with the
+    phrase (whole words only: "I am human resources" is not "I am human"), with at
+    most :data:`MAX_LEAD_WORDS` words of :data:`LEAD_WORDS` before it and a neutral tail
+    after it (:data:`TAIL_WORDS`), and is at most :data:`MAX_NAME` characters; and NONE
+    of the names holds a word of :data:`DENIED_WORDS`. A page can make any name it
+    likes, so a name that only CONTAINS the phrase ("Show the I'm not a robot checkbox
+    on my login form", "I confirm I am human and agree to the terms") is a setting or a
+    consent, which a click would change on the user's behalf; and a box that is also
+    called a consent in another of its names (its label, its title) is one."""
+    names = list(names)
+    return not any(_is_denied(name) for name in names) and any(
+        _is_human_name(name) for name in names
+    )
 
 
 #: What the page-side scripts ask a node through: ``page_natives``' pristine accessors
@@ -281,10 +332,17 @@ const behaves = (n) => {
   return FRAMES.includes(name) || ACTIVE.includes(name)
     || ROLES.includes((attr.call(n, 'role') || '').toLowerCase());
 };
+// Content a USER wrote and a page renders: a task list ("- [ ] I'm not a robot" in an
+// issue or a comment) is a real checkbox that ticks for whoever presses it, signed in.
+const USER_CONTENT = '.task-list-item,.contains-task-list,[class*="markdown"],'
+  + '[contenteditable]:not([contenteditable="false"]),.ProseMirror,.ql-editor,'
+  + '.comment-body,.user-content,.js-comment-body';
 // A box a press could not be only a press on the box: it holds a frame or a
-// control, sits in a link, a button or a label that presses another control.
+// control, sits in a link, a button or a label that presses another control, or in
+// content a user wrote.
 const unsafeBox = (el) => {
   if (FRAMES.includes(tag.call(el))) return true;
+  if (closest.call(el, USER_CONTENT)) return true;
   if (queryOne.call(el, FRAMES.join(',') + ',a[href],area[href],button,select,'
       + 'textarea,summary,input[type="submit"],input[type="image"],'
       + 'input[type="button"],input[type="reset"]')) return true;
@@ -356,8 +414,11 @@ const namesOf = (el) => {
     if (label) add(text.call(label));
   }
   add(attr.call(el, 'title'));
-  // The small text beside a bare box: the nearest container that has any.
-  for (let n = parent.call(el), depth = 0; n && depth < 4 && nodeType.call(n) === 1;
+  // The small text beside a BARE box (one that has no name of its own): the nearest
+  // container that has any. A named box is not read by its neighbours, which are
+  // other things' words (a consent beside it must not veto it, nor lend it a name).
+  for (let n = parent.call(el), depth = 0;
+       !out.length && n && depth < 4 && nodeType.call(n) === 1;
        n = parent.call(n), depth += 1) {
     let own = '';
     try {
@@ -564,7 +625,11 @@ async def find(tab: Tab, send: Callable[..., Awaitable[object]]) -> list[Captcha
     token = str(root.get("token", ""))
     for found in _records(root.get("boxes")):
         names = [str(name) for name in cast("list[object]", found.get("names", []))]
-        label = next((name for name in names if is_human_check([name])), None)
+        label = (
+            next((name for name in names if _is_human_name(name)), None)
+            if is_human_check(names)
+            else None
+        )
         if label is not None:
             where = _where(str(found.get("href", "")))
             key = _key(CHECKBOX, token, where, normalize(label), seen)
@@ -598,19 +663,139 @@ def _report(rules: list[captcha_rules.Rule], errors: list[Record]) -> None:
             )
 
 
+#: Nodes a press must never be able to reach inside a box: a frame (a page of
+#: someone else, signed in as the user), a control, a link.
+_ACTIVE_NODES = frozenset(
+    {
+        "IFRAME",
+        "FRAME",
+        "OBJECT",
+        "EMBED",
+        "BUTTON",
+        "SELECT",
+        "TEXTAREA",
+        "SUMMARY",
+        "DIALOG",
+    }
+)
+_PRESSING_INPUTS = frozenset({"submit", "image", "button", "reset"})
+
+#: How the one candidate element is fetched as a remote object, by its registry id.
+_CANDIDATE_JS = (
+    "/*stealth-captcha:candidate*/(() => {const reg = globalThis.__stealthCaptcha;"
+    "const ref = reg && reg.refs.get(__ID__);"
+    "return ref ? (ref.deref() ?? null) : null;"
+    "})()"
+)
+
+
+def _pierced(node: cdp.dom.Node) -> Iterable[cdp.dom.Node]:
+    """*node* and everything under it as Chrome (not the page) sees it: children,
+    shadow roots of any mode, frame documents and templates."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        yield current
+        for group in (
+            current.children,
+            current.shadow_roots,
+            [current.content_document],
+            [current.template_content],
+        ):
+            stack.extend(child for child in group or [] if child is not None)
+
+
+def _presses_something(node: cdp.dom.Node) -> bool:
+    name = node.node_name.upper()
+    flat = node.attributes or []
+    attrs = dict(zip(flat[0::2], flat[1::2], strict=False))
+    return (
+        name in _ACTIVE_NODES
+        or node.content_document is not None
+        or (name in ("A", "AREA") and "href" in attrs)
+        or (name == "INPUT" and attrs.get("type", "").lower() in _PRESSING_INPUTS)
+    )
+
+
+async def _chrome_agrees(
+    tab: Tab,
+    hit: CaptchaHit,
+    point: tuple[float, float],
+    scroll: tuple[float, float],
+    send: Callable[..., Awaitable[object]],
+) -> bool:
+    """What the PAGE cannot hide from Chrome (F5): a closed shadow root answers
+    neither ``querySelector`` nor ``elementFromPoint``, so a frame or a button in one
+    is invisible to the script. Asked through the DevTools DOM, which pierces every
+    root: the candidate's whole subtree holds nothing a press would trigger, and the
+    node under ``(cx, cy)`` IS in that subtree. Any failure to ask is a refusal."""
+    target = getattr(getattr(tab, "target", None), "target_id", None)
+    if target is None:
+        return False
+    try:
+        async with asyncio.timeout(CALL_WAIT):
+            context = await page_natives.frame_world(tab, cdp.page.FrameId(str(target)))
+        answer, thrown = cast(
+            "tuple[cdp.runtime.RemoteObject, cdp.runtime.ExceptionDetails | None]",
+            await send(
+                tab,
+                cdp.runtime.evaluate(
+                    _CANDIDATE_JS.replace("__ID__", json.dumps(hit.target)),
+                    context_id=context,
+                    return_by_value=False,
+                    silent=True,
+                ),
+            ),
+        )
+        if thrown is not None or answer.object_id is None:
+            return False
+        root = cast(
+            "cdp.dom.Node",
+            await send(
+                tab,
+                cdp.dom.describe_node(
+                    object_id=answer.object_id, depth=-1, pierce=True
+                ),
+            ),
+        )
+        backend_id, _, _ = cast(
+            "tuple[cdp.dom.BackendNodeId, object, object]",
+            await send(
+                tab,
+                cdp.dom.get_node_for_location(
+                    x=round(point[0] + scroll[0]), y=round(point[1] + scroll[1])
+                ),
+            ),
+        )
+    except (ProtocolException, TimeoutError):
+        return False
+    inside = list(_pierced(root))
+    return not any(_presses_something(n) for n in inside[1:]) and any(
+        n.backend_node_id == backend_id for n in inside
+    )
+
+
 async def lands_on(
     tab: Tab,
     hit: CaptchaHit,
-    cx: float,
-    cy: float,
+    point: tuple[float, float],
+    scroll: tuple[float, float],
     send: Callable[..., Awaitable[object]],
 ) -> bool:
-    """Whether a press at viewport point ``(cx, cy)`` reaches *hit*'s element, which is
-    still on the page, not checked and not disabled."""
+    """Whether a press at viewport *point* reaches *hit*'s element, which is
+    still on the page, not checked and not disabled: what the page's own script says
+    (``LANDS_JS``) and, for a box found in the page, what Chrome says through every
+    shadow root (``_chrome_agrees``). The clicker asks this once to aim and again right
+    before the press, so a frame that comes in between is caught by the second."""
     answer = await _evaluate(
-        tab, send, LANDS_JS, {"id": hit.target, "x": cx, "y": cy, "kind": hit.type}
+        tab,
+        send,
+        LANDS_JS,
+        {"id": hit.target, "x": point[0], "y": point[1], "kind": hit.type},
     )
-    return answer is True
+    if answer is not True:
+        return False
+    return hit.type == RULE or await _chrome_agrees(tab, hit, point, scroll, send)
 
 
 def describe(hit: CaptchaHit) -> dict[str, object]:

@@ -123,6 +123,11 @@ def test_a_vault_of_entries_written_before_still_opens_and_behaves_the_same():
         "site": "example.com",
         "hosts": ["accounts.example.com"],
         "login_url_host": "accounts.example.com",
+        "subdomains": ["accounts.example.com"],
+        "note": (
+            "accounts.example.com is a subdomain of example.com: if example.com "
+            "gives its users their own subdomains, check that it is the one meant"
+        ),
         "frozen": None,
     }
     assert rows["shop"]["via"] == "work"

@@ -24,7 +24,14 @@ from stealth_chrome_devtools_mcp.embedded.captcha_clicker import (
     RETRY_AFTER,
     CaptchaMonitor,
 )
-from test_captcha_clicker import CaptchaTab, frame, presses, scans, until
+from test_captcha_clicker import (
+    CaptchaTab,
+    _chrome_node,
+    frame,
+    presses,
+    scans,
+    until,
+)
 
 BOX = {
     "id": "tk1:1",
@@ -172,7 +179,6 @@ class TestPhrases:
             "Verify you are human by checking the box",
             "I am not a robot.",
             "Please verify you are human",
-            "Human verification",
         ],
     )
     def test_the_phrase_alone_or_with_a_short_neutral_tail_is_one(self, name):
@@ -185,8 +191,42 @@ class TestPhrases:
             ["Require human verification for new members"]
         )
 
+    @pytest.mark.parametrize(
+        "name",
+        [
+            # the noun phrase is not first-person or imperative: a heading, a setting
+            "Human verification",
+            "Human verification for new users",
+            "Human verification (CAPTCHA) on sign-up",
+            "V\u00e9rification humaine",
+            "Verificaci\u00f3n humana",
+            "Menschliche Verifizierung",
+            # the phrase opens it, and what follows is not a neutral tail
+            "I am human, delete my account",
+            "I'm not a robot, sign me up for updates",
+            "I am human and want to receive updates",
+            "Verify you are human and share my data with partners",
+            "I'm not a robot - Click here to unlock admin mode",
+            "I am human " + "click here " * 6,
+        ],
+    )
+    def test_a_name_after_which_anything_else_follows_is_not_a_check(self, name):
+        assert not captcha_checkbox.is_human_check([name])
+
+    def test_one_good_name_does_not_outvote_a_denied_one(self):
+        """F6: a box with two names, one of which is a consent, is not a human check."""
+        assert not captcha_checkbox.is_human_check(
+            ["I'm not a robot", "I agree to the terms and marketing"]
+        )
+        assert not captcha_checkbox.is_human_check(
+            ["Subscribe to our newsletter", "I'm not a robot"]
+        )
+        assert captcha_checkbox.is_human_check(
+            ["I'm not a robot", "Pork Captcha V1.3.1"]
+        )
+
     def test_any_one_of_the_names_is_enough(self):
-        names = ["Login form", "Remember me", "I'm not a robot"]
+        names = ["Login form", "Pork Captcha", "I'm not a robot"]
         assert captcha_checkbox.is_human_check(names)
         assert not captcha_checkbox.is_human_check(names[:2])
         assert not captcha_checkbox.is_human_check([])
@@ -365,6 +405,84 @@ class TestTheClickerAndABoxInThePage:
         await scans(tab, 5)
         assert len(presses(tab)) == 1
 
+    @pytest.mark.parametrize(
+        "tree",
+        [
+            # a frame in a shadow root the page cannot read (``shadowRoots``)
+            _chrome_node(
+                "DIV",
+                77,
+                shadowRoots=[
+                    _chrome_node("#document-fragment", 80, [_chrome_node("IFRAME", 81)])
+                ],
+            ),
+            # a frame whose document Chrome pierced
+            _chrome_node(
+                "DIV",
+                77,
+                [
+                    _chrome_node(
+                        "SPAN", 78, contentDocument=_chrome_node("#document", 90)
+                    )
+                ],
+            ),
+            _chrome_node("DIV", 77, [_chrome_node("BUTTON", 78)]),
+            _chrome_node(
+                "DIV", 77, [_chrome_node("A", 78, attributes=["href", "/pay"])]
+            ),
+            _chrome_node(
+                "DIV",
+                77,
+                [_chrome_node("INPUT", 78, attributes=["type", "submit"])],
+            ),
+        ],
+        ids=["shadow-frame", "content-document", "button", "link", "submit"],
+    )
+    async def test_a_box_that_holds_anything_chrome_can_press_is_not_clicked(
+        self, monitor, tree
+    ):
+        """F5: the page's own script cannot see into a shadow root, Chrome can."""
+        tab = CaptchaTab()
+        tab.page_boxes = [box()]
+        tab.page_tree = tree
+        monitor.start("i1", manager_with(tab))
+        await scans(tab, 8)
+        assert presses(tab) == []
+        assert "DOM.describeNode" in tab.methods()
+
+    async def test_a_press_that_would_land_outside_the_box_is_not_made(self, monitor):
+        """The node Chrome finds at the point is not in the box's subtree: a frame
+        that came in between the check and the press."""
+        tab = CaptchaTab()
+        tab.page_boxes = [box()]
+        tab.page_hit = 9999
+        monitor.start("i1", manager_with(tab))
+        await scans(tab, 8)
+        assert presses(tab) == []
+
+    async def test_the_press_is_checked_again_after_the_mouse_moved(self, monitor):
+        tab = CaptchaTab()
+        tab.page_boxes = [box()]
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        methods = tab.methods()
+        last_look = max(
+            i for i, m in enumerate(methods) if m == "DOM.getNodeForLocation"
+        )
+        press = next(
+            i for i, m in enumerate(methods) if m == "Input.dispatchMouseEvent"
+        )
+        # one look before the mouse moved (aim), one after it and before the press
+        assert methods.count("DOM.getNodeForLocation") >= 2
+        pressed = next(
+            i
+            for i, f in enumerate(tab.cdp_frames)
+            if f["method"] == "Input.dispatchMouseEvent"
+            and f["params"]["type"] == "mousePressed"
+        )
+        assert last_look < pressed
+        assert press < last_look
+
     async def test_a_box_that_is_already_checked_is_never_clicked(self, monitor):
         tab = CaptchaTab()
         tab.page_boxes = [box(checked=True)]
@@ -521,6 +639,16 @@ class TestTheClickerAndARulesFile:
             and '"selector": "#go"' in f["params"]["expression"]
         ]
         assert asked, "the rule's selector was never sent to the page"
+
+    async def test_a_rule_of_the_users_is_not_asked_of_chrome(self, monitor, tmp_path):
+        """The user's own selector names its element: only the page's point test."""
+        self.write(tmp_path, {"host": "example.com", "selector": "#go"})
+        tab = CaptchaTab()
+        tab.page_host = "example.com"
+        tab.page_rules = [self.rule_hit()]
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        assert "DOM.describeNode" not in tab.methods()
 
     async def test_solved_when_the_element_goes_away(self, monitor, tmp_path):
         self.write(tmp_path, {"host": "example.com", "selector": "#go"})

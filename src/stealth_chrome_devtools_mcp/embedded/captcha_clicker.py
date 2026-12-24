@@ -498,7 +498,7 @@ async def _lands_on(
     is added) is its own ``<iframe>``, or a node inside it; for a box in the page,
     what the page itself answers at that point (``captcha_checkbox.lands_on``)."""
     if hit.type in captcha_checkbox.TYPES:
-        return await captcha_checkbox.lands_on(tab, hit, cx, cy, _send)
+        return await captcha_checkbox.lands_on(tab, hit, (cx, cy), scroll, _send)
     try:
         node, frame_id, _ = await _send(
             tab,

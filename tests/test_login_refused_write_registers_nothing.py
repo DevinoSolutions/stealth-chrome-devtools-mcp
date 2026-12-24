@@ -36,8 +36,9 @@ from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 from stealth_chrome_devtools_mcp.settings import get_settings
 from vault_helpers import password_entry, reset, unlocked_vault
 
-# a word the backend's own answers carry, as an attacker would pick it
-GUESS = "instance_id"
+# a word a caller guesses a page or a log may carry (not a word of the server's own
+# answers: those are refused up front, see ``PROTOCOL_WORDS`` below)
+GUESS = "guessable-word"
 USER = "writer@example.test"
 GOOD = "Gd-a-good-password-1"
 TOKEN = "t" * 43
@@ -268,5 +269,57 @@ def test_the_routes_refuse_a_password_of_the_wrong_length_before_registering_it(
     for reply in (added, edited):
         assert reply.status_code == 400 and "characters" in reply.text
         assert password not in reply.text
+    assert secret_registry.redact(password) == password
+    assert set(stored()) == {"work"}
+
+
+# ------------------------------------- a password that is a word of the server's own answers
+
+#: Words the server's own answers are made of. A password equal to one is masked out of
+#: every answer for as long as the backend lives, so it is refused, with a sentence
+#: that does not repeat it.
+PROTOCOL_WORDS = ["instance_id", "tab_id", "success", "Success", "error", "status"]
+
+
+@pytest.mark.parametrize("password", PROTOCOL_WORDS)
+async def test_a_password_that_is_a_word_of_the_servers_answers_is_refused(
+    server_mod, password
+):
+    unlocked_vault({"work": password_entry()})
+    before = secret_registry._needles
+    for tool, arguments in (
+        ("add_login", {"site": "a.example", "username": USER}),
+        ("edit_login", {"label": "work"}),
+    ):
+        with pytest.raises(ToolError, match="word the server") as caught:
+            await call_tool(server_mod, tool, password=password, **arguments)
+        assert password not in str(caught.value)
+    assert secret_registry._needles == before
+    assert set(stored()) == {"work"}
+    answer = json.dumps({"instance_id": "i-1", "success": True})
+    assert secret_registry.redact(answer) == answer
+
+
+@pytest.mark.parametrize("password", PROTOCOL_WORDS)
+def test_the_routes_refuse_such_a_password_too(client, password):
+    unlocked_vault({"work": password_entry()})
+    entry = {
+        "kind": "password",
+        "site": "a.example",
+        "username": USER,
+        "password": password,
+        "show_username": False,
+    }
+    added = client.post(
+        vault_routes.ADD_PATH, json={"label": "a", "entry": entry}, headers=AUTH
+    )
+    edited = client.post(
+        vault_routes.EDIT_PATH,
+        json={"label": "work", "changes": {"password": password}},
+        headers=AUTH,
+    )
+    for reply in (added, edited):
+        assert reply.status_code == 400 and "word the server" in reply.text
+        assert password not in reply.json()["error"]  # (the key itself is "error")
     assert secret_registry.redact(password) == password
     assert set(stored()) == {"work"}

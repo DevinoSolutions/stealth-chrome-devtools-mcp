@@ -77,6 +77,8 @@ async def test_list_logins_when_unlocked_has_the_documented_shape(server_mod):
         "site",
         "hosts",
         "login_url_host",
+        "subdomains",
+        "note",
         "frozen",
         "username",
     }

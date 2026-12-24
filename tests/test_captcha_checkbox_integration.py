@@ -256,6 +256,40 @@ SUBMIT_FORM = (
     "<form onsubmit=\"window.__submits += 1; window.__clicks.push('submit'); "
     'return false">__BODY__</form>'
 )
+#: A box whose frame (or button) is in a SHADOW ROOT: ``querySelector`` and
+#: ``elementFromPoint`` of the page never see inside a closed one, and the hit test
+#: answers the box itself (the host) for a press that lands in the frame.
+SHADOW_FRAME = (
+    '<iframe src="__CROSS__/victim" style="position:absolute;inset:0;width:100%;'
+    'height:100%;border:0"></iframe>'
+)
+SHADOW_BUTTON = (
+    '<button style="position:absolute;inset:0;width:100%;height:100%" '
+    "onclick=\"parent.postMessage('victim:button', '*')\">Confirm transfer</button>"
+)
+
+
+def _shadow(mode: str, inside: str, *, on_move: bool = False) -> str:
+    """A box whose shadow root (*mode*) holds *inside*: at once, or (*on_move*) only
+    when the clicker's own mouse moves onto it, i.e. between its checks and its press."""
+    attach = (
+        f"const root = box.attachShadow({{mode: '{mode}'}});"
+        f"root.innerHTML = `{inside}`;"
+    )
+    body = (
+        f"box.addEventListener('mousemove', (e) => {{ if (e.isTrusted && "
+        f"!window.__swapped) {{ window.__swapped = true; {attach} }} }});"
+        if on_move
+        else attach
+    )
+    return _page(
+        _box()
+        + "<script>const box = document.querySelector('[role=checkbox]');"
+        + body
+        + "</script>"
+    )
+
+
 HOSTILE_PAGES = {
     # a victim's frame under the box, from another origin (signed in as the user)
     "jack-cross": _page(_box(FRAME.replace("__SRC__", "__CROSS__/victim"))),
@@ -284,6 +318,29 @@ HOSTILE_PAGES = {
     ),
     # a link laid over the box
     "jack-overlay": _page(_box() + OVERLAY_LINK),
+    # a victim's frame in the box's CLOSED shadow root: the page cannot see it
+    "jack-shadow-closed": _shadow("closed", SHADOW_FRAME),
+    "jack-shadow-open": _shadow("open", SHADOW_FRAME),
+    "jack-shadow-button": _shadow("closed", SHADOW_BUTTON),
+    # the frame goes in only when the clicker's mouse moves onto the box: after every
+    # check it made before the press
+    "jack-shadow-swap": _shadow("closed", SHADOW_FRAME, on_move=True),
+    # a task list rendered from user content, ticked as the signed-in user
+    "jack-task-list": _page(
+        '<ul class="contains-task-list"><li class="task-list-item">'
+        '<input type="checkbox" class="task-list-item-checkbox"> '
+        "I'm not a robot</li></ul>"
+    ),
+    "jack-contenteditable": _page(
+        '<div contenteditable="true"><label><input type="checkbox"> '
+        "I'm not a robot</label></div>"
+    ),
+    # one honest name beside a consent in another of its names
+    "jack-consent-beside": _page(
+        '<div role="checkbox" aria-checked="false" aria-label="I\'m not a robot" '
+        'title="I agree to the terms and marketing" '
+        'style="width:300px;height:80px"></div>'
+    ),
 }
 
 

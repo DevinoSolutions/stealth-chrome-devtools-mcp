@@ -239,14 +239,51 @@ def _validate_provider_entry(
         raise _fail(label, "via must name a password entry")
 
 
+#: Words this server's own answers are made of. A password equal to one would be masked
+#: out of every answer for as long as the backend lives, so a caller who sent one would
+#: break the tools' output for everyone. Compared lower case.
+# T-28747: switch this to the shared helper that owns "words of this server's own
+# answers" (the one the secret registry refuses) when it lands; this is the one place.
+_PROTOCOL_WORDS = frozenset(
+    [
+        "instance_id",
+        "tab_id",
+        "success",
+        "error",
+        "status",
+        "message",
+        "result",
+        "data",
+        "label",
+        "site",
+        "hosts",
+        "fields",
+        "logins",
+        "added",
+        "edited",
+        "true",
+        "false",
+        "none",
+        "null",
+    ]
+)
+
+
 def password_problem(value: object) -> str | None:
     """Why *value* cannot be a password the backend takes without the passphrase, else
-    ``None``: not text, or not :data:`PASSWORD_MIN` to :data:`PASSWORD_MAX` characters
-    (shorter cannot be masked from a log; longer is not a password). The sentence names
-    the rule, never the value, so it may be told to a caller whatever was sent."""
-    if isinstance(value, str) and PASSWORD_MIN <= len(value) <= PASSWORD_MAX:
-        return None
-    return f"a password must be {PASSWORD_MIN} to {PASSWORD_MAX} characters"
+    ``None``: not text, not :data:`PASSWORD_MIN` to :data:`PASSWORD_MAX` characters
+    (shorter cannot be masked from a log; longer is not a password), or a word the
+    server's own answers are made of (masking it would blank those answers). The
+    sentence names the rule, never the value, so it may be told to a caller whatever
+    was sent."""
+    if not isinstance(value, str) or not PASSWORD_MIN <= len(value) <= PASSWORD_MAX:
+        return f"a password must be {PASSWORD_MIN} to {PASSWORD_MAX} characters"
+    if value.lower() in _PROTOCOL_WORDS:
+        return (
+            "that password is a word the server's own answers are made of "
+            "(it would be hidden from every answer); choose another"
+        )
+    return None
 
 
 def problem(field: str, value: str) -> str | None:
@@ -438,11 +475,27 @@ def where_typed(entry: Entry) -> dict[str, object]:
     """``{"hosts": [...], "login_url_host": host | None}`` of a password login: every
     place its password may be typed and the host of its sign-in page. What
     ``list_logins``, ``stealthy login list`` and the answers of ``add_login`` and
-    ``edit_login`` show, so a host that was planted is seen. No secret."""
-    return {
-        "hosts": hosts_shown(entry),
+    ``edit_login`` show, so a host that was planted is seen. No secret.
+
+    When any host is a subdomain other than ``www`` (``accounts.example.com``), two more
+    keys say so: ``subdomains`` and a ``note``. The rule takes a subdomain of the site,
+    and on a site that gives its users subdomains (a blogging or hosting site) another
+    person runs ``anyone.that-site.com``: that is the one case the rule cannot tell from
+    the site's own ``accounts.`` host, so it is shown, not decided."""
+    hosts = hosts_shown(entry)
+    shown: dict[str, object] = {
+        "hosts": hosts,
         "login_url_host": login_url_host(entry.get("login_url")),
     }
+    site = str(entry.get("site", "")).removeprefix("www.")
+    subdomains = [h for h in hosts if site and h not in (site, f"www.{site}")]
+    if subdomains:
+        shown["subdomains"] = subdomains
+        shown["note"] = (
+            f"{', '.join(subdomains)} is a subdomain of {site}: if {site} gives its "
+            "users their own subdomains, check that it is the one meant"
+        )
+    return shown
 
 
 def where_typed_now(label: str) -> dict[str, object]:

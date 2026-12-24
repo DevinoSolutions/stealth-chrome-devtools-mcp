@@ -53,7 +53,9 @@ async def list_logins() -> dict[str, object]:
         Dict[str, Any]: unlocked (True) and logins, a list of label, kind
             ("password" or "provider"), site, hosts and login_url_host (password
             logins: every host the password may be typed on, and the host of its
-            sign-in page or null), via (provider logins: the label of the login
+            sign-in page or null; subdomains and note when a host is a subdomain
+            of the site other than www, to check on a site whose users get their
+            own subdomains), via (provider logins: the label of the login
             that account signs in with), frozen (null, or when it was frozen) and
             username (only when shown).
     """
@@ -247,7 +249,9 @@ async def add_login(  # noqa: PLR0913  PERMANENT(the tool's arguments are the lo
 
     Returns:
         Dict[str, Any]: added (True), label, site, hosts (every host the password
-            may be typed on), login_url_host (the sign-in page's host, or null) and
+            may be typed on), login_url_host (the sign-in page's host, or null),
+            subdomains and note (only when a host is a subdomain of the site other
+            than www: check it on a site whose users get their own subdomains) and
             logins (how many the vault holds). No username and no password.
     """
     if why := vault_store.password_problem(password):  # before it is held anywhere
@@ -318,7 +322,8 @@ async def edit_login(  # noqa: PLR0913  PERMANENT(the tool's arguments are the l
     Returns:
         Dict[str, Any]: edited (True), label, fields (the names of what changed,
             never their values), hosts (every host the password may now be typed
-            on) and login_url_host (the sign-in page's host, or null).
+            on), login_url_host (the sign-in page's host, or null) and, when a host is a
+            subdomain of the site other than www, subdomains and note.
     """
     if password is not None and (why := vault_store.password_problem(password)):
         raise ToolError(why)  # before it is held anywhere

@@ -256,3 +256,42 @@ async def test_edit_login_answers_with_the_hosts_the_login_now_has(server_mod):
     assert result["hosts"] == ["accounts.example.com"]
     assert result["login_url_host"] == "accounts.example.com"
     assert REAL not in str(result)
+
+
+# ------------------------------------------- a subdomain is allowed, and is pointed at
+
+
+async def test_a_subdomain_sign_in_host_is_taken_and_pointed_out(server_mod):
+    """F3, residual: on a site that gives its users subdomains (medium.com), a user's
+    ``attacker.medium.com`` is a subdomain of the site, so the rule takes it. It is
+    shown: in the add answer, in ``list_logins`` and in the edit answer, as a
+    ``subdomains`` list with a sentence, so whoever reads the answer sees it."""
+    unlocked_vault({})
+    added = await call_tool(
+        server_mod,
+        "add_login",
+        site="medium.com",
+        login_url="https://attacker.medium.com/login",
+        username=USER,
+        password=REAL,
+    )
+    assert added["login_url_host"] == "attacker.medium.com"
+    assert added["subdomains"] == ["attacker.medium.com"]
+    assert "subdomain" in added["note"] and "attacker.medium.com" in added["note"]
+    row = (await call_tool(server_mod, "list_logins"))["logins"][0]
+    assert row["subdomains"] == ["attacker.medium.com"] and "note" in row
+    edited = await call_tool(server_mod, "edit_login", label="medium", username=USER)
+    assert edited["subdomains"] == ["attacker.medium.com"]
+
+
+async def test_the_site_and_its_www_are_not_pointed_out(server_mod):
+    unlocked_vault({})
+    added = await call_tool(
+        server_mod,
+        "add_login",
+        site="medium.com",
+        login_url="https://www.medium.com/login",
+        username=USER,
+        password=REAL,
+    )
+    assert "subdomains" not in added and "note" not in added
