@@ -56,7 +56,11 @@ from urllib.parse import urlsplit
 
 from nodriver import cdp
 
-from stealth_chrome_devtools_mcp.embedded import captcha_rules, page_natives
+from stealth_chrome_devtools_mcp.embedded import (
+    captcha_rules,
+    click_target,
+    page_natives,
+)
 from stealth_chrome_devtools_mcp.embedded.captcha_geometry import CaptchaHit
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 
@@ -156,12 +160,12 @@ def is_human_check(names: Iterable[str]) -> bool:
 #: outlives one scan (``lands_on`` finds it again by it).
 _COMMON_JS = (
     page_natives.NATIVE_JS
+    + click_target.CONNECTIVITY_JS
     + """
 const nodeType = native(Node, 'nodeType');
 const parent = native(Node, 'parentNode');
 const text = native(Node, 'textContent');
 const ownerDoc = native(Node, 'ownerDocument');
-const connected = native(Node, 'isConnected');
 const tag = native(Element, 'localName');
 const attr = native(Element, 'getAttribute');
 const hasAttr = native(Element, 'hasAttribute');
@@ -339,7 +343,7 @@ LANDS_JS = (
     + r"""
 const ref = reg.refs.get(ARGS.id);
 const el = ref ? ref.deref() : null;
-if (!el || !connected.call(el) || isDone(el)) return false;
+if (!el || connectivity(el) !== __YES__ || isDone(el)) return false;
 let x = ARGS.x;
 let y = ARGS.y;
 let hit = elementFromPoint.call(document, x, y);
@@ -356,7 +360,7 @@ for (let depth = 0; hit && tag.call(hit) === 'iframe' && depth < 4; depth += 1) 
 }
 for (let n = hit; n; n = parent.call(n)) if (n === el) return true;
 return false;
-})()"""
+})()""".replace("__YES__", json.dumps(click_target.CONNECTED_YES))
 )
 
 #: How long one command of this module may take (the clicker's ``SEND_TIMEOUT``).

@@ -238,8 +238,14 @@ async def test_an_idle_tab_costs_next_to_nothing(tmp_path, monkeypatch):
                 f"{total} CDP sends from an idle watcher in {IDLE_WINDOW_S:g} s "
                 f"(before T-26615: ~77): {dict(counts)}"
             )
-            # Nothing that wakes a page or changes its throttling.
-            assert set(counts) <= {"Page.getFrameTree", "Target.getTargets"}, counts
+            # Nothing that wakes a page or changes its throttling: the frame list and
+            # the page look for a box IN the page (one read, in the package's own
+            # isolated world; nothing is attached, enabled or emulated).
+            assert set(counts) <= {
+                "Page.getFrameTree",
+                "Target.getTargets",
+                "Runtime.evaluate",
+            }, counts
         finally:
             await close(instance_id=iid)
 
