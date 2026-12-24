@@ -46,6 +46,16 @@ These three screenshots come from a live run through the MCP on 2.1.62, one clic
 
 It clicks checkboxes only. It never solves image puzzles or sliders, and while a puzzle is showing it does not click. Whether a click passes is up to the captcha provider; hCaptcha, as above, often answers with a puzzle, which is left to you.
 
+**A site's own checkbox, and your own rules.** A plain "I'm not a robot" box that is IN the page (no iframe, no provider: a site's home-made widget) is clicked the same way: a visible, enabled, unchecked checkbox (`<input type=checkbox>` or `role="checkbox"`) whose accessible name says it is a human check (English, French, Spanish and German phrases), in the page or a same-origin frame. "Remember me", "I agree to the terms" and the like are never touched, nor is anything hidden, disabled or already checked. `get_captcha_status` gives each click a `state`: `solved` (the box reads checked), `unsolved` (still unchecked after the wait, so it is clicked again, at most 5 times in all), `pending` (not read yet) or `unknown` (a provider's click until its response token appears, or a box that left the page); its `label` is the box's name. A widget this misses can be named in `~/.stealth-mcp/captcha-rules.json`, a JSON list that you write and the product never changes:
+
+```json
+[
+  {"host": "example.com", "selector": "button.verify", "note": "example's gate"}
+]
+```
+
+`host` is a bare host name and matches that host and its subdomains; the first visible element `selector` (CSS) matches on such a page is clicked, with the same retries, and counts as `solved` once it is gone, disabled or checked. A missing file is normal; a file that cannot be read is warned about once in the backend log and ignored; an edit takes effect without a restart.
+
 Speed is tested on every release, on Linux, Windows and macOS. The release is blocked if any of the three clicks comes more than 1 s after its checkbox is ready, or if a click the widget ignored is not tried again within 1.5 s.
 
 ### Persistent Login Sessions
@@ -510,8 +520,8 @@ spawn_browser(headless=True, browser_args=["--enable-automation"])
 | `close_instance` | Close a specific browser |
 | `list_network_requests` | View intercepted network traffic |
 | `get_cookies` / `set_cookie` | Manage browser cookies |
-| `enable_captcha_auto_click` / `disable_captcha_auto_click` | Set the interval of, or switch off (and back on), the automatic clicking of Turnstile, reCAPTCHA v2 and hCaptcha checkboxes, which is on for every browser from the start |
-| `get_captcha_status` | Whether the auto-clicker is on, and every click it made |
+| `enable_captcha_auto_click` / `disable_captcha_auto_click` | Set the interval of, or switch off (and back on), the automatic clicking of Turnstile, reCAPTCHA v2 and hCaptcha checkboxes, a page's own "I'm not a robot" checkbox and the elements named in `~/.stealth-mcp/captcha-rules.json`, which is on for every browser from the start |
+| `get_captcha_status` | Whether the auto-clicker is on, and every click it made, each with what became of it (`state`) |
 
 **105 tools** across 14 sections — the count is derived from the live tool registry,
 never hand-maintained. [See the full navigation map →](NAVMAP.md).

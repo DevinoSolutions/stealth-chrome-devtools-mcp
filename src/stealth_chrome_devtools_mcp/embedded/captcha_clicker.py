@@ -4,7 +4,9 @@ Detects Cloudflare Turnstile, Google reCAPTCHA v2, and hCaptcha checkbox frames
 on the page, and clicks their checkboxes via ``Input.dispatchMouseEvent`` -- a
 trusted coordinate click, the same as a human. Does NOT solve challenges (image
 puzzles, sliders): the click initiates the check, and the captcha provider
-decides whether to pass or escalate based on fingerprint and reputation.
+decides whether to pass or escalate based on fingerprint and reputation. A plain
+"I'm not a robot" box IN the page, or an element the user's rules file names, is
+a hit of its own kind found by ``captcha_checkbox`` and clicked by this same loop.
 
 **How a widget is found.** Through the browser, not the page. A provider widget
 is a cross-origin iframe, so Chrome lists it as an ``iframe`` target with its
@@ -97,6 +99,7 @@ from nodriver import Browser, Tab, cdp
 from nodriver.core.connection import ProtocolException
 
 from stealth_chrome_devtools_mcp.embedded import (
+    captcha_checkbox,
     captcha_watch,
     page_natives,
     tab_open,
@@ -120,7 +123,7 @@ if TYPE_CHECKING:
 #: starts no watcher (``captcha_autostart``).
 SECTION = "captcha"
 
-SUPPORTED_TYPES = ("turnstile", "recaptcha-v2", "hcaptcha")
+SUPPORTED_TYPES = ("turnstile", "recaptcha-v2", "hcaptcha", *captcha_checkbox.TYPES)
 
 #: A provider frame that is a puzzle shown AFTER a checkbox click, not a checkbox.
 CHALLENGE = "challenge"
@@ -142,6 +145,7 @@ FIRST_CLICK_AGE: dict[str, float] = {
     "turnstile": 0.0,
     "recaptcha-v2": 0.3,
     "hcaptcha": 0.15,
+    **captcha_checkbox.FIRST_CLICK_AGE,
 }
 
 #: A widget still unsolved this long after a click is clicked again...
@@ -149,6 +153,7 @@ RETRY_AFTER: dict[str, float] = {
     "turnstile": 1.5,
     "recaptcha-v2": 6.0,
     "hcaptcha": 6.0,
+    **captcha_checkbox.RETRY_AFTER,
 }
 #: ...but never more than this many times in all.
 MAX_ATTEMPTS = 5
@@ -408,6 +413,24 @@ async def scan(
     targets: TargetLister = _own_targets,
     known: captcha_watch.Known | None = None,
 ) -> ScanResult:
+    """``_scan_frames``' provider hits plus the boxes IN the page
+    (``captcha_checkbox``: an addition, so one it cannot read costs the providers
+    nothing)."""
+    result = await _scan_frames(tab, targets, known)
+    try:
+        result.hits.extend(await captcha_checkbox.find(tab, _send))
+    except Exception as err:  # whatever fails it must not cost a provider its click
+        if isinstance(err, ProtocolException) and err.code == _SESSION_GONE:
+            raise
+        debug_logger.log_debug("captcha_clicker", "scan", f"no page read: {err!r}")
+    return result
+
+
+async def _scan_frames(
+    tab: Tab,
+    targets: TargetLister,
+    known: captcha_watch.Known | None,
+) -> ScanResult:
     """Every provider frame on ``tab``: its checkboxes and whether a puzzle shows.
     *targets* is ``_provider_frames``'s. Given *known* (a parked tab's frames) it
     only measures them: no frame tree, no target list, no ``SOLVED_JS`` in the page."""
@@ -472,7 +495,10 @@ async def _lands_on(
 ) -> bool:
     """Whether a click at viewport point ``(cx, cy)`` reaches ``hit``'s widget: the
     ``DOM.getNodeForLocation`` answer (DOCUMENT coordinates, so the page's *scroll*
-    is added) is its own ``<iframe>``, or a node inside it."""
+    is added) is its own ``<iframe>``, or a node inside it; for a box in the page,
+    what the page itself answers at that point (``captcha_checkbox.lands_on``)."""
+    if hit.type in captcha_checkbox.TYPES:
+        return await captcha_checkbox.lands_on(tab, hit, cx, cy, _send)
     try:
         node, frame_id, _ = await _send(
             tab,
@@ -551,7 +577,12 @@ async def press(tab: Tab, cx: float, cy: float, hit: CaptchaHit | None = None) -
 
 
 def _entry(hit: CaptchaHit, cx: float, cy: float) -> dict[str, object]:
-    return {"type": hit.type, "clicked_at": {"x": cx, "y": cy}, "src": hit.src}
+    return {
+        "type": hit.type,
+        "clicked_at": {"x": cx, "y": cy},
+        "src": hit.src,
+        **captcha_checkbox.describe(hit),
+    }
 
 
 def _tab_key(tab: Tab) -> str:
@@ -583,6 +614,8 @@ class _Widget:
     #: left alone after ``MAX_MOVES`` of them (``time.monotonic()``).
     moved: int = 0
     hold_until: float = 0.0
+    #: The click record of its latest click, whose ``state`` later scans settle.
+    entry: dict[str, object] | None = None
 
     def due_at(self, kind: str, state: str | None = None) -> float | None:
         """When (``time.monotonic()``) this widget may next be clicked; None
@@ -724,6 +757,12 @@ class CaptchaMonitor:
             for hit in result.hits:
                 seen.add(hit.frame_id)
                 widgets.setdefault((tab_key, hit.frame_id), _Widget(first_seen=now))
+            captcha_checkbox.judge(
+                {f: w for (k, f), w in widgets.items() if k == tab_key},
+                {hit.frame_id: hit for hit in result.hits},
+                now,
+                RETRY_AFTER,
+            )
             # a puzzle: the click worked, and a second one could land on it
             blocked = (
                 set()
@@ -803,6 +842,7 @@ class CaptchaMonitor:
         entry = _entry(hit, *point)
         entry["attempt"] = widget.clicks
         entry["timestamp"] = datetime.now(UTC).isoformat()
+        widget.entry = entry
         log = self._click_log.setdefault(instance_id, [])
         log.append(entry)
         del log[: max(0, len(log) - _MAX_CLICK_LOG)]

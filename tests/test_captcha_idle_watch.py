@@ -69,7 +69,15 @@ def monitor():
 
 #: What an idle, watched tab may be sent. Nothing here wakes a page or changes its
 #: throttling: no ``Page.bringToFront``, no ``Emulation.*``, no lifecycle state.
-IDLE_METHODS = {"Page.enable", "Page.getFrameTree", "Target.getTargets"}
+#: ``Page.createIsolatedWorld`` + ``Runtime.evaluate`` are the look for a checkbox
+#: IN the page (``captcha_checkbox``): two sends per scan of the tab, no more.
+IDLE_METHODS = {
+    "Page.enable",
+    "Page.getFrameTree",
+    "Target.getTargets",
+    "Page.createIsolatedWorld",
+    "Runtime.evaluate",
+}
 
 
 @pytest.fixture
@@ -98,6 +106,8 @@ class TestAnIdleTabIsCheap:
             "Page.enable": 1,
             "Page.getFrameTree": 1,
             "Target.getTargets": 1,
+            "Page.createIsolatedWorld": 1,
+            "Runtime.evaluate": 1,
         }
 
     async def test_a_poll_costs_one_frame_tree_per_tab_and_one_target_list(
