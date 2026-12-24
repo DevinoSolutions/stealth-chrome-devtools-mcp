@@ -146,19 +146,21 @@ def add_flags(parser: argparse.ArgumentParser) -> None:
 def hosts_shown(entry: dict[str, object]) -> list[str]:
     """The hosts a password login may be typed on, for ``login list``: none when its
     site cannot bound a password (a vault edited by hand)."""
-    from stealth_chrome_devtools_mcp.embedded import vault_site
+    from stealth_chrome_devtools_mcp.embedded import vault_store
 
-    try:
-        return vault_site.hosts_of(entry)
-    except (vault_site.SiteError, KeyError):
-        return []
+    return vault_store.hosts_shown(entry)
 
 
 def gate_line(entry: dict[str, object]) -> str:
-    """One sentence for a person: where a site-only login may be typed."""
-    from stealth_chrome_devtools_mcp.embedded import vault_site
+    """One sentence for a person: where a login may be typed, and its sign-in page's
+    host."""
+    from stealth_chrome_devtools_mcp.embedded import vault_site, vault_store
 
-    return vault_site.gate_text(str(entry["site"]), hosts_shown(entry))
+    return vault_site.gate_text(
+        str(entry["site"]),
+        hosts_shown(entry),
+        vault_store.login_url_host(entry.get("login_url")),
+    )
 
 
 def _check_add(args: argparse.Namespace) -> None:
@@ -362,9 +364,10 @@ def _add_through(
 
 def _add_with_passphrase(
     args: argparse.Namespace, entry: dict[str, object] | None
-) -> None:
+) -> dict[str, object]:
     """The passphrase path, as it always was; *entry* is already built when a backend
-    declined after the username and the password were typed."""
+    declined after the username and the password were typed. Returns the entry
+    stored."""
     from stealth_chrome_devtools_mcp import cli_login_fleet
     from stealth_chrome_devtools_mcp.cli_login import _open, _write
 
@@ -377,6 +380,7 @@ def _add_with_passphrase(
     entries[args.label] = entry
     _write(header, key, entries)
     cli_login_fleet.refresh(key)
+    return entry
 
 
 def _look(args: argparse.Namespace, backend: dict[str, object]) -> None:
@@ -416,23 +420,26 @@ def cmd_add(args: argparse.Namespace) -> int:
         _ask_user(args)
         entry = _entry(args)
         if _add_through(args, backend, entry):
-            _added(args)
+            _added(args, entry)
             return 0
-    _add_with_passphrase(args, entry)
-    _added(args)
+    _added(args, _add_with_passphrase(args, entry))
     return 0
 
 
-def _added(args: argparse.Namespace) -> None:
+def _added(args: argparse.Namespace, entry: dict[str, object]) -> None:
+    """What was added and WHERE its password may be typed (every host, and a sign-in
+    page's host), so a host nobody meant to record is seen the moment it is."""
     from stealth_chrome_devtools_mcp import cli_login_pin, cli_style
-    from stealth_chrome_devtools_mcp.embedded import vault_site
+    from stealth_chrome_devtools_mcp.embedded import vault_site, vault_store
 
     print(
         f"{cli_style.ok('added')} {cli_style.bold(args.label)} "
         + cli_style.dim(f"({args.site})")
     )
-    if args.site_only and args.recorded:
-        print(cli_style.dim(f"  {vault_site.gate_text(args.site, args.recorded)}"))
-    elif args.site_only:  # no walk was made, or it found no form
-        hosts = vault_site.default_hosts(args.site)
+    hosts = vault_store.hosts_shown(entry)
+    if args.site_only and not (args.recorded or args.host):
+        # no walk was made, or it found no form
         print(cli_style.dim("  " + cli_login_pin.advice(args.label, args.site, hosts)))
+        return
+    page = vault_store.login_url_host(entry.get("login_url"))
+    print(cli_style.dim(f"  {vault_site.gate_text(args.site, hosts, page)}"))

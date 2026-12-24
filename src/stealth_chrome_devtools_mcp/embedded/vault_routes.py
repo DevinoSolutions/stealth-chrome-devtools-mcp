@@ -22,11 +22,15 @@ holds the passphrase.
   any other field (``frozen``, ``via``, ``allow_consent``...), a provider, a label the
   vault already has, an invalid entry or a key in the body is refused, so nothing
   existing can be overwritten, edited, unfrozen or removed this way, and a login that
-  moves where an existing password is typed is never created. It needs the key the
+  moves where an existing password is typed is never created. Every host the entry
+  names (with a sign-in page or without) and its sign-in page's host must be the site
+  or a subdomain of it: a login for a page or a host on another site is a person's, with
+  the passphrase (``stealthy login add``). It needs the key the
   backend already holds (a locked, expired or tainted backend refuses, and a vault
   that no longer opens with that key is locked, not written). The write is
   ``vault_store.add_entry``, the backend's one write path. Answers
-  ``{"added": true, "entries": n}`` or ``409`` ``{"error", "reason"}`` with a reason of
+  ``{"added": true, "entries": n, "hosts": [...], "login_url_host": host|null}`` or
+  ``409`` ``{"error", "reason"}`` with a reason of
   ``locked``, ``tainted``, ``exists``, ``full`` or ``changed``, ``400`` for a request it
   will not take. The reply holds no entry content and no error text echoes the body.
 * ``POST /_stealth/vault/edit`` body ``{"label", "changes"}``: change an EXISTING
@@ -35,16 +39,19 @@ holds the passphrase.
   ``changes`` holds only what :data:`vault_edit.BACKEND_FIELDS` names (``password``,
   ``username``, ``login_url``, ``home_url``, ``hosts``, ``via``, ``allow_consent`` and
   ``unfreeze``); never ``site`` or ``show_username``, and a change that would let the
-  login's STORED password be typed on a host it did not allow before is refused unless
-  the same change replaces the password (``vault_store.edit_entry`` is the one write
-  and the one judge). Answers ``{"edited": true, "fields": [names]}`` or ``409``
+  login be typed on a host it did not allow before is refused, whether or not the same
+  change replaces the password (``vault_store.edit_entry`` is the one write and the one
+  judge). Answers ``{"edited": true, "fields": [names], "hosts": [...],
+  "login_url_host": host|null}`` (where the password may now be typed) or ``409``
   ``{"error", "reason"}`` with a reason of ``locked``, ``tainted``, ``missing``,
   ``widens``, ``invalid`` or ``changed``, ``400`` for a request it will not take. The
-  error names fields and rules, never a value, and the new password is registered with
-  ``secret_registry`` before anything is judged.
+  error names fields and rules, never a value, and the new password is masked by
+  ``secret_registry`` while the edit is judged and kept only if the vault kept it. A
+  password of fewer than 4 or more than 1024 characters is a ``400`` (``add`` too).
 * ``GET /_stealth/vault/list``: ``{"logins": [...]}``, exactly what the ``list_logins``
-  tool shows a model (``vault_store.public_entries``: no password, no username unless
-  its owner chose to show it), or ``409`` ``{"error", "reason": "locked"}``.
+  tool shows a model (``vault_store.public_entries``: no password, the hosts a password
+  may be typed on, no username unless its owner chose to show it), or ``409``
+  ``{"error", "reason": "locked"}``.
 * ``POST /_stealth/vault/discover`` body ``{"instance_id", "site"}``: walk the
   browser ``instance_id`` (one the CLI spawned) from ``https://site/`` to the site's
   sign-in form and answer which hosts of the site the sign-in used, for the person
@@ -174,9 +181,9 @@ def _parse_add(body: object) -> tuple[str, dict[str, object]] | str:
         vault_store.validate({label: new})
     except ValueError:
         return "the entry is not valid"
-    if why := vault_store.entry_site_problem(new):
-        return why
-    return label, new
+    return vault_store.password_problem(new["password"]) or (
+        vault_store.entry_site_problem(new) or (label, new)
+    )
 
 
 def _add_refusal(refusal: Exception) -> tuple[str, str]:
@@ -205,7 +212,8 @@ async def _add(request: Request) -> Response:
         return _bad_request(parsed)
     label, entry = parsed
     try:
-        count = vault_store.add_entry(label, entry)
+        with secret_registry.scoped(entry["password"]):  # a login that is kept keeps it
+            count = vault_store.add_entry(label, entry)
     except ValueError:  # not reached for what _parse_add let through; never a 500
         return _bad_request("the entry is not valid")
     except (
@@ -217,8 +225,9 @@ async def _add(request: Request) -> Response:
     ) as refusal:
         reason, why = _add_refusal(refusal)
         return JSONResponse({"error": why, "reason": reason}, status_code=409)
-    secret_registry.register(str(entry["password"]))  # only a login that was kept
-    return JSONResponse({"added": True, "entries": count})
+    return JSONResponse(
+        {"added": True, "entries": count, **vault_store.where_typed(entry)}
+    )
 
 
 def _parse_edit(body: object) -> tuple[str, dict[str, object]] | str:
@@ -241,6 +250,10 @@ def _parse_edit(body: object) -> tuple[str, dict[str, object]] | str:
             fits = isinstance(value, str)
         if not fits:
             return "a change has a value of the wrong type"
+    if "password" in changes and (
+        why := vault_store.password_problem(changes["password"])
+    ):
+        return why
     return label, changes
 
 
@@ -255,9 +268,9 @@ def _edit_refusal(refusal: Exception) -> tuple[str, str]:
     if isinstance(refusal, vault_store.HostsWidenedError):
         return (
             "widens",
-            "that would let the stored password be typed on a host the login does "
-            "not allow now; a person with the passphrase makes that change (or "
-            "replace the password in the same edit)",
+            "that would let the login be typed on a host it does not allow now (a new "
+            "password in the same edit does not change that); a person with the "
+            "passphrase makes that change",
         )
     if isinstance(refusal, ValueError):
         return "invalid", secret_registry.redact(str(refusal))
@@ -275,11 +288,12 @@ async def _edit(request: Request) -> Response:
     if isinstance(parsed, str):
         return _bad_request(parsed)
     label, changes = parsed
-    password = changes.get("password")
-    if isinstance(password, str):  # before anything is judged or can be logged
-        secret_registry.register(password)
     try:
-        fields = vault_store.edit_entry(label, changes)
+        # the password is masked while this is judged, and is kept only if the vault
+        # kept it (its write registers what it stored)
+        with secret_registry.scoped(changes.get("password")):
+            fields = vault_store.edit_entry(label, changes)
+            where = vault_store.where_typed_now(label)
     except (
         vault_mode.CallerError,
         vault_store.VaultLocked,
@@ -290,7 +304,7 @@ async def _edit(request: Request) -> Response:
     ) as refusal:
         reason, why = _edit_refusal(refusal)
         return JSONResponse({"error": why, "reason": reason}, status_code=409)
-    return JSONResponse({"edited": True, "fields": fields})
+    return JSONResponse({"edited": True, "fields": fields, **where})
 
 
 async def _list(_request: Request) -> Response:

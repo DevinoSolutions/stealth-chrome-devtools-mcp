@@ -137,6 +137,54 @@ class TestPhrases:
     def test_an_ordinary_box_is_not(self, name):
         assert not captcha_checkbox.is_human_check([name])
 
+    @pytest.mark.parametrize(
+        "name",
+        [
+            # the reviewer's three (F6): a setting, an instruction, a consent
+            "Require human verification for new members",
+            'Show the "I\'m not a robot" checkbox on my login form',
+            "I confirm I am human and agree to the terms and marketing emails",
+            # more of the same kind: the phrase is in them, the box is not a check
+            "Enable human verification",
+            "Disable the I am not a robot check on this form",
+            "Allow members to skip human verification",
+            "Send me the newsletter and confirm you are human",
+            "I'm human and I accept the privacy policy",
+            "Do not show me the I'm not a robot box again",
+            "Je suis humain et j'accepte les conditions g\u00e9n\u00e9rales",
+            "Exiger la v\u00e9rification humaine pour les nouveaux membres",
+            "Acepto los t\u00e9rminos: soy humano",
+            "Ich bin ein Mensch und stimme den Bedingungen zu",
+            "Benutzer: menschliche Verifizierung aktivieren",
+            # a name that is a paragraph, not a label
+            "I am not a robot " + "and this sentence goes on and on " * 3,
+        ],
+    )
+    def test_a_setting_or_a_consent_that_mentions_the_phrase_is_not_a_check(self, name):
+        assert not captcha_checkbox.is_human_check([name])
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "I'm not a robot - Click to verify you are human",  # Porkbun's own label
+            "I'm not a robot",
+            "Verify you are human",
+            "Verify you are human by checking the box",
+            "I am not a robot.",
+            "Please verify you are human",
+            "Human verification",
+        ],
+    )
+    def test_the_phrase_alone_or_with_a_short_neutral_tail_is_one(self, name):
+        assert captcha_checkbox.is_human_check([name])
+
+    def test_the_text_beside_a_bare_box_is_held_to_the_same_rule(self):
+        # the names a page script collects include the nearby text: same test, same cap
+        assert captcha_checkbox.is_human_check(["I'm not a robot"])
+        assert not captcha_checkbox.is_human_check(
+            ["Require human verification for new members"]
+        )
+
     def test_any_one_of_the_names_is_enough(self):
         names = ["Login form", "Remember me", "I'm not a robot"]
         assert captcha_checkbox.is_human_check(names)

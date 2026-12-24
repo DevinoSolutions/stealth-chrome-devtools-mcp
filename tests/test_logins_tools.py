@@ -71,7 +71,17 @@ async def test_list_logins_when_unlocked_has_the_documented_shape(server_mod):
         "frozen": None,
     }
     assert work["username"] == "someone@example.com"
-    assert set(work) == {"label", "kind", "site", "frozen", "username"}
+    assert set(work) == {
+        "label",
+        "kind",
+        "site",
+        "hosts",
+        "login_url_host",
+        "frozen",
+        "username",
+    }
+    assert work["hosts"] == ["accounts.example.com"]
+    assert work["login_url_host"] == "accounts.example.com"
 
 
 def _keys(value):

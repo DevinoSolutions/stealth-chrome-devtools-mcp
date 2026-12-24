@@ -12,12 +12,14 @@ only a person can put one in (the owner's decision). So nothing here can return 
 secret: ``list_logins`` returns ``vault_store``'s public rows, ``login`` returns an
 outcome, and ``add_login`` and ``edit_login`` return labels and field NAMES. The
 passphrase is still a person's, typed once at ``stealthy login unlock``; these work only
-while a person has done that. A password passed to the two writers is registered with
-``secret_registry`` as the FIRST thing they do, so every later line (a log, the debug
-ring, a Sentry event, an error) masks it, and no message built here holds a value: an
-unexpected failure is its class name and nothing else. The write itself is
-``vault_store.add_entry`` and ``vault_store.edit_entry``, the one home the CLI's
-``add`` and ``edit`` go through when a backend holds the vault open.
+while a person has done that. A password passed to the two writers is masked
+(``secret_registry.scoped``) for the whole of the call, so every line it can write (a
+log, the debug ring, a Sentry event, an error) masks it, and is forgotten when the call
+ends unless the vault kept it: a refused call leaves nothing registered, which a caller
+could otherwise use to blank any word out of every later answer. No message built here
+holds a value: an unexpected failure is its class name and nothing else. The write
+itself is ``vault_store.add_entry`` and ``vault_store.edit_entry``, the one home the
+CLI's ``add`` and ``edit`` go through when a backend holds the vault open.
 """
 
 from stealth_chrome_devtools_mcp.embedded import (
@@ -49,9 +51,11 @@ async def list_logins() -> dict[str, object]:
 
     Returns:
         Dict[str, Any]: unlocked (True) and logins, a list of label, kind
-            ("password" or "provider"), site, via (provider logins: the label of
-            the login that account signs in with), frozen (null, or when it was
-            frozen) and username (only when shown).
+            ("password" or "provider"), site, hosts and login_url_host (password
+            logins: every host the password may be typed on, and the host of its
+            sign-in page or null), via (provider logins: the label of the login
+            that account signs in with), frozen (null, or when it was frozen) and
+            username (only when shown).
     """
     try:
         logins = vault_store.public_entries()
@@ -149,9 +153,9 @@ def _writer_refusal(error: Exception, label: str | None) -> ToolError:
             f"the vault holds {vault_store.MAX_ENTRIES} logins, the most it takes"
         ),
         vault_store.HostsWidenedError: (
-            "that would let the stored password be typed on a host this login does "
-            "not allow now; replace the password in the same call, or a person with "
-            f"the passphrase runs `stealthy login edit {label} ... --ask-passphrase`"
+            "that would let this login be typed on a host it does not allow now (a "
+            "new password in the same call does not change that); a person with the "
+            f"passphrase runs `stealthy login edit {label} ... --ask-passphrase`"
         ),
     }
     for kind, sentence in sentences.items():
@@ -232,30 +236,47 @@ async def add_login(  # noqa: PLR0913  PERMANENT(the tool's arguments are the lo
             the site's name (amazon.ca is amazon).
         login_url (str | None): The sign-in page, when `site` is a site and the
             form is not found from it.
-        hosts (list[str] | None): More hosts the password may be typed on, all of
-            the site (accounts.amazon.ca). Not for a login that signs in on its
-            page, where they REPLACE the page's host.
+        hosts (list[str] | None): More hosts the password may be typed on, each the
+            site or a subdomain of it (accounts.amazon.ca); any other host, and a
+            sign-in page on another site, is a person's to add with `stealthy login
+            add` at a terminal. Not for a login that signs in on its page, where
+            they REPLACE the page's host.
         home_url (str | None): The one page that shows you are signed in, when the
             site's home page does not (read only: never typed on).
         show_username (bool): Let list_logins show this username.
 
     Returns:
-        Dict[str, Any]: added (True), label, site, hosts (where the password may
-            be typed) and logins (how many the vault holds). No username and no
-            password.
+        Dict[str, Any]: added (True), label, site, hosts (every host the password
+            may be typed on), login_url_host (the sign-in page's host, or null) and
+            logins (how many the vault holds). No username and no password.
     """
-    if isinstance(password, str):  # first: from here every log and error masks it
-        secret_registry.register(password)
+    if why := vault_store.password_problem(password):  # before it is held anywhere
+        raise ToolError(why)
     name: str | None = label
-    try:
-        name, base, entry = _plan_add(
-            site, username, password, label, login_url, hosts, home_url, show_username
-        )
-        count = vault_store.add_entry(name, entry, caller=vault_store.TOOL_ADD_CALLER)
-        where = vault_site.hosts_of(entry)
-    except Exception as error:  # noqa: BLE001  PERMANENT(an unknown failure must reach the caller as its class only)
-        raise _writer_refusal(error, name) from None
-    return {"added": True, "label": name, "site": base, "hosts": where, "logins": count}
+    with secret_registry.scoped(password):  # every log and error of THIS call masks it
+        try:
+            name, base, entry = _plan_add(
+                site,
+                username,
+                password,
+                label,
+                login_url,
+                hosts,
+                home_url,
+                show_username,
+            )
+            count = vault_store.add_entry(
+                name, entry, caller=vault_store.TOOL_ADD_CALLER
+            )
+        except Exception as error:  # noqa: BLE001  PERMANENT(an unknown failure must reach the caller as its class only)
+            raise _writer_refusal(error, name) from None
+    return {
+        "added": True,
+        "label": name,
+        "site": base,
+        **vault_store.where_typed(entry),
+        "logins": count,
+    }
 
 
 async def edit_login(  # noqa: PLR0913  PERMANENT(the tool's arguments are the login's fields)
@@ -274,32 +295,33 @@ async def edit_login(  # noqa: PLR0913  PERMANENT(the tool's arguments are the l
     The vault must be unlocked (a person ran `stealthy login unlock` once). Only
     what you pass changes; the password is never returned or readable again. A
     frozen login is cleared by `unfreeze=True` (or by giving a new password:
-    that clears it too). Changing the site, or letting a stored password be typed
-    on a host it was not allowed on before (login_url or hosts on a new host), is
-    a person's change with the passphrase (`stealthy login edit LABEL ...
-    --ask-passphrase`): it is refused here unless the same call gives a new
-    password. A provider login ("sign in with") is changed with `via` and
+    that clears it too). Changing the site, or letting a login be typed on a host
+    it was not allowed on before (login_url or hosts on a new host), is a
+    person's change with the passphrase (`stealthy login edit LABEL ...
+    --ask-passphrase`): it is refused here, with a new password or without. You
+    may narrow the hosts. A provider login ("sign in with") is changed with `via` and
     `allow_consent` by a person.
 
     Args:
         label (str): The login's label, from list_logins.
         password (str | None): The new password.
         username (str | None): The new username or email.
-        login_url (str | None): A new sign-in page (a host the login already
-            allows, unless `password` is given too).
+        login_url (str | None): A new sign-in page, on a host the login already
+            allows.
         hosts (list[str] | None): The hosts the password may be typed on (REPLACES
-            the recorded ones; a login that names only its site keeps the site and
-            its www. host as well).
+            the recorded ones, from among those it already allows; a login that
+            names only its site keeps the site and its www. host as well).
         home_url (str | None): The page that shows you are signed in ("" clears
             it).
         unfreeze (bool): Clear the frozen state.
 
     Returns:
-        Dict[str, Any]: edited (True), label and fields (the names of what
-            changed, never their values).
+        Dict[str, Any]: edited (True), label, fields (the names of what changed,
+            never their values), hosts (every host the password may now be typed
+            on) and login_url_host (the sign-in page's host, or null).
     """
-    if isinstance(password, str):  # first: from here every log and error masks it
-        secret_registry.register(password)
+    if password is not None and (why := vault_store.password_problem(password)):
+        raise ToolError(why)  # before it is held anywhere
     changes: dict[str, object] = {
         "password": password,
         "username": username,
@@ -308,13 +330,15 @@ async def edit_login(  # noqa: PLR0913  PERMANENT(the tool's arguments are the l
         "home_url": home_url,
         "unfreeze": True if (unfreeze or password is not None) else None,
     }
-    try:
-        fields = vault_store.edit_entry(
-            label, changes, caller=vault_store.TOOL_EDIT_CALLER
-        )
-    except Exception as error:  # noqa: BLE001  PERMANENT(an unknown failure must reach the caller as its class only)
-        raise _writer_refusal(error, label) from None
-    return {"edited": True, "label": label, "fields": fields}
+    with secret_registry.scoped(password):  # every log and error of THIS call masks it
+        try:
+            fields = vault_store.edit_entry(
+                label, changes, caller=vault_store.TOOL_EDIT_CALLER
+            )
+            where = vault_store.where_typed_now(label)
+        except Exception as error:  # noqa: BLE001  PERMANENT(an unknown failure must reach the caller as its class only)
+            raise _writer_refusal(error, label) from None
+    return {"edited": True, "label": label, "fields": fields, **where}
 
 
 #: Surface order, which is the order ``server.py``'s binding loop registers them

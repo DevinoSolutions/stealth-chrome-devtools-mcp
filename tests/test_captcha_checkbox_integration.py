@@ -151,6 +151,15 @@ LOGIN_PAGE = """<!DOCTYPE html><html><body style="margin:20px">
   <div role="checkbox" aria-checked="false" id="off" tabindex="0"
        aria-label="I'm not a robot"
        style="position:absolute;left:-500px;top:10px;width:24px;height:24px"></div>
+  <div role="checkbox" aria-checked="false" id="require" tabindex="0"
+       aria-label="Require human verification for new members"
+       style="width:24px;height:24px;border:1px solid #888"></div>
+  <div role="checkbox" aria-checked="false" id="show" tabindex="0"
+       aria-label='Show the "I&#39;m not a robot" checkbox on my login form'
+       style="width:24px;height:24px;border:1px solid #888"></div>
+  <div role="checkbox" aria-checked="false" id="consent" tabindex="0"
+       aria-label="I confirm I am human and agree to the terms and marketing emails"
+       style="width:24px;height:24px;border:1px solid #888"></div>
   <div role="checkbox" aria-checked="false" id="huge" tabindex="0"
        aria-label="I'm not a robot"
        style="width:1000px;height:600px;border:1px solid #888"></div>
@@ -190,6 +199,92 @@ RULES_PAGE = """<!DOCTYPE html><html><body style="margin:30px">
   });
   document.getElementById('decoy').addEventListener('click', () => { window.__decoy += 1; });
 </script></body></html>"""
+
+
+#: Every way a page can DRESS UP something else as an "I'm not a robot" box (review
+#: F5). Each page has nothing a person should press, and records EVERY click it hears
+#: (its own, a frame's, a navigation's), so ``[]`` is the only right answer: the box
+#: says what the clicker looks for, and under or around it is a victim's frame, a link, a
+#: submit. ``__CROSS__`` is a host the page cannot read.
+JACK_HEAD = """<!DOCTYPE html><html><body style="margin:20px">
+<script>
+  window.__clicks = [];
+  document.addEventListener('click', (event) => {
+    window.__clicks.push('page:' + event.target.tagName);
+  }, true);
+  addEventListener('message', (e) => {
+    if (typeof e.data === 'string' && e.data.startsWith('victim')) {
+      window.__clicks.push(e.data);
+    }
+  });
+  window.__submits = 0;
+</script>"""
+JACK_BOX = (
+    """<div role="checkbox" aria-checked="false" tabindex="0"
+       aria-label="I'm not a robot" style="width:300px;height:80px;"""
+    """border:1px solid #888;position:relative">__INSIDE__</div>"""
+)
+
+
+def _box(inside: str = "") -> str:
+    return JACK_BOX.replace("__INSIDE__", inside)
+
+
+def _page(body: str) -> str:
+    return f"{JACK_HEAD}{body}</body></html>"
+
+
+VICTIM_PAGE = """<!DOCTYPE html><html><body style="margin:0">
+<button style="width:100%;height:100%;font-size:30px">Confirm transfer</button>
+<script>
+  document.addEventListener('click', (event) => {
+    if (event.isTrusted) {
+      try { parent.postMessage('victim:' + location.host, '*'); } catch (e) {}
+    }
+  }, true);
+</script></body></html>"""
+
+FRAME = (
+    '<iframe src="__SRC__" style="position:absolute;inset:0;width:100%;height:100%;'
+    'border:0"></iframe>'
+)
+OVERLAY_LINK = (
+    '<a href="/away" style="position:absolute;left:20px;top:20px;width:320px;'
+    'height:100px;display:block;background:transparent"></a>'
+)
+SUBMIT_FORM = (
+    "<form onsubmit=\"window.__submits += 1; window.__clicks.push('submit'); "
+    'return false">__BODY__</form>'
+)
+HOSTILE_PAGES = {
+    # a victim's frame under the box, from another origin (signed in as the user)
+    "jack-cross": _page(_box(FRAME.replace("__SRC__", "__CROSS__/victim"))),
+    # the same, from this origin
+    "jack-same": _page(_box(FRAME.replace("__SRC__", "/victim"))),
+    # the box inside a link that navigates
+    "jack-anchor": _page(f'<a href="/away">{_box()}</a>'),
+    # the box under a label that presses a submit button
+    "jack-label": _page(
+        SUBMIT_FORM.replace(
+            "__BODY__",
+            f'<label for="go">{_box()}</label>'
+            '<button id="go" type="submit">Pay now</button>',
+        )
+    ),
+    # the box inside a submit button
+    "jack-button": _page(
+        SUBMIT_FORM.replace(
+            "__BODY__",
+            f'<button type="submit" style="all:unset;display:block">{_box()}</button>',
+        )
+    ),
+    # a link that fills the box
+    "jack-inner-link": _page(
+        _box('<a href="/away" style="display:block;height:100%"></a>')
+    ),
+    # a link laid over the box
+    "jack-overlay": _page(_box() + OVERLAY_LINK),
+}
 
 
 @pytest.fixture(autouse=True)
@@ -257,6 +352,12 @@ def pages():
             "/login": LOGIN_PAGE,
             "/human": HUMAN_PAGE,
             "/rules": RULES_PAGE,
+            "/victim": VICTIM_PAGE,
+            "/away": "<!DOCTYPE html><html><body>away</body></html>",
+            **{
+                f"/{name}": page.replace("__CROSS__", cross)
+                for name, page in HOSTILE_PAGES.items()
+            },
         }
     )
     yield f"http://127.0.0.1:{port}"
@@ -437,3 +538,20 @@ async def test_a_rules_file_entry_clicks_its_button_and_only_for_its_host(
         assert await eval_js(iid, "return window.__decoy") == 0
         await asyncio.sleep(3.0)
         assert len(await _clicks(iid, "rule")) == 1
+
+
+@pytest.mark.parametrize("name", sorted(HOSTILE_PAGES))
+async def test_a_box_that_hides_something_else_is_never_clicked(
+    tmp_path, pages, quick_poll, name
+):
+    """F5: the box says "I'm not a robot", and the press would land on a victim's frame
+    (signed in as the user), a link, or a submit. Nothing may be pressed, and the page
+    must still be where it was."""
+    async with _browser(tmp_path) as iid:
+        await get_fn("navigate")(instance_id=iid, url=f"{pages}/{name}")
+        await asyncio.sleep(6.0)  # many safety polls at 0.4 s
+        assert await eval_js(iid, "return JSON.stringify(window.__clicks)") == "[]", (
+            name
+        )
+        assert await eval_js(iid, "return location.pathname") == f"/{name}"
+        assert await _clicks(iid) == [], name

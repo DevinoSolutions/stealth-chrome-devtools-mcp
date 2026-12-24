@@ -138,6 +138,40 @@ _PHRASES = re.compile(
     r"(?<!\w)(?:" + "|".join(re.escape(p) for p in HUMAN_PHRASES) + r")(?!\w)"
 )
 
+#: A name that IS a human check is short: the phrase, a word or two before it
+#: ("Please", "I'm", "Bestätigen Sie,") and a short neutral tail after it
+#: ("- Click to verify you are human"). Longer is a sentence ABOUT a checkbox (a
+#: setting, a consent, a notice) and is not one (F6).
+MAX_NAME = 60
+MAX_LEAD_WORDS = 2
+
+#: Words that make a name a setting or a consent, not a check, wherever they stand in
+#: it: consent, terms, marketing, subscribing, and the verbs of a settings page, in the
+#: four languages of ``HUMAN_PHRASES``. Each is the START of a word (``agree`` is also
+#: agreed and agreement), so an inflection is caught too.
+_DENIED_BY_LANGUAGE = (
+    # English
+    "agree accept consent terms condition marketing newsletter subscri offers "
+    "promotion require enable disable show hide allow permit setting option "
+    "preference member privacy polic cookie remember skip turn opt",
+    # French
+    "d'accord abonn exig activ d\u00e9sactiv affich autoris param\u00e8tre membre "
+    "confidentialit politique consentement",
+    # Spanish
+    "acepto acepta t\u00e9rminos suscri requer requier desactivar mostrar permitir "
+    "configuraci miembro privacidad pol\u00edtica consentimiento",
+    # German
+    "stimme zustimm einverstanden bedingung nutzungs abonnier erforder aktivier "
+    "deaktivier anzeig erlaub einstellung mitglied datenschutz richtlinie einwillig",
+)
+DENIED_WORDS: tuple[str, ...] = tuple(
+    word for words in _DENIED_BY_LANGUAGE for word in words.split()
+)
+_DENIED = re.compile(
+    r"(?<!\w)(?:" + "|".join(re.escape(word) for word in DENIED_WORDS) + r")"
+)
+
+
 #: A box's size in px: smaller is a pixel, larger is not a box.
 MIN_SIDE, MAX_WIDTH, MAX_HEIGHT = 8, 400, 120
 
@@ -149,10 +183,23 @@ def normalize(text: str) -> str:
     return _SPACES.sub(" ", _APOSTROPHES.sub("'", text)).strip()
 
 
+def _is_human_name(name: str) -> bool:
+    text = normalize(name)
+    if not text or len(text) > MAX_NAME or _DENIED.search(text):
+        return False
+    found = _PHRASES.search(text)
+    return found is not None and len(text[: found.start()].split()) <= MAX_LEAD_WORDS
+
+
 def is_human_check(names: Iterable[str]) -> bool:
-    """Whether any of a box's *names* says "I'm not a robot" (whole words only:
-    "I am human resources" is not "I am human")."""
-    return any(_PHRASES.search(normalize(name)) for name in names)
+    """Whether any of a box's *names* IS "I'm not a robot": the phrase opens it (at
+    most :data:`MAX_LEAD_WORDS` words before it; whole words only, so "I am human
+    resources" is not "I am human"), the whole name is at most :data:`MAX_NAME`
+    characters, and no word of :data:`DENIED_WORDS` is in it. A page can make any name
+    it likes, so a name that only CONTAINS the phrase ("Show the I'm not a robot
+    checkbox on my login form", "I confirm I am human and agree to the terms") is a
+    setting or a consent, which a click would change on the user's behalf."""
+    return any(_is_human_name(name) for name in names)
 
 
 #: What the page-side scripts ask a node through: ``page_natives``' pristine accessors
@@ -170,6 +217,8 @@ const tag = native(Element, 'localName');
 const attr = native(Element, 'getAttribute');
 const hasAttr = native(Element, 'hasAttribute');
 const closest = native(Element, 'closest');
+const queryOne = native(Element, 'querySelector');
+const labelControl = native(HTMLLabelElement, 'control');
 const getBox = native(Element, 'getBoundingClientRect');
 const clientLeft = native(Element, 'clientLeft');
 const clientTop = native(Element, 'clientTop');
@@ -215,6 +264,38 @@ const shown = (el) => {
     if (parseFloat(styleValue.call(style, 'opacity')) < 0.05) return false;
   }
   return true;
+};
+// What a press can reach besides the box (F5). A frame holds a page the box's own page
+// cannot read, and a press inside it is a press on THAT page, signed in as the user; a
+// link, a button, a form control or a label does what it does. The box may be none of
+// these, may sit inside none, and the press may land on it or on something without
+// behaviour of its own inside it (an svg, a span, an img), in the SAME document.
+const FRAMES = ['iframe', 'frame', 'object', 'embed'];
+const ACTIVE = ['a', 'area', 'button', 'input', 'select', 'textarea', 'option',
+                'label', 'summary', 'details', 'form', 'dialog'];
+const ROLES = ['button', 'link', 'menuitem', 'tab', 'switch', 'checkbox', 'radio',
+               'option', 'combobox', 'textbox', 'treeitem'];
+const behaves = (n) => {
+  if (nodeType.call(n) !== 1) return false;
+  const name = tag.call(n);
+  return FRAMES.includes(name) || ACTIVE.includes(name)
+    || ROLES.includes((attr.call(n, 'role') || '').toLowerCase());
+};
+// A box a press could not be only a press on the box: it holds a frame or a
+// control, sits in a link, a button or a label that presses another control.
+const unsafeBox = (el) => {
+  if (FRAMES.includes(tag.call(el))) return true;
+  if (queryOne.call(el, FRAMES.join(',') + ',a[href],area[href],button,select,'
+      + 'textarea,summary,input[type="submit"],input[type="image"],'
+      + 'input[type="button"],input[type="reset"]')) return true;
+  if (closest.call(el, 'a[href],area[href],button,summary,[role="button"],'
+      + '[role="link"]')) return true;
+  const label = closest.call(el, 'label');
+  if (label) {
+    const control = labelControl.call(label);
+    if (control && control !== el) return true;
+  }
+  return false;
 };
 const boxOf = (el, ox, oy) => {
   const r = getBox.call(el);
@@ -305,7 +386,7 @@ if (ARGS.phrases.length) {
       if (b.w < ARGS.min || b.h < ARGS.min) continue;
       if (b.w > ARGS.maxw || b.h > ARGS.maxh) continue;
       const names = namesOf(el);
-      if (!wanted(names) || !shown(el)) continue;
+      if (!wanted(names) || !shown(el) || unsafeBox(el)) continue;
       boxes.push({id: idOf(el), x: b.x, y: b.y, w: b.w, h: b.h,
                   checked: state === 'true', names, href: docUrl.call(doc)});
     }
@@ -335,8 +416,16 @@ return {token: reg.token, host: location.hostname, vw: innerWidth, vh: innerHeig
 })()"""
 )
 
-#: Whether a press at ``(x, y)`` (viewport px) reaches element ``id`` and it is still
-#: there, not checked and not disabled; through same-origin frames.
+#: Whether a press at ``(x, y)`` (viewport px) reaches element ``id`` and ONLY it, and
+#: it is still there, not checked and not disabled. Through the same-origin frames that
+#: hold the element, and no other: the point must end on the element itself or on
+#: something inside it that does nothing on its own (an svg, a span, an img), in the
+#: element's own document. A frame at the point that is not one the element is in (a
+#: cross-origin page, an unrelated one, a ``<frame>``, an ``<object>``), a link, a
+#: button or a control inside it, and a ``checkbox`` that holds or sits in anything
+#: but a bare box (``unsafeBox``) all refuse (F5: a page can wear the words of a human
+#: check on top of someone else's frame or button). ``kind`` is the hit's: a rule of
+#: the user's own names its element, so only the point is judged, not the box.
 LANDS_JS = (
     "/*stealth-captcha:lands*/(() => {\nconst ARGS = __ARGS__;"
     + _COMMON_JS
@@ -344,21 +433,27 @@ LANDS_JS = (
 const ref = reg.refs.get(ARGS.id);
 const el = ref ? ref.deref() : null;
 if (!el || connectivity(el) !== __YES__ || isDone(el)) return false;
+if (ARGS.kind === 'checkbox' && unsafeBox(el)) return false;
 let x = ARGS.x;
 let y = ARGS.y;
 let hit = elementFromPoint.call(document, x, y);
-for (let depth = 0; hit && tag.call(hit) === 'iframe' && depth < 4; depth += 1) {
+for (let depth = 0;
+     hit && hit !== el && ['iframe', 'frame'].includes(tag.call(hit)) && depth < 4;
+     depth += 1) {
   let inner = null;
   try { inner = frameDoc.call(hit); } catch (e) { inner = null; }
-  if (!inner) break;
+  if (!inner) return false;
   const r = getBox.call(hit);
   x -= r.left + clientLeft.call(hit);
   y -= r.top + clientTop.call(hit);
   const deeper = elementFromPoint.call(inner, x, y);
-  if (!deeper) break;
+  if (!deeper) return false;
   hit = deeper;
 }
-for (let n = hit; n; n = parent.call(n)) if (n === el) return true;
+for (let n = hit; n; n = parent.call(n)) {
+  if (n === el) return true;
+  if (behaves(n)) return false;
+}
 return false;
 })()""".replace("__YES__", json.dumps(click_target.CONNECTED_YES))
 )
@@ -512,7 +607,9 @@ async def lands_on(
 ) -> bool:
     """Whether a press at viewport point ``(cx, cy)`` reaches *hit*'s element, which is
     still on the page, not checked and not disabled."""
-    answer = await _evaluate(tab, send, LANDS_JS, {"id": hit.target, "x": cx, "y": cy})
+    answer = await _evaluate(
+        tab, send, LANDS_JS, {"id": hit.target, "x": cx, "y": cy, "kind": hit.type}
+    )
     return answer is True
 
 

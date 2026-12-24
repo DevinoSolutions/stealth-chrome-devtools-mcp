@@ -174,25 +174,22 @@ def test_edit_entry_refuses_to_move_a_stored_password_to_a_new_host():
     assert stored()["work"]["login_url"] == "https://accounts.example.com/other"
 
 
-def test_edit_entry_with_a_new_password_may_move_but_only_within_the_site():
+def test_edit_entry_with_a_new_password_may_not_move_either():
+    """A new password does not lift the rule (review F3, ``test_login_hosts_cannot_be_
+    planted``): the move is refused whatever the same call does to the password."""
     unlocked_vault({"work": password_entry()})
-    vault_store.edit_entry(
-        "work",
-        {
-            "password": PASSWORD,
-            "login_url": "https://sso.example.com/signin",
-            "hosts": ["sso.example.com"],
-        },
-    )
-    assert stored()["work"]["hosts"] == ["sso.example.com"]
-    elsewhere = {
-        "password": OTHER,
-        "login_url": "https://evil.example/signin",
-        "hosts": ["evil.example"],
+    moves = {
+        "password": PASSWORD,
+        "login_url": "https://sso.example.com/signin",
+        "hosts": ["sso.example.com"],
     }
-    with pytest.raises(ValueError, match="sign-in page's host"):
+    with pytest.raises(vault_store.HostsWidenedError):
+        vault_store.edit_entry("work", moves)
+    elsewhere = {**moves, "password": OTHER}
+    elsewhere.update(login_url="https://evil.example/signin", hosts=["evil.example"])
+    with pytest.raises(vault_store.HostsWidenedError):
         vault_store.edit_entry("work", elsewhere)
-    assert stored()["work"]["password"] == PASSWORD  # the refused one was not written
+    assert stored()["work"] == password_entry()  # neither refused edit was written
 
 
 def test_edit_entry_names_a_missing_login_and_a_locked_vault():
@@ -235,7 +232,12 @@ def test_the_edit_route_changes_a_login_and_answers_with_names_only(client):
     unlocked_vault({"work": password_entry()})
     reply = post(client, {"label": "work", "changes": {"password": PASSWORD}})
     assert reply.status_code == 200
-    assert reply.json() == {"edited": True, "fields": ["password"]}
+    assert reply.json() == {
+        "edited": True,
+        "fields": ["password"],
+        "hosts": ["accounts.example.com"],
+        "login_url_host": "accounts.example.com",
+    }
     assert stored()["work"]["password"] == PASSWORD
     assert PASSWORD not in reply.text
 
@@ -302,6 +304,7 @@ async def test_add_login_adds_a_login_from_a_site_and_returns_no_secret(server_m
         "label": "shop",
         "site": "shop.example",
         "hosts": ["shop.example", "www.shop.example"],
+        "login_url_host": None,
         "logins": 2,
     }
     assert stored()["shop"]["password"] == PASSWORD
@@ -375,8 +378,9 @@ async def test_the_writers_say_what_a_person_does_when_the_vault_is_locked(serve
     with pytest.raises(ToolError) as caught:
         await call_tool(server_mod, "edit_login", label="work", password=PASSWORD)
     assert LOCKED in str(caught.value)
-    # and the password was registered before the refusal could be built
-    assert secret_registry.redact(f"{PASSWORD}") == secret_registry.MASK
+    # a refused write keeps nothing registered (review F8): the vault is locked, so
+    # it holds no password and the registry holds none of the caller's
+    assert secret_registry.redact(f"{PASSWORD}") == PASSWORD
 
 
 async def test_edit_login_changes_a_password_and_clears_a_frozen_login(server_mod):
@@ -387,6 +391,8 @@ async def test_edit_login_changes_a_password_and_clears_a_frozen_login(server_mo
         "edited": True,
         "label": "work",
         "fields": ["password", "unfreeze"],
+        "hosts": ["accounts.example.com"],
+        "login_url_host": "accounts.example.com",
     }
     assert stored()["work"]["password"] == PASSWORD
     assert stored()["work"]["frozen"] is None
@@ -456,33 +462,38 @@ async def test_an_unexpected_failure_carrying_the_password_comes_out_as_a_class(
         caught.append(str(error.value))
         assert "RuntimeError" in str(error.value)
 
-    original = raised[0]
-    logger.error("write failed", exc_info=original)
-    logger.warning("password was %s", PASSWORD)
-    runtime.debug_logger.log_error("leak-test", "failure", original)
-    event, _hint = event_from_exception(
-        (type(original), original, original.__traceback__),
-        mechanism={"type": "logging", "handled": True},
-    )
-    event["message"] = f"write failed: {PASSWORD}"
-    event["extra"] = {"arguments": {"password": PASSWORD}}
-    sentry = json.dumps(observability._scrub_event(event, {}), default=str)
-    for handler in logger.handlers:
-        handler.flush()
-    where = {
-        "errors": " ".join(caught),
-        "sentry": sentry,
-        "log file": log_path.read_text(encoding="utf-8"),
-        "debug view": json.dumps(
-            await call_tool(server_mod, "get_debug_view"), default=str
-        ),
-        "audit": vault_store.AUDIT_PATH.read_text()
-        if vault_store.AUDIT_PATH.exists()
-        else "",
-    }
-    assert [name for name, text in where.items() if PASSWORD in text] == []
-    assert secret_registry.MASK in where["sentry"]  # the canary came out masked
-    assert secret_registry.MASK in where["log file"]
-    for handler in list(logger.handlers):
-        handler.close()
-        logger.removeHandler(handler)
+    # The call is over, and a refused or failed write keeps nothing registered (review
+    # F8). What the call itself wrote, while it ran, was masked (the debug ring above);
+    # the sinks below stand for the logging a failing call does as it runs, so they
+    # are written inside the same scope.
+    with secret_registry.scoped(PASSWORD):
+        original = raised[0]
+        logger.error("write failed", exc_info=original)
+        logger.warning("password was %s", PASSWORD)
+        runtime.debug_logger.log_error("leak-test", "failure", original)
+        event, _hint = event_from_exception(
+            (type(original), original, original.__traceback__),
+            mechanism={"type": "logging", "handled": True},
+        )
+        event["message"] = f"write failed: {PASSWORD}"
+        event["extra"] = {"arguments": {"password": PASSWORD}}
+        sentry = json.dumps(observability._scrub_event(event, {}), default=str)
+        for handler in logger.handlers:
+            handler.flush()
+        where = {
+            "errors": " ".join(caught),
+            "sentry": sentry,
+            "log file": log_path.read_text(encoding="utf-8"),
+            "debug view": json.dumps(
+                await call_tool(server_mod, "get_debug_view"), default=str
+            ),
+            "audit": vault_store.AUDIT_PATH.read_text()
+            if vault_store.AUDIT_PATH.exists()
+            else "",
+        }
+        assert [name for name, text in where.items() if PASSWORD in text] == []
+        assert secret_registry.MASK in where["sentry"]  # the canary came out masked
+        assert secret_registry.MASK in where["log file"]
+        for handler in list(logger.handlers):
+            handler.close()
+            logger.removeHandler(handler)
