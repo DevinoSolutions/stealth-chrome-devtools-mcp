@@ -39,8 +39,18 @@ class CaptchaHit:
     #: A CSS ``transform: scale()`` on the widget: its box on screen over its
     #: layout width. The checkbox offsets are in the widget's own pixels.
     scale: float = 1.0
+    #: A box found IN the page (``captcha_checkbox``), not a provider's iframe: what
+    #: it is called (the checkbox's accessible name, or the rule's note) and the id
+    #: the page-side registry knows its element by. ``iframe_*`` hold its own box.
+    label: str = ""
+    target: str = ""
 
     def checkbox_point(self) -> tuple[float, float]:
+        if self.type not in CHECKBOX_OFFSETS:  # a box found in the page: its middle
+            return (
+                self.iframe_x + self.iframe_width / 2,
+                self.iframe_y + self.iframe_height / 2,
+            )
         offset_x, offset_y = CHECKBOX_OFFSETS[self.type]
         return (
             self.iframe_x + offset_x * self.scale,
