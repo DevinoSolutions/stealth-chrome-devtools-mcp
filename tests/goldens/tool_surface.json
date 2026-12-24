@@ -32,6 +32,86 @@
     },
     "tags": []
   },
+  "add_login": {
+    "description": "Add a NEW password login to the vault, so login(label) can sign it in later.\n\nThe vault must be unlocked (a person ran `stealthy login unlock` once). The\npassword is stored encrypted and is never returned, logged or readable again\nby any tool; it is typed only on the hosts named below. A label that exists\nis refused: edit_login changes it. The login is for a site you are allowed to\nuse; the owner can see every add in `stealthy login audit`.\n\nArgs:\n    site (str): The site (amazon.ca) or its sign-in page (https://...). A site\n        alone: the backend finds the sign-in form itself and types the password\n        on the site, its www. host and any `hosts` named. A page: the password\n        is typed on that page's host (and `hosts`) only.\n    username (str): The account's username or email.\n    password (str): The account's password.\n    label (str | None): What the login is called (a-z, 0-9 and '-'). Default:\n        the site's name (amazon.ca is amazon).\n    login_url (str | None): The sign-in page, when `site` is a site and the\n        form is not found from it.\n    hosts (list[str] | None): More hosts the password may be typed on, all of\n        the site (accounts.amazon.ca). Not for a login that signs in on its\n        page, where they REPLACE the page's host.\n    home_url (str | None): The one page that shows you are signed in, when the\n        site's home page does not (read only: never typed on).\n    show_username (bool): Let list_logins show this username.\n\nReturns:\n    Dict[str, Any]: added (True), label, site, hosts (where the password may\n        be typed) and logins (how many the vault holds). No username and no\n        password.",
+    "enabled": true,
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "home_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "hosts": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "label": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "login_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "password": {
+          "type": "string"
+        },
+        "show_username": {
+          "default": false,
+          "type": "boolean"
+        },
+        "site": {
+          "type": "string"
+        },
+        "username": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "site",
+        "username",
+        "password"
+      ],
+      "type": "object"
+    },
+    "output_schema": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "tags": []
+  },
   "call_javascript_function": {
     "description": "Invoke an already-defined JavaScript function by its dotted path — does not\nrun arbitrary source.\n\nUse `execute_script` / `inject_and_execute_script` to run source; use this\nwhen the function already exists on the page (e.g. 'document.querySelector');\nuse `execute_function_sequence` to chain several such calls in one round trip.\n\nArgs:\n    instance_id (str): Browser instance ID.\n    tab_id (Optional[str]): The tab to act on (an id from new_tab, spawn_browser or list_tabs). Default: this session's own tab — the last one it opened or switched to — never another session's.\n    function_path (str): Full path to the function (e.g., 'document.getElementById').\n    args (List[Any], optional): List of arguments to pass to the function.\n\nReturns:\n    Dict[str, Any]: Function call result.",
     "enabled": true,
@@ -792,6 +872,89 @@
       ],
       "type": "object",
       "x-fastmcp-wrap-result": true
+    },
+    "tags": []
+  },
+  "edit_login": {
+    "description": "Change a stored password login: a new password, username or sign-in page, or\nclear a login that was frozen after a rejected sign-in.\n\nThe vault must be unlocked (a person ran `stealthy login unlock` once). Only\nwhat you pass changes; the password is never returned or readable again. A\nfrozen login is cleared by `unfreeze=True` (or by giving a new password:\nthat clears it too). Changing the site, or letting a stored password be typed\non a host it was not allowed on before (login_url or hosts on a new host), is\na person's change with the passphrase (`stealthy login edit LABEL ...\n--ask-passphrase`): it is refused here unless the same call gives a new\npassword. A provider login (\"sign in with\") is changed with `via` and\n`allow_consent` by a person.\n\nArgs:\n    label (str): The login's label, from list_logins.\n    password (str | None): The new password.\n    username (str | None): The new username or email.\n    login_url (str | None): A new sign-in page (a host the login already\n        allows, unless `password` is given too).\n    hosts (list[str] | None): The hosts the password may be typed on (REPLACES\n        the recorded ones; a login that names only its site keeps the site and\n        its www. host as well).\n    home_url (str | None): The page that shows you are signed in (\"\" clears\n        it).\n    unfreeze (bool): Clear the frozen state.\n\nReturns:\n    Dict[str, Any]: edited (True), label and fields (the names of what\n        changed, never their values).",
+    "enabled": true,
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "home_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "hosts": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "label": {
+          "type": "string"
+        },
+        "login_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "password": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "unfreeze": {
+          "default": false,
+          "type": "boolean"
+        },
+        "username": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "output_schema": {
+      "additionalProperties": true,
+      "type": "object"
     },
     "tags": []
   },
@@ -2882,7 +3045,7 @@
     "tags": []
   },
   "list_logins": {
-    "description": "List the logins a person stored in the login vault.\n\nA person adds logins with `stealthy login add` and unlocks the vault with\n`stealthy login unlock`; nothing here can add, change or reveal one. A\npassword is never returned, and a username only for a login whose owner chose\nto show it. A login that was rejected once is `frozen` until a person edits it.\n\nReturns:\n    Dict[str, Any]: unlocked (True) and logins, a list of label, kind\n        (\"password\" or \"provider\"), site, via (provider logins: the label of\n        the login that account signs in with), frozen (null, or when it was\n        frozen) and username (only when shown).",
+    "description": "List the logins a person stored in the login vault.\n\nA person unlocks the vault once with `stealthy login unlock`; add_login and\nedit_login then put logins in and change them. Nothing returns a password,\nand a username only for a login whose owner chose to show it. A login that\nwas rejected once is `frozen` until edit_login(label, unfreeze=True).\n\nReturns:\n    Dict[str, Any]: unlocked (True) and logins, a list of label, kind\n        (\"password\" or \"provider\"), site, via (provider logins: the label of\n        the login that account signs in with), frozen (null, or when it was\n        frozen) and username (only when shown).",
     "enabled": true,
     "input_schema": {
       "additionalProperties": false,

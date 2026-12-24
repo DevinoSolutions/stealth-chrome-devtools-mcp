@@ -1,18 +1,33 @@
 """The ``logins`` tools. See ``tool_sections/__init__.py`` for the contract.
 
 The login vault's tool surface (T-19366): ``list_logins`` says which stored logins
-exist and ``login`` signs one in. The vault, the sealed tab and the page-driving
-live in ``vault_store``, ``login_seal`` and ``login_flow``; this module is only
-the surface, and the one thing it adds is turning a locked vault into the sentence
-that tells the agent what a person has to do.
+exist, ``login`` signs one in, and ``add_login`` and ``edit_login`` put one in or
+change one, so an agent can set the vault up without a terminal. The vault, the sealed
+tab and the page-driving live in ``vault_store``, ``login_seal`` and ``login_flow``;
+this module is only the surface, and the one thing it adds is turning a locked vault
+into the sentence that tells the agent what a person has to do.
 
-Nothing here can return a secret: ``list_logins`` returns ``vault_store``'s public
-rows, and ``login`` returns an outcome.
+**The rule is that a password is never returned and never written to a log**, not that
+only a person can put one in (the owner's decision). So nothing here can return a
+secret: ``list_logins`` returns ``vault_store``'s public rows, ``login`` returns an
+outcome, and ``add_login`` and ``edit_login`` return labels and field NAMES. The
+passphrase is still a person's, typed once at ``stealthy login unlock``; these work only
+while a person has done that. A password passed to the two writers is registered with
+``secret_registry`` as the FIRST thing they do, so every later line (a log, the debug
+ring, a Sentry event, an error) masks it, and no message built here holds a value: an
+unexpected failure is its class name and nothing else. The write itself is
+``vault_store.add_entry`` and ``vault_store.edit_entry``, the one home the CLI's
+``add`` and ``edit`` go through when a backend holds the vault open.
 """
 
 from stealth_chrome_devtools_mcp.embedded import (
     login_flow,
+    secret_registry,
     tab_binding,
+    vault_crypto,
+    vault_edit,
+    vault_mode,
+    vault_site,
     vault_store,
 )
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as rt
@@ -27,10 +42,10 @@ async def list_logins() -> dict[str, object]:
     """
     List the logins a person stored in the login vault.
 
-    A person adds logins with `stealthy login add` and unlocks the vault with
-    `stealthy login unlock`; nothing here can add, change or reveal one. A
-    password is never returned, and a username only for a login whose owner chose
-    to show it. A login that was rejected once is `frozen` until a person edits it.
+    A person unlocks the vault once with `stealthy login unlock`; add_login and
+    edit_login then put logins in and change them. Nothing returns a password,
+    and a username only for a login whose owner chose to show it. A login that
+    was rejected once is `frozen` until edit_login(label, unfreeze=True).
 
     Returns:
         Dict[str, Any]: unlocked (True) and logins, a list of label, kind
@@ -119,6 +134,189 @@ async def login(instance_id: str, label: str) -> dict[str, object]:
         ) from None
 
 
+def _writer_refusal(error: Exception, label: str | None) -> ToolError:
+    """The sentence for why the vault took no write. It names a field or a rule and
+    never a value; an exception that is none of the expected ones is its class only."""
+    sentences: dict[type[Exception], str] = {
+        vault_store.VaultLocked: LOCKED,
+        vault_store.LabelTakenError: (
+            f"a login named {label!r} already exists; edit_login changes it"
+        ),
+        vault_store.LabelMissingError: (
+            f"there is no login named {label!r}; list_logins has the labels"
+        ),
+        vault_store.VaultFullError: (
+            f"the vault holds {vault_store.MAX_ENTRIES} logins, the most it takes"
+        ),
+        vault_store.HostsWidenedError: (
+            "that would let the stored password be typed on a host this login does "
+            "not allow now; replace the password in the same call, or a person with "
+            f"the passphrase runs `stealthy login edit {label} ... --ask-passphrase`"
+        ),
+    }
+    for kind, sentence in sentences.items():
+        if isinstance(error, kind):
+            return ToolError(sentence)
+    if isinstance(error, (vault_mode.CallerError, vault_crypto.VaultError, ValueError)):
+        return ToolError(secret_registry.redact(str(error)))  # a rule, never a value
+    rt.debug_logger.log_error("logins", "write", error)
+    return ToolError(
+        f"the write failed unexpectedly ({type(error).__name__}); "
+        "the backend log has the detail"
+    )
+
+
+def _plan_add(  # noqa: PLR0913  PERMANENT(the tool's arguments are the login's fields)
+    site: str,
+    username: str,
+    password: str,
+    label: str | None,
+    login_url: str | None,
+    hosts: list[str] | None,
+    home_url: str | None,
+    show_username: bool,
+) -> tuple[str, str, dict[str, object]]:
+    """``(label, site, entry)`` for an ``add_login``, read as ``stealthy login add``
+    reads its first word. Raises ``ValueError`` (a rule, never a value)."""
+    target = vault_site.parse_target(site.strip())
+    page = target.login_url or login_url
+    if target.login_url and login_url:
+        raise ValueError("the sign-in page is given twice (site and login_url)")
+    base = target.site
+    if base is None and page:
+        base = vault_site.parse_target(page).site
+    if base is None:
+        raise ValueError(
+            "site must be a site (amazon.ca) or a sign-in page (https://...)"
+        )
+    name = label or vault_site.default_label(base)
+    entry = vault_edit.new_password_entry(
+        base,
+        username,
+        password,
+        login_url=page,
+        hosts=hosts,
+        home_url=home_url,
+        show_username=show_username,
+    )
+    return name, base, entry
+
+
+async def add_login(  # noqa: PLR0913  PERMANENT(the tool's arguments are the login's fields)
+    site: str,
+    username: str,
+    password: str,
+    label: str | None = None,
+    login_url: str | None = None,
+    hosts: list[str] | None = None,
+    home_url: str | None = None,
+    show_username: bool = False,
+) -> dict[str, object]:
+    """
+    Add a NEW password login to the vault, so login(label) can sign it in later.
+
+    The vault must be unlocked (a person ran `stealthy login unlock` once). The
+    password is stored encrypted and is never returned, logged or readable again
+    by any tool; it is typed only on the hosts named below. A label that exists
+    is refused: edit_login changes it. The login is for a site you are allowed to
+    use; the owner can see every add in `stealthy login audit`.
+
+    Args:
+        site (str): The site (amazon.ca) or its sign-in page (https://...). A site
+            alone: the backend finds the sign-in form itself and types the password
+            on the site, its www. host and any `hosts` named. A page: the password
+            is typed on that page's host (and `hosts`) only.
+        username (str): The account's username or email.
+        password (str): The account's password.
+        label (str | None): What the login is called (a-z, 0-9 and '-'). Default:
+            the site's name (amazon.ca is amazon).
+        login_url (str | None): The sign-in page, when `site` is a site and the
+            form is not found from it.
+        hosts (list[str] | None): More hosts the password may be typed on, all of
+            the site (accounts.amazon.ca). Not for a login that signs in on its
+            page, where they REPLACE the page's host.
+        home_url (str | None): The one page that shows you are signed in, when the
+            site's home page does not (read only: never typed on).
+        show_username (bool): Let list_logins show this username.
+
+    Returns:
+        Dict[str, Any]: added (True), label, site, hosts (where the password may
+            be typed) and logins (how many the vault holds). No username and no
+            password.
+    """
+    if isinstance(password, str):  # first: from here every log and error masks it
+        secret_registry.register(password)
+    name: str | None = label
+    try:
+        name, base, entry = _plan_add(
+            site, username, password, label, login_url, hosts, home_url, show_username
+        )
+        count = vault_store.add_entry(name, entry, caller=vault_store.TOOL_ADD_CALLER)
+        where = vault_site.hosts_of(entry)
+    except Exception as error:  # noqa: BLE001  PERMANENT(an unknown failure must reach the caller as its class only)
+        raise _writer_refusal(error, name) from None
+    return {"added": True, "label": name, "site": base, "hosts": where, "logins": count}
+
+
+async def edit_login(  # noqa: PLR0913  PERMANENT(the tool's arguments are the login's fields)
+    label: str,
+    password: str | None = None,
+    username: str | None = None,
+    login_url: str | None = None,
+    hosts: list[str] | None = None,
+    home_url: str | None = None,
+    unfreeze: bool = False,
+) -> dict[str, object]:
+    """
+    Change a stored password login: a new password, username or sign-in page, or
+    clear a login that was frozen after a rejected sign-in.
+
+    The vault must be unlocked (a person ran `stealthy login unlock` once). Only
+    what you pass changes; the password is never returned or readable again. A
+    frozen login is cleared by `unfreeze=True` (or by giving a new password:
+    that clears it too). Changing the site, or letting a stored password be typed
+    on a host it was not allowed on before (login_url or hosts on a new host), is
+    a person's change with the passphrase (`stealthy login edit LABEL ...
+    --ask-passphrase`): it is refused here unless the same call gives a new
+    password. A provider login ("sign in with") is changed with `via` and
+    `allow_consent` by a person.
+
+    Args:
+        label (str): The login's label, from list_logins.
+        password (str | None): The new password.
+        username (str | None): The new username or email.
+        login_url (str | None): A new sign-in page (a host the login already
+            allows, unless `password` is given too).
+        hosts (list[str] | None): The hosts the password may be typed on (REPLACES
+            the recorded ones; a login that names only its site keeps the site and
+            its www. host as well).
+        home_url (str | None): The page that shows you are signed in ("" clears
+            it).
+        unfreeze (bool): Clear the frozen state.
+
+    Returns:
+        Dict[str, Any]: edited (True), label and fields (the names of what
+            changed, never their values).
+    """
+    if isinstance(password, str):  # first: from here every log and error masks it
+        secret_registry.register(password)
+    changes: dict[str, object] = {
+        "password": password,
+        "username": username,
+        "login_url": login_url,
+        "hosts": [h.lower() for h in hosts] if hosts else None,
+        "home_url": home_url,
+        "unfreeze": True if (unfreeze or password is not None) else None,
+    }
+    try:
+        fields = vault_store.edit_entry(
+            label, changes, caller=vault_store.TOOL_EDIT_CALLER
+        )
+    except Exception as error:  # noqa: BLE001  PERMANENT(an unknown failure must reach the caller as its class only)
+        raise _writer_refusal(error, label) from None
+    return {"edited": True, "label": label, "fields": fields}
+
+
 #: Surface order, which is the order ``server.py``'s binding loop registers them
 #: in and therefore the order they appear in ``SECTION_TOOLS["logins"]``.
-TOOLS = (list_logins, login)
+TOOLS = (list_logins, login, add_login, edit_login)

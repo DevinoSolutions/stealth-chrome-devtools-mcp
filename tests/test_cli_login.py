@@ -584,11 +584,17 @@ def test_status_and_lock_without_a_backend_are_news_not_errors(term):
 def test_an_edit_reloads_an_unlocked_backend_and_keeps_its_remaining_time(
     term, backend
 ):
+    """The passphrase path (`--ask-passphrase`: with an unlocked backend an edit needs
+    none, and the backend writes it and holds the new key itself)."""
     key = make_vault({"work": password_entry()})
     vault_store.unlock(key, 600)
     assert (
         term.run(
-            "edit", "work", "--password", hidden=[PASSPHRASE, "fresh-pw", "fresh-pw"]
+            "edit",
+            "work",
+            "--password",
+            "--ask-passphrase",
+            hidden=[PASSPHRASE, "fresh-pw", "fresh-pw"],
         )
         == 0
     )
@@ -729,9 +735,9 @@ def test_via_is_the_one_way_to_a_provider_login_and_asks_nothing_else(term):
 @pytest.mark.parametrize(
     ("argv", "named"),
     [
-        (["add"], "SITE (amazon.ca or https://...), --user"),
-        (["add", "w", "--site", "s"], "--user"),
-        (["add", "w", "--site", "s", "--login-url", URL], "--user"),
+        (["add"], "SITE (amazon.ca or https://...), --user, --password-stdin"),
+        (["add", "w", "--site", "s"], "--user, --password-stdin"),
+        (["add", "w", "--site", "s", "--login-url", URL], "--user, --password-stdin"),
         (["edit"], "LABEL"),
         (["remove"], "LABEL"),
     ],

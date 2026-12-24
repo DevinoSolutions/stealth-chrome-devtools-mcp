@@ -178,7 +178,10 @@ def test_a_derived_label_that_is_taken_is_refused_and_names_label(term):
     init(term)
     assert add(term, "amazon.ca", "--user", USER) == 0
     before = vault_store.VAULT_PATH.read_bytes()
-    assert add(term, "www.amazon.ca", "--user", USER, stdin=FakeStdin(tty=False)) == 1
+    piped = FakeStdin(PASSWORD + "\n", tty=False)
+    assert (
+        add(term, "www.amazon.ca", "--user", USER, "--password-stdin", stdin=piped) == 1
+    )
     assert "--label" in term.err
     assert "'amazon' already exists" in term.err
     assert "amazon.ca" in term.err  # whose it is
@@ -379,8 +382,8 @@ def test_a_taken_label_stops_before_the_username_is_asked(term):
     init(term)
     assert add(term, "amazon.ca", typed=["", USER]) == 0
     code = term.run(
-        "add", "amazon.ca", "--user", USER, hidden=[PASSPHRASE, PASSWORD, PASSWORD],
-        stdin=FakeStdin(tty=False),
+        "add", "amazon.ca", "--user", USER, "--password-stdin", hidden=[PASSPHRASE],
+        stdin=FakeStdin(PASSWORD + "\n", tty=False),
     )  # fmt: skip
     assert code == 1
     assert "--label" in term.err
@@ -457,7 +460,10 @@ def test_a_bare_add_asks_again_for_an_answer_that_cannot_be_stored(term):
 def test_a_bare_add_without_a_terminal_names_what_it_needs(term):
     init(term)
     assert term.run("add", stdin=FakeStdin(tty=False)) == 2
-    assert "error: missing SITE (amazon.ca or https://...), --user\n" in term.err
+    assert (
+        "error: missing SITE (amazon.ca or https://...), --user, --password-stdin\n"
+        in term.err
+    )
     assert term.order == []
 
 

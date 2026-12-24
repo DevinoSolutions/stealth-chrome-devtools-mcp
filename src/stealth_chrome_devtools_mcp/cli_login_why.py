@@ -34,9 +34,13 @@ def add_verbs(verb: Callable[[str, str], argparse.ArgumentParser]) -> None:
     why.add_argument("label", nargs="?", help="a login's label (default: any)")
 
 
+#: Audit outcomes that are a write to the vault, not a login attempt.
+WRITES = ("added", "edited")
+
+
 def last_attempt(label: str | None) -> dict[str, object] | None:
-    """The newest audit row of a login attempt (not an ``added`` line), for ``label``
-    when given; ``None`` when the log has none."""
+    """The newest audit row of a login attempt (not an ``added`` or ``edited`` line),
+    for ``label`` when given; ``None`` when the log has none."""
     from stealth_chrome_devtools_mcp.embedded import vault_store
 
     try:
@@ -48,7 +52,7 @@ def last_attempt(label: str | None) -> dict[str, object] | None:
             row = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(row, dict) or row.get("outcome") == "added":
+        if not isinstance(row, dict) or row.get("outcome") in WRITES:
             continue
         if label is None or row.get("label") == label:
             return row

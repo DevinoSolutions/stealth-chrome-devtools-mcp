@@ -37,8 +37,9 @@ until :func:`lock`.
 decrypted with the held key (no KDF, so cheap), so an edit by the CLI is seen by
 the next login without a second unlock. A key that no longer opens the file (the
 passphrase was changed) locks the vault. The backend writes the file through ONE
-function, :func:`_rewrite`, for exactly two changes: :func:`freeze` and
-:func:`add_entry` (a NEW password login, never an overwrite).
+function, :func:`_rewrite`, for exactly three changes: :func:`freeze`, :func:`add_entry`
+(a NEW password login, never an overwrite) and :func:`edit_entry` (what
+:mod:`vault_edit` says an edit changes; never a stored password's destination).
 
 The paths are module attributes read at call time, so a test points them at a
 temporary directory.
@@ -63,6 +64,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     backend_token,
     secret_registry,
     vault_crypto,
+    vault_edit,
     vault_mode,
     vault_site,
 )
@@ -82,8 +84,12 @@ LOOPBACK_HOST = "127.0.0.1"
 #: The most logins :func:`add_entry` lets the vault hold (a person with the passphrase
 #: has no such limit): a flood through the passphrase-less route is bounded.
 MAX_ENTRIES = 256
-#: The audit line's ``caller`` for a login added through the unlocked backend.
+#: The audit line's ``caller`` for a login added or edited through the unlocked backend
+#: by the CLI (``stealthy login add`` / ``edit``) and by the two tools.
 ADD_CALLER = "stealthy vault add (unlocked backend)"
+EDIT_CALLER = "stealthy login edit (unlocked backend)"
+TOOL_ADD_CALLER = "add_login tool"
+TOOL_EDIT_CALLER = "edit_login tool"
 
 _LABEL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _HOST_RE = vault_site.HOST_RE
@@ -105,6 +111,15 @@ class LabelTakenError(Exception):
 
 class VaultFullError(Exception):
     """:func:`add_entry` would pass :data:`MAX_ENTRIES`."""
+
+
+class LabelMissingError(Exception):
+    """:func:`edit_entry` was given a label the vault does not have."""
+
+
+class HostsWidenedError(Exception):
+    """:func:`edit_entry` would let a password the caller did not supply be typed on a
+    host its login did not allow."""
 
 
 class VaultLocked(Exception):  # noqa: N818  PERMANENT(the name the login tools and the plan share)
@@ -514,7 +529,27 @@ def freeze(label: str) -> None:
     _rewrite(mark, "the vault file kept changing; nothing was frozen")
 
 
-def add_entry(label: str, entry: Entry) -> int:
+def entry_site_problem(entry: Entry) -> str | None:
+    """Why the entry's site cannot hold what it says (a sign-in page on another site, a
+    recorded host of another site), else ``None``. Judged for every login the backend
+    adds without the passphrase, so a login cannot be created that sends a password
+    somewhere its site does not own."""
+    site = str(entry["site"]).removeprefix("www.")
+    if host := login_url_host(entry.get("login_url")):
+        if vault_site.site_problem(entry["site"]) or not vault_site.host_in_site(
+            host, site
+        ):
+            return "the site must be the sign-in page's host, or a parent of it you own"
+    else:
+        named = entry.get("hosts")
+        if isinstance(named, list) and not all(
+            vault_site.host_in_site(str(h), site) for h in named
+        ):
+            return "a login that names only its site records only hosts of that site"
+    return None
+
+
+def add_entry(label: str, entry: Entry, caller: str = ADD_CALLER) -> int:
     """Add a NEW password login under the held key, through :func:`_rewrite`; returns
     how many logins the vault holds. **Add only**: a label that is there raises
     :class:`LabelTakenError` and the file is not touched, so no login can be replaced,
@@ -529,6 +564,8 @@ def add_entry(label: str, entry: Entry) -> int:
     validate({label: entry})
     if entry.get("kind") != "password":
         raise ValueError("only a password login is added this way")
+    if why := entry_site_problem(entry):
+        raise ValueError(why)
     count = 0
 
     def append(entries: dict[str, Entry]) -> None:
@@ -542,8 +579,73 @@ def add_entry(label: str, entry: Entry) -> int:
 
     _rewrite(append, "the vault file kept changing; nothing was added")
     where = f"site {entry['site']}; hosts {', '.join(vault_site.hosts_of(entry))}"
-    audit(label, "-", ADD_CALLER, "added", facts={"detail": where})
+    audit(label, "-", caller, "added", facts={"detail": where})
     return count
+
+
+def _typing_hosts(entry: Entry) -> set[str]:
+    """Where *entry*'s password may be typed (none for a login with no password, and for
+    one whose site cannot say: a hand-edited file)."""
+    if entry.get("kind") != "password":
+        return set()
+    try:
+        return set(vault_site.hosts_of(entry))
+    except (vault_site.SiteError, KeyError, TypeError):
+        return set()
+
+
+def edit_entry(
+    label: str, changes: dict[str, object], caller: str = EDIT_CALLER
+) -> list[str]:
+    """Change an EXISTING login under the held key, through :func:`_rewrite`; returns
+    the names of the fields that were changed. What an edit means is
+    :mod:`vault_edit`'s; what the backend takes without the passphrase is
+    :data:`vault_edit.BACKEND_FIELDS`.
+
+    **It never moves a password somewhere new on the caller's say-so.** A change that
+    would let the login's STORED password be typed on a host it did not allow before
+    (a sign-in page or ``hosts`` on another host) is refused with
+    :class:`HostsWidenedError` unless the same change replaces the password: then the
+    caller supplied the secret and nothing stored goes anywhere. Narrowing, or choosing
+    among the hosts already allowed, is taken. Raises :class:`LabelMissingError`,
+    :class:`VaultLocked`, :class:`vault_mode.CallerError` (this backend ran caller
+    Python), ``ValueError`` (:class:`vault_edit.EditError`, or the result is not a valid
+    vault by :func:`validate`) or :class:`vault_crypto.VaultError`. Audited with the
+    label, who it came through and the NAMES of the fields, never a value."""
+    taint = vault_mode.ran()
+    if taint is not None:
+        raise vault_mode.CallerError(vault_mode.TAINTED.format(tool=taint))
+    given = {
+        field: value
+        for field, value in changes.items()
+        if value is not None and not (field == vault_edit.UNFREEZE and value is False)
+    }
+    outside = sorted(set(given) - vault_edit.BACKEND_FIELDS)
+    if outside or not given:
+        raise vault_edit.EditError(
+            f"{', '.join(outside)}: not something this changes without the passphrase"
+            if outside
+            else "nothing to change"
+        )
+
+    def alter(entries: dict[str, Entry]) -> None:
+        if label not in entries:
+            raise LabelMissingError(label)
+        target = entries[label]
+        before = _typing_hosts(target)
+        vault_edit.apply_changes(target, given)
+        validate(entries)
+        if "password" not in given and _typing_hosts(target) - before:
+            raise HostsWidenedError(label)
+        if why := entry_site_problem(target):
+            raise ValueError(why)
+
+    _rewrite(alter, "the vault file kept changing; nothing was edited")
+    fields = sorted(given)
+    audit(
+        label, "-", caller, "edited", facts={"detail": f"fields: {', '.join(fields)}"}
+    )
+    return fields
 
 
 def _audit_facts(facts: dict[str, str] | None) -> dict[str, str]:

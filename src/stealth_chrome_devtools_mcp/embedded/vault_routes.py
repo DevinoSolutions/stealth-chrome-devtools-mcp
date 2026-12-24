@@ -1,5 +1,5 @@
 """The login vault's HTTP routes (T-19366): unlock, lock, status, caller-python,
-(T-22231) add and (T-23723) discover.
+(T-22231) add, (T-23723) discover and edit and list.
 
 Custom routes of the backend's own app, NOT MCP tools: a model cannot call a
 route. They sit behind the backend's bearer-token middleware like every other
@@ -29,6 +29,22 @@ holds the passphrase.
   ``{"added": true, "entries": n}`` or ``409`` ``{"error", "reason"}`` with a reason of
   ``locked``, ``tainted``, ``exists``, ``full`` or ``changed``, ``400`` for a request it
   will not take. The reply holds no entry content and no error text echoes the body.
+* ``POST /_stealth/vault/edit`` body ``{"label", "changes"}``: change an EXISTING
+  login in the backend that holds the unlocked vault, so a person or an agent with no
+  terminal can set one up (``stealthy login edit``, the ``edit_login`` tool).
+  ``changes`` holds only what :data:`vault_edit.BACKEND_FIELDS` names (``password``,
+  ``username``, ``login_url``, ``home_url``, ``hosts``, ``via``, ``allow_consent`` and
+  ``unfreeze``); never ``site`` or ``show_username``, and a change that would let the
+  login's STORED password be typed on a host it did not allow before is refused unless
+  the same change replaces the password (``vault_store.edit_entry`` is the one write
+  and the one judge). Answers ``{"edited": true, "fields": [names]}`` or ``409``
+  ``{"error", "reason"}`` with a reason of ``locked``, ``tainted``, ``missing``,
+  ``widens``, ``invalid`` or ``changed``, ``400`` for a request it will not take. The
+  error names fields and rules, never a value, and the new password is registered with
+  ``secret_registry`` before anything is judged.
+* ``GET /_stealth/vault/list``: ``{"logins": [...]}``, exactly what the ``list_logins``
+  tool shows a model (``vault_store.public_entries``: no password, no username unless
+  its owner chose to show it), or ``409`` ``{"error", "reason": "locked"}``.
 * ``POST /_stealth/vault/discover`` body ``{"instance_id", "site"}``: walk the
   browser ``instance_id`` (one the CLI spawned) from ``https://site/`` to the site's
   sign-in form and answer which hosts of the site the sign-in used, for the person
@@ -43,8 +59,9 @@ holds the passphrase.
   backend the registry knows before it creates a vault, and again before an
   unlock (``vault_mode``): the answer names a tool, never what its code was.
 
-**No route returns an entry, a username, a password or a key**, and no error text
-echoes what was posted.
+**No route returns an entry, a password or a key**, and no error text echoes what was
+posted. (``list`` returns what ``list_logins`` already shows a model: labels, kinds and
+sites, and a username only for a login whose owner set ``show_username``.)
 """
 
 from __future__ import annotations
@@ -59,6 +76,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_trace,
     secret_registry,
     vault_crypto,
+    vault_edit,
     vault_mode,
     vault_site,
     vault_store,
@@ -75,6 +93,8 @@ STATUS_PATH = "/_stealth/vault/status"
 CALLER_PYTHON_PATH = "/_stealth/vault/caller-python"
 TRACE_PATH = "/_stealth/vault/trace"
 ADD_PATH = "/_stealth/vault/add"
+EDIT_PATH = "/_stealth/vault/edit"
+LIST_PATH = "/_stealth/vault/list"
 DISCOVER_PATH = "/_stealth/vault/discover"
 
 #: The fields of a plain password login the CLI builds: nothing else is accepted.
@@ -154,27 +174,9 @@ def _parse_add(body: object) -> tuple[str, dict[str, object]] | str:
         vault_store.validate({label: new})
     except ValueError:
         return "the entry is not valid"
-    if why := _site_problem(new):
+    if why := vault_store.entry_site_problem(new):
         return why
     return label, new
-
-
-def _site_problem(entry: dict[str, object]) -> str | None:
-    """Why the entry's site cannot hold what it says (a sign-in page on another site,
-    a recorded host of another site), else ``None``."""
-    site = str(entry["site"]).removeprefix("www.")
-    if host := vault_store.login_url_host(entry.get("login_url")):
-        if vault_site.site_problem(entry["site"]) or not vault_site.host_in_site(
-            host, site
-        ):
-            return "the site must be the sign-in page's host, or a parent of it you own"
-    else:
-        named = entry.get("hosts")
-        if isinstance(named, list) and not all(
-            vault_site.host_in_site(str(h), site) for h in named
-        ):
-            return "a login that names only its site records only hosts of that site"
-    return None
 
 
 def _add_refusal(refusal: Exception) -> tuple[str, str]:
@@ -217,6 +219,89 @@ async def _add(request: Request) -> Response:
         return JSONResponse({"error": why, "reason": reason}, status_code=409)
     secret_registry.register(str(entry["password"]))  # only a login that was kept
     return JSONResponse({"added": True, "entries": count})
+
+
+def _parse_edit(body: object) -> tuple[str, dict[str, object]] | str:
+    """``(label, changes)`` of an edit, or the sentence saying why not. Never echoes
+    what was sent."""
+    if not isinstance(body, dict) or set(body) != {"label", "changes"}:
+        return "the body must be an object with exactly a 'label' and 'changes'"
+    label, changes = body["label"], body["changes"]
+    if not isinstance(label, str) or not isinstance(changes, dict) or not changes:
+        return "'label' must be a string and 'changes' a non-empty object"
+    if not set(changes) <= vault_edit.BACKEND_FIELDS:
+        return "that is not something an edit changes without the passphrase"
+    flags = {"allow_consent", vault_edit.UNFREEZE}
+    for field, value in changes.items():
+        if field == "hosts":
+            fits = isinstance(value, list) and all(isinstance(h, str) for h in value)
+        elif field in flags:
+            fits = isinstance(value, bool)
+        else:
+            fits = isinstance(value, str)
+        if not fits:
+            return "a change has a value of the wrong type"
+    return label, changes
+
+
+def _edit_refusal(refusal: Exception) -> tuple[str, str]:
+    """``(reason, sentence)`` for why the vault took no edit; echoes nothing sent."""
+    if isinstance(refusal, vault_mode.CallerError):
+        return "tainted", str(refusal)
+    if isinstance(refusal, vault_store.VaultLocked):
+        return "locked", "the vault is locked in this backend"
+    if isinstance(refusal, vault_store.LabelMissingError):
+        return "missing", "there is no login with that label"
+    if isinstance(refusal, vault_store.HostsWidenedError):
+        return (
+            "widens",
+            "that would let the stored password be typed on a host the login does "
+            "not allow now; a person with the passphrase makes that change (or "
+            "replace the password in the same edit)",
+        )
+    if isinstance(refusal, ValueError):
+        return "invalid", secret_registry.redact(str(refusal))
+    return "changed", "the vault file kept changing"
+
+
+async def _edit(request: Request) -> Response:
+    raw = await request.body()
+    if len(raw) > _MAX_BODY_BYTES:
+        return _bad_request("the request is too large")
+    try:
+        parsed = _parse_edit(await request.json())
+    except ValueError:
+        return _bad_request("the body must be JSON")
+    if isinstance(parsed, str):
+        return _bad_request(parsed)
+    label, changes = parsed
+    password = changes.get("password")
+    if isinstance(password, str):  # before anything is judged or can be logged
+        secret_registry.register(password)
+    try:
+        fields = vault_store.edit_entry(label, changes)
+    except (
+        vault_mode.CallerError,
+        vault_store.VaultLocked,
+        vault_store.LabelMissingError,
+        vault_store.HostsWidenedError,
+        vault_crypto.VaultError,
+        ValueError,
+    ) as refusal:
+        reason, why = _edit_refusal(refusal)
+        return JSONResponse({"error": why, "reason": reason}, status_code=409)
+    return JSONResponse({"edited": True, "fields": fields})
+
+
+async def _list(_request: Request) -> Response:
+    try:
+        logins = vault_store.public_entries()
+    except vault_store.VaultLocked:
+        return JSONResponse(
+            {"error": "the vault is locked in this backend", "reason": "locked"},
+            status_code=409,
+        )
+    return JSONResponse({"logins": logins})
 
 
 def _parse_discover(body: object) -> tuple[str, str] | str:
@@ -285,6 +370,8 @@ def install(server: FastMCP) -> None:
         _caller_python
     )
     server.custom_route(ADD_PATH, methods=["POST"], include_in_schema=False)(_add)
+    server.custom_route(EDIT_PATH, methods=["POST"], include_in_schema=False)(_edit)
+    server.custom_route(LIST_PATH, methods=["GET"], include_in_schema=False)(_list)
     server.custom_route(DISCOVER_PATH, methods=["POST"], include_in_schema=False)(
         _discover
     )

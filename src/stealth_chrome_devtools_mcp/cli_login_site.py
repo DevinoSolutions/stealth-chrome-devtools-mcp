@@ -21,14 +21,19 @@ entry with the site and ``www.`` and says so, with the commands that record more
 about a sign-in page or about another login: ``--login-url`` gives the page and
 ``--via`` is the ONE way to a login that signs in through another.
 
-**No passphrase while the vault is unlocked.** At a terminal, when a backend of THIS
-release says a vault exists and holds the key, a NEW login (never ``--via``, never with
-``--ask-passphrase``) is sent to that backend, which writes it (``vault_store``'s
-``add_entry``, add only), and the passphrase is not asked: the username and the
-password are, and a dim line says so first. A backend that is locked, expired, of
-another release, or that declines for any reason leaves the passphrase prompt as it
-always was, and nothing was written. A taken label is the backend's answer, not a read
-of the file here.
+**No passphrase while the vault is unlocked, and no terminal needed.** When a
+backend of THIS release says a vault exists and holds the key, a NEW login (never
+``--via``, never with ``--ask-passphrase``) is sent to that backend, which writes it
+(``vault_store``'s ``add_entry``, add only), and the passphrase is not asked: the
+username and the password are (at a terminal), and a dim line says so first. Without a
+terminal NOTHING is asked: ``--user`` and ``--password-stdin`` are required and a
+missing one is refused by name; the walk to the site's sign-in form is skipped (it needs
+a person to see it; the entry keeps the site and ``www.`` and ``login pin`` records
+more); a label that is taken is refused. With no unlocked backend and no terminal the
+command refuses at once, saying a person must run ``stealthy login unlock``. A backend
+that is locked, expired, of another release, or that declines for any reason leaves the
+passphrase prompt as it always was, and nothing was written. A taken label is the
+backend's answer, not a read of the file here.
 
 Its own module because ``cli_login`` is at its line cap, on ``cli_login_device``'s
 precedent: ``cli_login`` keeps the parser, the prompts and the vault's file, and this
@@ -38,7 +43,6 @@ file the whole of ``add``. Module scope imports only the standard library.
 from __future__ import annotations
 
 import sys
-import urllib.parse
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -139,27 +143,6 @@ def add_flags(parser: argparse.ArgumentParser) -> None:
     cli_login_method.add_flag(parser)
 
 
-def refuse_stray_edit_flags(args: argparse.Namespace, provider: bool) -> None:
-    """``login edit`` takes the flags of its login's kind and refuses the others."""
-    from stealth_chrome_devtools_mcp.cli_login import _RefusedError
-
-    only_password = {
-        "--login-url": args.login_url,
-        "--home-url": args.home_url,
-        "--host": args.host,
-        "--user": args.user,
-        "--show-username": args.show_username,
-        "--password": args.password or None,
-        "--password-stdin": args.password_stdin or None,
-    }
-    only_provider = {"--via": args.via, "--allow-consent": args.allow_consent}
-    wrong = only_provider if not provider else only_password
-    stray = [flag for flag, given in wrong.items() if given is not None]
-    if stray:
-        kind = "provider" if provider else "password"
-        raise _RefusedError(f"{', '.join(stray)} do not apply to a {kind} login", 2)
-
-
 def hosts_shown(entry: dict[str, object]) -> list[str]:
     """The hosts a password login may be typed on, for ``login list``: none when its
     site cannot bound a password (a vault edited by hand)."""
@@ -176,46 +159,6 @@ def gate_line(entry: dict[str, object]) -> str:
     from stealth_chrome_devtools_mcp.embedded import vault_site
 
     return vault_site.gate_text(str(entry["site"]), hosts_shown(entry))
-
-
-def apply_hosts(
-    args: argparse.Namespace, entry: dict[str, object], old_site: object
-) -> None:
-    """``--host``, ``--login-url`` and ``--site`` on ``login edit``, for a login that
-    names only its site (``old_site``: its site before the edit, ``None`` for any other
-    login, which keeps the exact-host rule it always had).
-
-    A page (``--login-url``) makes it a login with a sign-in page, typed on that page's
-    host unless ``--host`` names them. ``--host`` REPLACES what was recorded, and the
-    site and ``www.`` are always allowed as well. A new ``--site`` forgets what was
-    recorded for the old one."""
-    from stealth_chrome_devtools_mcp.embedded import vault_site
-
-    if old_site is None:
-        return
-    if args.login_url:
-        if not args.host:
-            entry["hosts"] = [urllib.parse.urlsplit(args.login_url).hostname]
-        return
-    if args.host or (args.site and args.site != old_site):
-        named = [h.lower() for h in args.host or ()]
-        site = str(entry["site"])
-        entry["hosts"] = list(dict.fromkeys([*vault_site.default_hosts(site), *named]))
-
-
-def apply_home_url(args: argparse.Namespace, entry: dict[str, object]) -> None:
-    """``--home-url`` on ``login edit``: set the page, or clear it with ``""``. Judged
-    against the login's site before anything is written."""
-    from stealth_chrome_devtools_mcp.cli_login import _RefusedError, _store
-
-    if args.home_url is None:
-        return
-    if why := _store().home_url_problem(entry.get("site"), args.home_url):
-        raise _RefusedError(f"{why}; nothing was changed", code=2)
-    if args.home_url:
-        entry["home_url"] = args.home_url
-    else:
-        entry.pop("home_url", None)
 
 
 def _check_add(args: argparse.Namespace) -> None:
@@ -251,7 +194,9 @@ def _ask_first_word(args: argparse.Namespace) -> None:
     if args.label or args.named_label or args.site or args.login_url or args.via:
         return
     if not sys.stdin.isatty():
-        need = ["SITE (amazon.ca or https://...)"] + ([] if args.user else ["--user"])
+        need = ["SITE (amazon.ca or https://...)"]
+        need += [] if args.user else ["--user"]
+        need += [] if args.password_stdin else ["--password-stdin"]
         raise _missing(need)
     args.label = _ask(
         "target", "SITE", "site or sign-in page (amazon.ca or https://...)"
@@ -266,7 +211,12 @@ def _ask_add(args: argparse.Namespace) -> None:
     from stealth_chrome_devtools_mcp.cli_login import _fill, _RefusedError, _store
 
     _check_add(args)  # what the flags alone decide, before any question
-    _fill(args, ADD_QUESTIONS, also=[] if args.via or args.user else ["--user"])
+    no_input = [] if args.via else ["--password-stdin"] * (not args.password_stdin)
+    _fill(
+        args,
+        ADD_QUESTIONS,
+        also=([] if args.via or args.user else ["--user"]) + no_input,
+    )
     if args.via:  # what the file cannot change: a label, and not this login's own
         why = _store().problem("label", args.via)
         if why or args.via == args.label:
@@ -343,7 +293,7 @@ def _free_label(
 
 def _entry(args: argparse.Namespace) -> dict[str, object]:
     from stealth_chrome_devtools_mcp.cli_login import _password
-    from stealth_chrome_devtools_mcp.embedded import vault_site
+    from stealth_chrome_devtools_mcp.embedded import vault_edit
 
     if args.via:
         return {
@@ -352,34 +302,26 @@ def _entry(args: argparse.Namespace) -> dict[str, object]:
             "via": args.via,
             "allow_consent": args.allow_consent,
         }
-    entry: dict[str, object] = {"kind": "password", "site": args.site}
-    if args.login_url:
-        host = urllib.parse.urlsplit(args.login_url).hostname
-        entry["login_url"] = args.login_url
-        entry["hosts"] = [h.lower() for h in args.host] or ([host] if host else [])
-    else:  # the hosts a walk saw its sign-in use, else the two it is always typed on
-        entry["hosts"] = args.recorded or vault_site.default_hosts(args.site)
-    if args.home_url:
-        entry["home_url"] = args.home_url
-    entry.update(
-        {
-            "username": args.user,
-            "password": _password(args),
-            "show_username": args.show_username,
-            "frozen": None,
-        }
+    return vault_edit.new_password_entry(
+        args.site,
+        args.user,
+        _password(args),
+        login_url=args.login_url,
+        hosts=args.host or args.recorded,
+        home_url=args.home_url,
+        show_username=args.show_username,
     )
-    return entry
 
 
 def _unlocked_backend(args: argparse.Namespace) -> dict[str, object] | None:
     """The backend that may take this add without the passphrase, or ``None``: only a
-    person at a terminal, only a new login of its own (not ``--via``), never when
-    ``--ask-passphrase`` says otherwise, and only for a vault file that is here."""
+    new login of its own (not ``--via``), never when ``--ask-passphrase`` says
+    otherwise, and only for a vault file that is here. A terminal is not needed: an
+    agent that has no terminal is the case this exists for."""
     from stealth_chrome_devtools_mcp import cli_login_fleet
     from stealth_chrome_devtools_mcp.embedded import vault_mode
 
-    if getattr(args, "ask_passphrase", False) or args.via or not sys.stdin.isatty():
+    if getattr(args, "ask_passphrase", False) or args.via:
         return None
     if not vault_mode.vault_exists():
         return None
@@ -444,7 +386,7 @@ def _look(args: argparse.Namespace, backend: dict[str, object]) -> None:
     keeps the site and ``www.`` and the person is told how to record more."""
     from stealth_chrome_devtools_mcp import cli_login_pin, cli_style
 
-    if not args.site_only:
+    if not args.site_only or not sys.stdin.isatty():  # a walk needs a person to see it
         return
     print(
         cli_style.dim(

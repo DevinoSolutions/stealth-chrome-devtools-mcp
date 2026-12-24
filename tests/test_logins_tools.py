@@ -176,7 +176,12 @@ async def test_no_secret_is_in_any_error_these_tools_raise(server_mod):
     assert secret_registry.redact(PASSWORD) != PASSWORD
 
 
-def test_the_logins_section_is_registered_with_both_tools():
+def test_the_logins_section_is_registered_with_its_four_tools():
     from stealth_chrome_devtools_mcp.embedded import server
 
-    assert server.SECTION_TOOLS["logins"] == ["list_logins", "login"]
+    assert server.SECTION_TOOLS["logins"] == [
+        "list_logins",
+        "login",
+        "add_login",
+        "edit_login",
+    ]

@@ -2,10 +2,14 @@
 
 ``cli_login._hidden`` (the passphrase, its confirmation, a site password) is the only
 caller. At a terminal each character shows as ``*`` and Backspace takes one back; the
-characters themselves are never written anywhere. Without a terminal it is
-``getpass.getpass`` exactly as it always was. Enter ends; Ctrl+C raises
-``KeyboardInterrupt`` and Ctrl+D (or end of input) raises ``EOFError``, as ``getpass``
-does. Pasted text is one ``*`` per character. A key that arrives in two parts (a Windows
+characters themselves are never written anywhere. **Without a terminal it REFUSES**
+(:class:`NoTerminalError`) and reads nothing: the standard library's hidden prompt
+reads the CONSOLE on Windows and the controlling terminal on POSIX, never the pipe the
+command was given, so it blocked forever with no output (an agent running
+``stealthy login add`` hung). A secret that has no terminal to be typed at is given on
+stdin by the flag that says so (``--password-stdin``), never asked for. Enter ends;
+Ctrl+C raises ``KeyboardInterrupt`` and Ctrl+D (or end of input) raises ``EOFError``.
+Pasted text is one ``*`` per character. A key that arrives in two parts (a Windows
 arrow key is ``\\x00`` or ``\\xe0`` and a code; a POSIX one is an escape sequence) is
 dropped whole and never becomes part of the secret.
 
@@ -27,7 +31,6 @@ from __future__ import annotations
 import collections
 import contextlib
 import functools
-import getpass
 import sys
 from typing import TYPE_CHECKING
 
@@ -48,6 +51,10 @@ _CTRL_C = "\x03"
 _CTRL_D = "\x04"
 _ESC = "\x1b"
 _ESC_WAIT_S = 0.05
+
+
+class NoTerminalError(RuntimeError):
+    """A secret was asked for and stdin is not a terminal, so nobody could type it."""
 
 
 def _always() -> bool:
@@ -313,10 +320,10 @@ def _stderr_write(text: str) -> None:
 
 
 def read_secret(prompt: str) -> str:
-    """The secret typed at *prompt*, shown as ``*``; ``getpass`` when stdin is not a
-    terminal."""
+    """The secret typed at *prompt*, shown as ``*``. Raises :class:`NoTerminalError`,
+    before anything is written or read, when stdin is not a terminal."""
     if not sys.stdin.isatty():
-        return getpass.getpass(prompt)
+        raise NoTerminalError(prompt)
     if sys.platform == "win32":
         return _read_windows(prompt)
     return _read_posix(prompt, _stderr_write)
