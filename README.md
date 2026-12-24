@@ -505,11 +505,11 @@ spawn_browser(headless=True, browser_args=["--enable-automation"])
 | `enable_captcha_auto_click` / `disable_captcha_auto_click` | Set the interval of, or switch off (and back on), the automatic clicking of Turnstile, reCAPTCHA v2 and hCaptcha checkboxes, which is on for every browser from the start |
 | `get_captcha_status` | Whether the auto-clicker is on, and every click it made |
 
-**102 tools** across 14 sections — the count is derived from the live tool registry,
+**103 tools** across 14 sections — the count is derived from the live tool registry,
 never hand-maintained. [See the full navigation map →](NAVMAP.md).
 
 That is what the server **serves**, which is not the same as what the release
-gate **proves**. At the release SHA in the evidence ledger, 3 of those 102 are
+gate **proves**. At the release SHA in the evidence ledger, 3 of those 103 are
 release-qualified: asserted end-to-end over the real stdio transport a client
 actually speaks. The rest are driven against real Chrome by the E2E suite but
 through an in-process seam, so they are `served-unqualified` at the wire — tested,

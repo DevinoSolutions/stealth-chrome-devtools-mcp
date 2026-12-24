@@ -41,17 +41,23 @@ from typing import Any
 from nodriver import Tab
 from nodriver.core.connection import ProtocolException
 
+from stealth_chrome_devtools_mcp.embedded import (
+    secret_typing,
+    vault_store,
+)
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as rt
 from stealth_chrome_devtools_mcp.embedded.path_confinement import (
     discard_precreated,
     precreate_private_off_loop,
     refuse_secret_path,
+    screenshot_dir,
 )
 from stealth_chrome_devtools_mcp.embedded.tool_errors import (
     CallerError,
     ToolError,
     _require_tab,
 )
+from stealth_chrome_devtools_mcp.embedded.tool_sections.logins import LOCKED
 
 SECTION = "element-interaction"
 
@@ -117,15 +123,20 @@ async def click_element(
     selector: str,
     text_match: str | None = None,
     timeout: int = 10000,
+    frame: str | None = None,
 ) -> dict[str, Any]:
     """
     Click an element, and report where the click actually went.
 
     Args:
         instance_id (str): Browser instance ID.
-        selector (str): CSS selector or XPath.
-        text_match (Optional[str]): Click element with matching text.
+        selector (str): CSS selector or XPath. One the page itself does not match is
+            searched in its frames (same-origin, cross-origin and nested ones); the
+            answer then carries "frame_url". A selector that matches in more than one
+            frame is refused, naming them: pass frame to pick one.
+        text_match (Optional[str]): Click element with matching text (in the page itself, never in a frame).
         timeout (int): Timeout in ms (default 10000, max 60000). Clicks rarely need more than 5s — only increase for dynamically loaded elements. Values above 60000 are capped.
+        frame (Optional[str]): A part of the URL of the frame to click in (query included), for a selector that matches in several frames.
 
     Returns:
         Dict[str, Any]: {"selector", "dispatch", "point", "size", "target", "hit",
@@ -141,7 +152,7 @@ async def click_element(
     timeout = rt._clamp_timeout(timeout, default=10_000)
     tab = await _require_tab(rt.browser_manager, instance_id)
     return await rt._with_cdp_timeout(
-        rt.dom_handler.click_element(tab, selector, text_match, timeout),
+        rt.dom_handler.click_element(tab, selector, text_match, timeout, frame),
         instance_id=instance_id,
     )
 
@@ -217,35 +228,117 @@ async def type_text(
     delay_ms: int = 50,
     parse_newlines: bool = False,
     shift_enter: bool = False,
-) -> bool:
+    frame: str | None = None,
+) -> bool | dict[str, Any]:
     """
     Type text into an input field.
 
     Args:
         instance_id (str): Browser instance ID.
-        selector (str): CSS selector or XPath.
+        selector (str): CSS selector or XPath. One the page itself does not match is
+            searched in its frames (same-origin, cross-origin and nested ones), so a
+            sign-in form in an iframe is typed into like any other. A selector that
+            matches in more than one frame is refused, naming them: pass frame.
         text (str): Text to type.
         clear_first (bool): Clear field before typing.
         delay_ms (int): Delay between keystrokes in milliseconds.
         parse_newlines (bool): If True, parse \n as Enter key presses.
         shift_enter (bool): If True, use Shift+Enter instead of Enter (for chat apps).
+        frame (Optional[str]): A part of the URL of the frame the field is in (query included), for a selector that matches in several frames.
 
     Returns:
-        bool: True — the characters were typed AND the field's own read-back
-            showed them land. Raises if the element's text did not move (a
-            readonly/range/color control, a non-editable element, or a script
-            that cancels the input).
+        bool | Dict[str, Any]: True — the characters were typed AND the field's own
+            read-back showed them land. For a field in a frame,
+            {"typed": True, "frame_url": ...} (the frame's URL without its query).
+            Raises if the element's text did not move (a readonly/range/color control,
+            a non-editable element, or a script that cancels the input).
     """
     if isinstance(delay_ms, str):
         delay_ms = int(delay_ms)
     tab = await _require_tab(rt.browser_manager, instance_id)
     return await rt._with_cdp_timeout(
         rt.dom_handler.type_text(
-            tab, selector, text, clear_first, delay_ms, parse_newlines, shift_enter
+            tab,
+            selector,
+            text,
+            clear_first,
+            delay_ms,
+            parse_newlines,
+            shift_enter,
+            frame=frame,
         ),
         timeout=60,
         instance_id=instance_id,
     )
+
+
+async def type_secret(
+    instance_id: str,
+    selector: str,
+    source: str,
+    clear_first: bool = True,
+    delay_ms: int = 50,
+    frame: str | None = None,
+) -> dict[str, Any]:
+    """
+    Type a secret you cannot see into an input field.
+
+    The backend reads the secret from `source` and types it exactly as type_text
+    types text (the field is focused and checked to hold the focus, and what it holds
+    is read back), so a password never passes through you: it is not in the answer,
+    an error, the backend log, the debug view or a network record. The one thing
+    that still tells a length is how long the call takes.
+
+    Args:
+        instance_id (str): Browser instance ID.
+        selector (str): CSS selector or XPath of the field. Searched in the page's frames
+            as type_text does; the login's host check then reads the frame's own URL.
+        source (str): Where the secret is. "vault:LABEL" is that stored login's
+            password (list_logins shows the labels): only while the vault is unlocked,
+            only into a page that login allows (the check login makes: the field's
+            frame, the page around it and where its form sends must be on the login's
+            hosts), and not for a login that is frozen. Any other value is the path of a
+            local file whose first line is the secret. The vault, its audit log, the
+            backend token, browser profiles and other credential stores are refused as
+            files. A file has no hosts to check: where it is typed is your decision.
+        clear_first (bool): Clear field before typing.
+        delay_ms (int): Delay between keystrokes in milliseconds.
+        frame (Optional[str]): A part of the URL of the frame the field is in, as for type_text.
+
+    Returns:
+        Dict[str, Any]: {"typed": True} (plus "frame_url" for a field in a frame) when the characters were typed AND the field's
+            own read-back showed them land; never the value or its length. Raises when
+            nothing was typed, or the field did not take it.
+    """
+    if isinstance(delay_ms, str):
+        delay_ms = int(delay_ms)
+    tab = await _require_tab(rt.browser_manager, instance_id)
+    try:
+        return await rt._with_cdp_timeout(
+            secret_typing.type_secret(
+                tab,
+                selector,
+                source,
+                type_text=rt.dom_handler.type_text,
+                clear_first=clear_first,
+                delay_ms=delay_ms,
+                frame=frame,
+            ),
+            timeout=60,
+            instance_id=instance_id,
+        )
+    except vault_store.VaultLocked:
+        raise ToolError(LOCKED) from None
+    except ToolError:
+        raise
+    except Exception as error:
+        # Its class only reaches the caller: the text of an unknown failure could
+        # carry the secret. The detail goes to the log, where the registry masks it.
+        rt.debug_logger.log_error("element-interaction", "type_secret", error)
+        raise ToolError(
+            f"type_secret failed unexpectedly ({type(error).__name__}); "
+            "the backend log has the detail"
+        ) from None
 
 
 async def paste_text(
@@ -548,7 +641,7 @@ async def take_screenshot(
         instance_id (str): Browser instance ID.
         full_page (bool): Capture full page (not just viewport).
         format (str): Image format ('png' or 'jpeg').
-        file_path (Optional[str]): Optional file path to save screenshot to. Created owner-only (0600). Refused: a credential store, browser profile or this server's state; a folder code is loaded or started from (site-packages, the Python and virtual-environment trees, this package, startup and shell-profile folders); and a file name code runs by (.py, .pth, .bat, .ps1, .sh, .exe ...).
+        file_path (Optional[str]): Optional file path to save screenshot to. Created owner-only (0600). Refused: a credential store, browser profile or this server's state (except ~/.stealth-mcp/shots, the folder for screenshots, and only that one); a folder code is loaded or started from (site-packages, the Python and virtual-environment trees, this package, startup and shell-profile folders); and a file name code runs by (.py, .pth, .bat, .ps1, .sh, .exe ...).
         overwrite (bool): Replace `file_path` if it already exists (default: False,
             an existing file is refused).
 
@@ -573,7 +666,10 @@ async def take_screenshot(
 
     if file_path:
         save_path, created = await precreate_private_off_loop(
-            file_path, tool="take_screenshot", overwrite=overwrite
+            file_path,
+            tool="take_screenshot",
+            overwrite=overwrite,
+            allow_under=screenshot_dir(),
         )
         try:
             await _capture(
@@ -654,6 +750,7 @@ TOOLS = (
     click_element,
     upload_file,
     type_text,
+    type_secret,
     paste_text,
     select_option,
     get_element_state,

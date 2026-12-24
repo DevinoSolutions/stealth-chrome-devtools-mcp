@@ -153,6 +153,7 @@ from nodriver.core.connection import ProtocolException
 from stealth_chrome_devtools_mcp.embedded import (
     click_target,
     element_lineage,
+    frame_scope,
     page_natives,
 )
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
@@ -576,10 +577,24 @@ async def _wait_for(
     one is returned when the deadline passes, so a genuine zero-match still
     surfaces as the empty answer callers already expect rather than a raise.
     """
+    return await poll(lambda: _resolve_with_recovery(tab, what, query), timeout)
+
+
+async def poll(
+    probe: Callable[[], Awaitable[_T]],
+    timeout: float | None,  # noqa: ASYNC109  plan_M4ph1
+) -> _T:
+    """THE wait loop: ``probe`` until it answers something, or the deadline passes.
+
+    :func:`_wait_for`'s body, public for a caller whose one probe spans more than a
+    tab's own document (``frame_reach``: the page, then its frames) and so cannot be
+    a single locked query. The deadline, the first-try-then-sleep order and the
+    "last falsy answer comes back" rule are the same, because it is the same loop.
+    """
     budget = _DEFAULT_WAIT_SECONDS if timeout is None else timeout
     deadline = _now() + budget
     while True:
-        found = await _resolve_with_recovery(tab, what, query)
+        found = await probe()
         if found:
             return found
         if _now() >= deadline:
@@ -625,6 +640,8 @@ async def _xpath_matches(tab: Tab, expression: str) -> list[Element]:
     should have to defend against a ``None`` inside a match list, so the
     placeholders nodriver leaves for nodes it could not build are dropped here.
     """
+    if (frame := frame_scope.current(tab)) is not None:
+        return await frame_scope.xpath(tab, expression, frame)
     try:
         matches = await tab.find_elements_by_text(expression)
     except ProtocolException as exc:
@@ -843,6 +860,8 @@ async def resolve_element(
 
         async def _do() -> Element | None:
             try:
+                if (frame := frame_scope.current(tab)) is not None:
+                    return await frame_scope.query_selector(tab, selector, frame)
                 return await tab.query_selector(selector)
             except ProtocolException as exc:
                 await _reject_invalid_selector(tab, selector, exc)
@@ -915,6 +934,8 @@ async def resolve_elements(
         # nodriver answers a missing content_document with a bare ``return``,
         # so ``None`` is possible where the annotation says list.
         try:
+            if (frame := frame_scope.current(tab)) is not None:
+                return await frame_scope.query_selector_all(tab, selector, frame)
             found = await tab.query_selector_all(selector)
         except ProtocolException as exc:
             await _reject_invalid_selector(tab, selector, exc)

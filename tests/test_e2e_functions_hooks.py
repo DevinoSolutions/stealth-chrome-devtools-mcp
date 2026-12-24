@@ -567,6 +567,9 @@ E2E_EXEMPT: dict[str, str] = {
     # `login` against a local login site in real Chrome (integration lane).
     "list_logins": "needs an unlocked vault; tests/test_logins_tools.py, tests/test_login_flow.py",
     "login": "needs an unlocked vault; tests/test_logins_tools.py, tests/test_login_flow.py",
+    # T-25100: a vault source needs an unlocked vault; a file source is driven in real
+    # Chrome by tests/test_e2e_type_secret.py (integration lane), with its leak search.
+    "type_secret": "needs a secret source and a leak search over the backend's own log; tests/test_e2e_type_secret.py, tests/test_type_secret_source.py",
 }
 
 
@@ -574,7 +577,7 @@ def test_e2e_coverage_manifest():
     """The E2E suite covers every registered section tool (partition tripwire)."""
     assert server_mod is not None, "server module failed to load"
     all_names = {name for names in server_mod.SECTION_TOOLS.values() for name in names}
-    assert len(all_names) == 102
+    assert len(all_names) == 103
 
     covered = set(E2E_COVERED)
     exempt = set(E2E_EXEMPT)
