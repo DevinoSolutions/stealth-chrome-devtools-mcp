@@ -311,9 +311,9 @@ async def test_a_register_link_is_never_followed_as_a_sign_in_link(bed_for):
 #: REPORTED (2026-12-23, twice). What the owner's shared profile has turned on in
 #: chrome://flags, read from its ``Local State`` that day.
 OWNER_FLAGS = [
-    "enable-standard-device-bound-session-credentials@1",
-    "enable-standard-device-bound-session-credentials-federated-sessions@1",
-    "enable-standard-device-bound-session-google@1",
+    "enable-standard-device-bound-session-credentials-federated-sessions@3",
+    "enable-standard-device-bound-session-credentials@3",
+    "enable-standard-device-bound-session-google@2",
 ]
 
 
