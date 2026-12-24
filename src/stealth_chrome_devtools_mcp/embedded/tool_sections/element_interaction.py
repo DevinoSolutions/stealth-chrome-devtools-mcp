@@ -129,14 +129,15 @@ async def click_element(
     Args:
         instance_id (str): Browser instance ID.
         selector (str): CSS selector or XPath, resolved in the page's own document, which
-            keeps the whole wait. Once the page has loaded and still has no match a
-            second later, a frame of the page's own origin is searched too (nested ones
-            included) and the answer carries "frame_url". A selector only a frame of
-            ANOTHER origin has is refused, naming it: pass frame to act there. A
-            selector that matches in more than one frame is refused, naming them.
+            keeps the whole wait. Only when that wait is over with no match are the
+            frames of the page's own origin searched, once (nested ones included), and
+            the answer carries "frame_url"; a field in a frame is reached sooner with
+            frame. A selector only a frame of ANOTHER origin has is refused, naming it:
+            pass frame to act there. A selector that matches in more than one frame is
+            refused, naming them.
         text_match (Optional[str]): Click element with matching text (in the page itself, never in a frame).
         timeout (int): Timeout in ms (default 10000, max 60000). Clicks rarely need more than 5s — only increase for dynamically loaded elements. Values above 60000 are capped.
-        frame (Optional[str]): A part of the URL of the frame to click in (query included): the frame is searched at once, whatever its origin, and the page's own document is not asked. Needed for a frame of another origin, and to pick one of several.
+        frame (Optional[str]): A host (github.com, which also names login.github.com) or a path (/appleauth, or host/path) of the URL of the frame to click in: the frame is searched at once, whatever its origin, and the page's own document is not asked. The query and fragment are never matched. Blank means no frame. Needed for a frame of another origin, and to pick one of several.
 
     Returns:
         Dict[str, Any]: {"selector", "dispatch", "point", "size", "target", "hit",
@@ -236,17 +237,18 @@ async def type_text(
     Args:
         instance_id (str): Browser instance ID.
         selector (str): CSS selector or XPath, resolved in the page's own document, which
-            keeps the whole wait. Once the page has loaded and still has no match a
-            second later, a frame of the page's own origin is searched too (nested ones
-            included). A selector only a frame of ANOTHER origin has (a third party's
-            sign-in widget) is refused, naming it: pass frame to type there. A selector
-            that matches in more than one frame is refused, naming them.
+            keeps the whole wait. Only when that wait is over with no match are the
+            frames of the page's own origin searched, once (nested ones included); a
+            field in a frame is reached sooner with frame. A selector only a frame of
+            ANOTHER origin has (a third party's sign-in widget) is refused, naming it:
+            pass frame to type there. A selector that matches in more than one frame
+            is refused, naming them.
         text (str): Text to type.
         clear_first (bool): Clear field before typing.
         delay_ms (int): Delay between keystrokes in milliseconds.
         parse_newlines (bool): If True, parse \n as Enter key presses.
         shift_enter (bool): If True, use Shift+Enter instead of Enter (for chat apps).
-        frame (Optional[str]): A part of the URL of the frame the field is in (query included): the frame is searched at once, whatever its origin, and the page's own document is not asked. Needed for a frame of another origin, and to pick one of several.
+        frame (Optional[str]): A host (github.com, which also names login.github.com) or a path (/appleauth, or host/path) of the URL of the frame the field is in: the frame is searched at once, whatever its origin, and the page's own document is not asked. The query and fragment are never matched. Blank means no frame. Needed for a frame of another origin, and to pick one of several.
 
     Returns:
         bool | Dict[str, Any]: True — the characters were typed AND the field's own
@@ -288,13 +290,15 @@ async def type_secret(
     The backend reads the secret from the first line of a local file and types it exactly
     as type_text types text (the field is focused and checked to hold the focus, and what
     it holds is read back), so the password never passes through you: it is not in the
-    answer, an error, the backend log, the debug view, or any tool answer (a registered
-    secret is masked out of them, in its literal, URL-encoded and JSON-escaped forms).
+    answer, an error, the backend log, the debug view, any tool answer or any file a tool
+    writes (it is masked out of them, in its literal, URL-encoded and JSON-escaped
+    forms, for the next 30 minutes and then no longer).
 
     What this does NOT give: the password is in the page's field, so a script YOU run in
     that page can read it back in a form no mask matches (base64, reversed), a page's own
     script sees it, and how long the call takes still tells its length. A secret shorter
-    than four characters is not masked. To type a STORED login's password use the `login`
+    than four characters is not masked, and one that is a word this server uses in its
+    own answers (true, success, instance_id, a parameter name) is refused. To type a STORED login's password use the `login`
     tool, which types it in a tab you cannot reach; there is no vault: source here.
 
     Args:
@@ -307,7 +311,7 @@ async def type_secret(
             to check: which page it is typed into is your decision.
         clear_first (bool): Clear field before typing.
         delay_ms (int): Delay between keystrokes in milliseconds.
-        frame (Optional[str]): A part of the URL of the frame the field is in, as for type_text.
+        frame (Optional[str]): A host or a path of the URL of the frame the field is in, as for type_text.
 
     Returns:
         Dict[str, Any]: {"typed": True} (plus "frame_url" for a field in a frame) when the characters were typed AND the field's

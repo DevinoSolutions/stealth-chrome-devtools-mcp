@@ -93,7 +93,9 @@ def _masking_secrets(func):
     ``execute_script("pw.value")``, ``get_page_content`` and the network record of the
     form's POST, so a guarantee that stops at ``type_secret``'s own return is not one.
     ``section_tool`` is where every return passes, so the masking is here and not in
-    the tools. An error's message is masked in place (``args``): the exception itself is
+    the tools. Values only: a dict's KEYS are how the caller reads the answer (an
+    instance id, a field name), and a secret equal to one must not rename it. An
+    error's message is masked in place (``args``): the exception itself is
     the one that was raised, with its cause chain, which error classification reads.
     With nothing registered a call pays one truthiness check and gets its own object
     back.
@@ -107,7 +109,9 @@ def _masking_secrets(func):
         @functools.wraps(func)
         async def async_wrapper(*args: object, **kwargs: object) -> object:
             try:
-                return secret_registry.redact_value(await func(*args, **kwargs))
+                return secret_registry.redact_value(
+                    await func(*args, **kwargs), keys=False
+                )
             except Exception as error:
                 mask_in_place(error)
                 raise  # the same exception, its cause chain and traceback intact
@@ -117,7 +121,7 @@ def _masking_secrets(func):
     @functools.wraps(func)
     def sync_wrapper(*args: object, **kwargs: object) -> object:
         try:
-            return secret_registry.redact_value(func(*args, **kwargs))
+            return secret_registry.redact_value(func(*args, **kwargs), keys=False)
         except Exception as error:
             mask_in_place(error)
             raise
@@ -207,6 +211,8 @@ class ToolRegistry:
                 names.append(func.__name__)
             # F-962: a page tool also takes `tab_id`; every other tool is as-is.
             scoped = tab_binding.scoped(func)
+            # A secret may not equal a word the tools answer in (a parameter name).
+            secret_registry.note_protocol_words(inspect.signature(scoped).parameters)
             guarded = _refusing_sealed_tabs(scoped)
             wrapped = with_correlation_id(
                 _surrogate_safe_returns(_masking_secrets(guarded))

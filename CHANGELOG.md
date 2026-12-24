@@ -11,6 +11,17 @@ Each item has a test that failed before its fix (`tests/test_e2e_frame_reach.py`
 - **`type_text` takes the page's focus back instead of failing on the first theft.** A page that moved the focus to a hidden sibling (Amazon's `#ap_password` and `#ap-credential-autofill-hint`) made the call fail. The field is now focused up to three times, confirmed each time, and only then fails, naming the element that holds the focus (tag, type, id, name).
 - **`take_screenshot` may write under `~/.stealth-mcp/shots/`**, which the secret-location rule refused as part of the server's state. Only that folder (a real folder, not a link) is exempt; the vault, the backend token, the logs and a neighbouring `shots-x` folder are still refused.
 
+#### Review fixes to the above, round 2 (typing side; independent security review)
+
+Each has a test that failed before its fix (`tests/test_frame_scope_and_reach_hermetic.py`, `tests/test_e2e_frame_reach.py`, `tests/test_secret_registry_lifetime.py`, `tests/test_exports_mask_typed_secrets.py`, `tests/test_tool_return_masks_secrets.py`, `tests/test_type_secret_source.py`).
+
+- **A blank `frame` is no frame (N1, HIGH).** `frame=""` is a substring of every URL: it named every frame, skipped the page's own document and the origin rule. Blank or whitespace now means none, in `type_text`, `type_secret` and `click_element`.
+- **A call that names no frame gives the page its whole wait (N2, HIGH).** The other-origin refusal used to be raised inside the poll, ending the wait at about one second, and a same-origin frame won at one second over a page element that appears at three. The page keeps the whole wait; the frames are asked once, when it is over. (A field you know is in a frame is reached sooner with `frame=`.)
+- **A frame's origin is Chrome's, not its URL's (N3).** `about:srcdoc` / `about:blank` always counted as the page's own, so a sandboxed `srcdoc` (webmail, previews) was typed into by a call that named no frame. The origin is `Frame.securityOrigin`; an opaque one is foreign.
+- **`frame=` matches a host or a path, never a substring of the query (N4).** `github.com` names `login.github.com` and not `notgithub.com` or `...?next=https://github.com`; `/appleauth` or `host/path` match the frame's path.
+- **A typed secret is masked in every file a tool writes (F9).** `export_network_data` (the form POST carries it), `export_debug_logs` (JSON and both pickles) and every `*_to_file` extraction masked nothing; they do now (census in `tests/test_exports_mask_typed_secrets.py`).
+- **Answer masking leaves keys alone, a file secret is masked for 30 minutes, and a secret that is a word of the server's answers is refused (F8).** A secret equal to an `instance_id` used to rename that key in every answer. `type_secret` registered a file's first line for the life of the backend when no vault was open; it is now masked for 30 minutes. A secret equal to `true`, `success`, `instance_id`, a parameter name... would mask the server's own answers, so it is refused (`secret_registry.protocol_word_refusal`).
+
 ### An agent can set the vault up: `add_login`, `edit_login` and `stealthy login add | edit | list` need no terminal once a person has unlocked it
 
 The owner's rule changed: an agent must be able to help set the vault up. What stays: a password is never returned to an agent and never written to a log. What goes: the rule that only a person at a terminal can put one in. The passphrase is unchanged; a person types it, once, with `stealthy login unlock`.

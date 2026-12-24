@@ -252,9 +252,10 @@ class DOMHandler:
         """
         Click an element with smart retry logic, in the page or in a frame.
 
-        The selector is searched in the page's own document first, then in its frames
-        (``frame_reach``); ``frame`` (a part of a frame's URL) picks one when several
-        match, and the answer of a click in a frame carries ``frame_url``.
+        The selector is searched in the page's own document for the whole wait, then
+        once in the frames of the page's origin (``frame_reach``); ``frame`` (a host
+        or a path of a frame's URL) acts in that frame at once, whatever its origin,
+        and the answer of a click in a frame carries ``frame_url``.
         ``text_match`` is matched in the page itself, never in a frame.
 
         Where the click WENT belongs to ``click_target``; what lives here is the
@@ -286,7 +287,7 @@ class DOMHandler:
             text_match (Optional[str]): Match element by text content.
             timeout (int): Timeout in milliseconds, for the whole resolution
                 across re-runs (the text path spends it too).
-            frame (Optional[str]): Part of the URL of the frame to click in.
+            frame (Optional[str]): Host or path of the URL of the frame to click in.
 
         Returns:
             Dict[str, Any]: where the click went — see ``click_target.record``.
@@ -298,7 +299,7 @@ class DOMHandler:
                 failed after input may have reached the page (at once).
         """
         try:
-            if text_match and frame:
+            if text_match and frame_reach.given(frame):
                 raise ToolError("text_match cannot be used with frame")
 
             async def attempt(
@@ -539,8 +540,8 @@ class DOMHandler:
             parse_newlines (bool): If True, parse \n as Enter key presses.
             shift_enter (bool): If True, use Shift+Enter instead of Enter
                 (for chat apps).
-            frame: A part of the URL of the frame the field is in, for a selector
-                that matches in more than one (``frame_reach``).
+            frame: A host or a path of the URL of the frame the field is in
+                (``frame_reach``); blank means none.
 
         Returns:
             bool: True \u2014 the characters were typed AND the page took them; for a

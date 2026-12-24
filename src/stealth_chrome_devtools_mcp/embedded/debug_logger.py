@@ -672,10 +672,21 @@ class DebugLogger:
             return self._export_pickle(debug_data, dest)
         return self._export_json(debug_data, dest)
 
+    @staticmethod
+    def _for_file(debug_data: dict[str, Any]) -> dict[str, Any]:
+        """``debug_data`` with every secret the registry holds masked. The ring masks
+        what it is given at insertion, so an entry recorded BEFORE a secret was
+        registered (a request log a page wrote, a secret ``type_secret`` typed later)
+        reaches a file unmasked unless this runs. Keys too: nobody reads a log file by
+        a key, so a secret used as one is masked rather than kept."""
+        masked = secret_registry.redact_value(debug_data)
+        return masked if isinstance(masked, dict) else debug_data
+
     def _export_gzip_pickle(
         self, debug_data: dict[str, Any], dest: ExportTarget
     ) -> str:
         filepath = dest.filepath
+        debug_data = self._for_file(debug_data)
         if not filepath.endswith(".pkl.gz"):
             filepath = filepath.replace(".json", ".pkl.gz")
 
@@ -698,6 +709,7 @@ class DebugLogger:
 
     def _export_pickle(self, debug_data: dict[str, Any], dest: ExportTarget) -> str:
         """Export using pickle (fast for medium data)."""
+        debug_data = self._for_file(debug_data)
         filepath = dest.filepath
         if not filepath.endswith(".pkl"):
             filepath = filepath.replace(".json", ".pkl")
@@ -719,6 +731,7 @@ class DebugLogger:
     def _export_json(self, debug_data: dict[str, Any], dest: ExportTarget) -> str:
         """Export using JSON (human readable but slower)."""
         filepath = dest.filepath
+        debug_data = self._for_file(debug_data)
         with open_text(
             filepath, tool="export_debug_logs", overwrite=dest.overwrite
         ) as f:

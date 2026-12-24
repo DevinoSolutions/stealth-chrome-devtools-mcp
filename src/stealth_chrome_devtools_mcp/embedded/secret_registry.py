@@ -29,13 +29,14 @@ from __future__ import annotations
 import contextlib
 import json
 import threading
+import time
 import traceback
 import urllib.parse
 from typing import TYPE_CHECKING, NoReturn
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Iterator
+    from collections.abc import Iterable, Iterator
 
 MASK = "[vault-secret]"
 #: Shorter values would mask ordinary words and prove nothing: a 3-character
@@ -50,6 +51,39 @@ _registered: frozenset[str] = frozenset()
 #: Values masked only while a :func:`scoped` block runs, with how many blocks hold each
 #: (a value a caller handed over and that nothing has kept yet).
 _scoped: dict[str, int] = {}
+#: Values masked until a deadline (:func:`register_for`): ``{value: time.monotonic()
+#: deadline}``. A secret a tool typed into a page and nothing has kept.
+_timed: dict[str, float] = {}
+
+#: Words this server's own answers are made of. A secret that EQUALS one would turn
+#: every answer that carries the word into ``[vault-secret]``, so none is registered
+#: and the tool that was handed one refuses (:func:`protocol_word_refusal`). Lower case;
+#: compared so.
+#: ``tool_registry.section_tool`` adds the name of every tool's parameter
+#: (:func:`note_protocol_words`), so the set follows the tool surface and is not a list
+#: somebody keeps.
+_protocol_words: set[str] = {
+    "true",
+    "false",
+    "null",
+    "none",
+    "success",
+    "error",
+    "errors",
+    "result",
+    "results",
+    "status",
+    "message",
+    "data",
+    "type",
+    "name",
+    "value",
+    "values",
+    "title",
+    "typed",
+    "frame_url",
+    "file_path",
+}
 
 
 class Secret:
@@ -82,7 +116,7 @@ def _rebuild() -> None:
     """Set :data:`_needles` from what is registered and what a block holds. Called with
     ``_lock`` held."""
     global _needles  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
-    held = _registered | _scoped.keys()
+    held = _registered | _scoped.keys() | _timed.keys()
     forms = {form for original in held for form in _forms(original)}
     _needles = tuple(sorted(forms, key=lambda form: (-len(form), form)))
 
@@ -93,9 +127,66 @@ def register(value: str) -> None:
     global _registered  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
     if not isinstance(value, str) or len(value) < MIN_LENGTH:
         return
+    if value.lower() in _protocol_words:
+        return  # the tool that took it refused it (protocol_word_refusal)
     with _lock:
         _registered = _registered | {value}
         _rebuild()
+
+
+def register_for(value: object, seconds: float) -> None:
+    """Mask ``value`` and its encoded forms for ``seconds`` and not after.
+
+    For a secret a tool TYPED into a page (``type_secret``) that no vault holds: it
+    must not stay registered for the life of the backend (any four-character string a
+    file held would be masked in every later answer), and it is masked while a script
+    can still read it back or a network record still holds the form's body. A value
+    that is not a string, is too short to mask, or is a protocol word
+    (:func:`protocol_word_refusal`) is ignored; ``clear`` forgets it with the rest."""
+    if (
+        not isinstance(value, str)
+        or len(value) < MIN_LENGTH
+        or value.lower() in _protocol_words
+    ):
+        return
+    deadline = time.monotonic() + seconds
+    with _lock:
+        _timed[value] = max(_timed.get(value, 0.0), deadline)
+        _rebuild()
+    timer = threading.Timer(seconds + 0.05, _expire)
+    timer.daemon = True
+    timer.start()
+
+
+def _expire() -> None:
+    now = time.monotonic()
+    with _lock:
+        for value in [v for v, deadline in _timed.items() if deadline <= now]:
+            del _timed[value]
+        _rebuild()
+
+
+def note_protocol_words(words: Iterable[str]) -> None:
+    """Add words (a tool's parameter names) to the set no secret may equal."""
+    _protocol_words.update(word.lower() for word in words)
+
+
+def protocol_word_refusal(value: object, what: str = "a secret") -> str | None:
+    """The sentence a tool says when ``value`` is a word of this server's own answers
+    (it would mask them), or ``None``. A value shorter than :data:`MIN_LENGTH` is never
+    masked, so it is never refused. Call it BEFORE registering or storing ``value``:
+    ``type_secret`` does, and ``add_login`` / ``edit_login`` call it with
+    ``what="that password"``. Names no value."""
+    if (
+        isinstance(value, str)
+        and len(value) >= MIN_LENGTH
+        and value.lower() in _protocol_words
+    ):
+        return (
+            f"{what} is a word this server uses in its own answers, so masking it "
+            "would rewrite them; choose another (a longer, less ordinary one)"
+        )
+    return None
 
 
 @contextlib.contextmanager
@@ -135,6 +226,7 @@ def clear() -> None:
     global _registered  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
     with _lock:
         _registered = frozenset()
+        _timed.clear()
         _rebuild()
 
 
@@ -150,27 +242,32 @@ def redact(text: str) -> str:
     return text
 
 
-def redact_value(value: object) -> object:
+def redact_value(value: object, *, keys: bool = True) -> object:
     """:func:`redact` through the containers a log or ring entry holds.
 
-    Strings are redacted; ``dict`` values and keys, ``list`` and ``tuple`` items
-    are walked; anything else is returned as it is. The same object comes back
-    when nothing in it matched, so a caller can keep an identity check, and the
-    input is never mutated.
+    Strings are redacted; ``dict`` values and (with ``keys``) keys, ``list`` and
+    ``tuple`` items are walked; anything else is returned as it is. The same object
+    comes back when nothing in it matched, so a caller can keep an identity check, and
+    the input is never mutated. A tool's ANSWER is masked with ``keys=False``: its keys
+    are the protocol the caller reads it by, and a secret that equalled one would rename
+    it in every answer.
     """
     if not _needles:
         return value
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
-        return _redact_mapping(value)
+        return _redact_mapping(value, keys)
     if isinstance(value, (list, tuple)):
-        return _redact_sequence(value)
+        return _redact_sequence(value, keys)
     return value
 
 
-def _redact_mapping(value: dict[object, object]) -> dict[object, object]:
-    items = [(redact_value(k), redact_value(v)) for k, v in value.items()]
+def _redact_mapping(value: dict[object, object], keys: bool) -> dict[object, object]:
+    items = [
+        (redact_value(k) if keys else k, redact_value(v, keys=keys))
+        for k, v in value.items()
+    ]
     unchanged = all(
         new_k is old_k and new_v is old_v
         for (new_k, new_v), (old_k, old_v) in zip(items, value.items(), strict=True)
@@ -178,8 +275,8 @@ def _redact_mapping(value: dict[object, object]) -> dict[object, object]:
     return value if unchanged else dict(items)
 
 
-def _redact_sequence(value: list[object] | tuple[object, ...]) -> object:
-    walked = [redact_value(item) for item in value]
+def _redact_sequence(value: list[object] | tuple[object, ...], keys: bool) -> object:
+    walked = [redact_value(item, keys=keys) for item in value]
     if all(new is old for new, old in zip(walked, value, strict=True)):
         return value
     return walked if isinstance(value, list) else tuple(walked)

@@ -206,3 +206,46 @@ def test_nothing_registered_leaves_a_spill_as_it_was(tmp_path):
     _, written = _spilled(handler, {"page": "filler " * 400 + MARKER}, tmp_path)
 
     assert MARKER in written
+
+
+# ------------------------------------------------ an answer's keys are not its secrets
+
+
+async def test_a_secret_equal_to_a_key_does_not_rename_the_key_in_an_answer():
+    """A dict keyed by instance id (``list_instances``): a typed secret equal to an
+    instance id used to rename that key in every answer, so the caller could no longer
+    read it by the id it was given."""
+    secret_registry.register(MARKER)
+
+    @_tool
+    async def lists():
+        return {MARKER: {"instance_id": MARKER, "tabs": [MARKER]}}
+
+    answer = await lists()
+
+    assert list(answer) == [MARKER]
+    assert answer[MARKER] == {
+        "instance_id": secret_registry.MASK,
+        "tabs": [secret_registry.MASK],
+    }
+
+
+def test_a_spilled_answer_keeps_its_keys_too(tmp_path):
+    from stealth_chrome_devtools_mcp.embedded.response_handler import ResponseHandler
+
+    secret_registry.register(MARKER)
+    handler = ResponseHandler(max_tokens=50, clone_dir=str(tmp_path / "spill"))
+
+    answer = handler.handle_response({MARKER: "filler " * 400 + MARKER}, "page_content")
+    written = json.loads(Path(answer["file_path"]).read_text(encoding="utf-8"))
+
+    assert list(written["data"]) == [MARKER]
+    assert written["data"][MARKER].endswith(secret_registry.MASK)
+
+
+async def test_every_tool_parameter_name_is_a_protocol_word_no_secret_may_equal():
+    @_tool
+    async def reads(a_distinctive_parameter_zz: str = "") -> str:
+        return ""
+
+    assert secret_registry.protocol_word_refusal("a_distinctive_parameter_zz")
