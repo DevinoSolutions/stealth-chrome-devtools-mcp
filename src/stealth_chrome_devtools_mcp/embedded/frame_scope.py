@@ -65,17 +65,19 @@ def current(tab: Tab) -> str | None:
     return (_SCOPES.get() or {}).get(id(tab))
 
 
-def _walk(root: cdp.dom.Node) -> Iterator[cdp.dom.Node]:
-    """``root`` and every node below it: children, shadow roots, and the document of
-    each frame its owners hold (which ``nodriver.core.util.filter_recurse`` does not
-    enter)."""
+def _walk(root: cdp.dom.Node, *, frames: bool = True) -> Iterator[cdp.dom.Node]:
+    """``root`` and every node below it: children, shadow roots, and (when ``frames``)
+    the document of each frame its owners hold (which
+    ``nodriver.core.util.filter_recurse`` does not enter). With ``frames`` false the
+    walk stays in ``root``'s own document: a frame's owner element is in it, the frame's
+    document is not."""
     stack = [root]
     while stack:
         node = stack.pop()
         yield node
         stack.extend(node.children or [])
         stack.extend(node.shadow_roots or [])
-        if node.content_document is not None:
+        if frames and node.content_document is not None:
             stack.append(node.content_document)
 
 
@@ -128,8 +130,10 @@ async def query_selector_all(tab: Tab, selector: str, frame_id: str) -> list[Ele
 async def xpath(tab: Tab, expression: str, frame_id: str) -> list[Element]:
     """Every element the XPath ``expression`` matches that is in the frame's document.
 
-    ``DOM.performSearch`` answers for the tab's whole tree, so its results are kept
-    when they are in the frame's own document and dropped otherwise.
+    ``DOM.performSearch`` answers for the tab's whole tree, frames included, so its
+    results are kept when they are in the frame's OWN document and dropped otherwise:
+    a frame nested in this one is another document, and a field in it is reached (and
+    its URL read) as that frame's, never as this one's.
     """
     tree, document = await _frame(tab, frame_id)
     if document is None:
@@ -146,6 +150,6 @@ async def xpath(tab: Tab, expression: str, frame_id: str) -> list[Element]:
         # there is nothing to discard, and that must not mask the query's outcome.
         with contextlib.suppress(ProtocolException):
             await tab.send(cdp.dom.discard_search_results(search_id))
-    inside = {node.node_id for node in _walk(document)}
+    inside = {node.node_id for node in _walk(document, frames=False)}
     elements = (_element(tab, tree, node_id) for node_id in found if node_id in inside)
     return [element for element in elements if element is not None]

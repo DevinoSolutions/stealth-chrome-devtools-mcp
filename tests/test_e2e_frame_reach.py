@@ -13,11 +13,14 @@ nothing there. The contract these pin, for the three kinds of frame Chrome has:
 What the calls promise, and every test reads the SERVER's record of the form POST, not
 only the tool's answer:
 
-* a selector the top document holds is resolved there, exactly as before (``True``);
-* a selector it does not hold is searched in the frames, nested ones too, and the answer
+* a selector the top document holds is resolved there, exactly as before (``True``), and
+  a page that is still drawing its own field is not beaten by a frame that has one;
+* a selector it does not hold, once the page has loaded and a moment has passed, is
+  searched in the frames of the page's own ORIGIN, nested ones too, and the answer
   carries ``frame_url`` (scheme, host and path: never the query, which can hold a token);
-* two frames that both match are a refusal that names both, and the optional ``frame``
-  argument (a part of the frame's URL) picks one;
+* a selector only a frame of ANOTHER origin holds is a refusal that names that frame, and
+  the optional ``frame`` argument (a part of the frame's URL) acts in it;
+* two frames that both match are a refusal that names both, and ``frame`` picks one;
 * a ``frame`` that matches no frame is a refusal that lists the frames there are.
 
 One server answers every host name (Chrome resolves ``*.localhost`` itself), so what
@@ -51,6 +54,14 @@ pytestmark = integration_pytestmark()
 SAME_ORIGIN = ("same-origin", "a.x.localhost", "a.x.localhost")
 SAME_SITE = ("same-site", "a.x.localhost", "b.x.localhost")
 CROSS_SITE = ("cross-site", "a.localhost", "b.localhost")
+
+
+def named(kind: str, part: str) -> str | None:
+    """The ``frame`` argument a call needs to act in a frame of this ``kind``: none for
+    a frame of the page's own origin (found by itself), ``part`` of its URL otherwise."""
+    return None if kind == "same-origin" else part
+
+
 KINDS = pytest.mark.parametrize(
     ("top_host", "frame_host", "kind"),
     [(t, f, i) for i, t, f in (SAME_ORIGIN, SAME_SITE, CROSS_SITE)],
@@ -68,6 +79,18 @@ frames.forEach((url, i) => setTimeout(() => {{
   f.src = url; f.id = 'fr' + i; f.width = 420; f.height = 260;
   document.body.appendChild(f);
 }}, {delay}));
+</script></body></html>"""
+
+#: A page whose OWN sign-in field is drawn ``{delay}`` ms after it loads, beside a frame
+#: that already holds a field of the same selector (a third party's widget, say).
+LATE_OWN = """<html><body><h1>partner</h1>
+<iframe src="{frame}" width=420 height=260></iframe>
+<form id=own method=post action="/collect?fid=page"></form>
+<script>
+setTimeout(() => {{
+  document.getElementById('own').innerHTML =
+    '<input id=pw name=pw type=password><button id=go>go</button>';
+}}, {delay});
 </script></body></html>"""
 
 #: The frame's form. The button posts it to the frame's own origin.
@@ -112,6 +135,12 @@ def site():
                 self._send(
                     TOP.format(
                         frames=query.get("frames", "[]"), delay=query.get("delay", "0")
+                    )
+                )
+            elif parts.path == "/late-own":
+                self._send(
+                    LATE_OWN.format(
+                        frame=query["frame"], delay=query.get("delay", "700")
                     )
                 )
             elif parts.path == "/form":
@@ -191,12 +220,15 @@ async def test_a_field_in_a_frame_is_typed_into_and_its_form_is_clicked(
     try:
         if kind == "cross-site":
             assert await _remote_frames(iid) == 1, "the frame is not out of process"
+        picked = named(kind, frame_host)
         typed = await get_fn("type_text")(
-            instance_id=iid, selector="#pw", text="marker-pw-1"
+            instance_id=iid, selector="#pw", text="marker-pw-1", frame=picked
         )
         assert typed == {"typed": True, "frame_url": site.url("/form", frame_host)}
 
-        clicked = await get_fn("click_element")(instance_id=iid, selector="#go")
+        clicked = await get_fn("click_element")(
+            instance_id=iid, selector="#go", frame=picked
+        )
         assert clicked["frame_url"] == site.url("/form", frame_host)
 
         posts = await _posted(site)
@@ -240,11 +272,12 @@ async def test_a_frame_drawn_late_is_waited_for(
     form = site.url("/form", frame_host, fid="late")
     iid = await _open(tmp_empty_root, site.top(top_host, [form], delay=1500))
     try:
+        picked = named(kind, frame_host)
         typed = await get_fn("type_text")(
-            instance_id=iid, selector="#pw", text="marker-late"
+            instance_id=iid, selector="#pw", text="marker-late", frame=picked
         )
         assert typed["frame_url"] == site.url("/form", frame_host)
-        await get_fn("click_element")(instance_id=iid, selector="#go")
+        await get_fn("click_element")(instance_id=iid, selector="#go", frame=picked)
         assert [p["pw"] for p in await _posted(site)] == ["marker-late"]
     finally:
         await get_fn("close_instance")(instance_id=iid)
@@ -258,7 +291,9 @@ async def test_two_frames_that_both_match_are_refused_and_the_frame_argument_pic
     two = site.url("/form", frame_host, fid="two")
     iid = await _open(tmp_empty_root, site.top(top_host, [one, two]))
     try:
-        with pytest.raises(Exception, match="more than one frame") as caught:
+        # the page's own origin: ambiguous; another origin: not acted in unless named
+        pattern = "more than one frame" if kind == "same-origin" else "another origin"
+        with pytest.raises(Exception, match=pattern) as caught:
             await get_fn("type_text")(
                 instance_id=iid, selector="#pw", text="marker-two", frame=None
             )
@@ -304,11 +339,12 @@ async def test_a_field_one_frame_deeper_is_reached(
     middle = site.top(frame_host, [form])
     iid = await _open(tmp_empty_root, site.top(top_host, [middle]))
     try:
+        picked = named(kind, "/form")
         typed = await get_fn("type_text")(
-            instance_id=iid, selector="#pw", text="marker-deep"
+            instance_id=iid, selector="#pw", text="marker-deep", frame=picked
         )
         assert typed["frame_url"] == site.url("/form", frame_host)
-        await get_fn("click_element")(instance_id=iid, selector="#go")
+        await get_fn("click_element")(instance_id=iid, selector="#go", frame=picked)
         assert [(p["fid"], p["pw"]) for p in await _posted(site)] == [
             ("deep", "marker-deep")
         ]
@@ -327,10 +363,12 @@ async def test_a_form_two_out_of_process_frames_down_is_reached(site, tmp_empty_
         await asyncio.sleep(1.0)
         assert await _remote_frames(iid) == 2, "the frames are not both out of process"
         typed = await get_fn("type_text")(
-            instance_id=iid, selector="#pw", text="marker-far"
+            instance_id=iid, selector="#pw", text="marker-far", frame="c.localhost"
         )
         assert typed["frame_url"] == site.url("/form", "c.localhost")
-        await get_fn("click_element")(instance_id=iid, selector="#go")
+        await get_fn("click_element")(
+            instance_id=iid, selector="#go", frame="c.localhost"
+        )
         assert await _posted(site) == [
             {"host": "c.localhost", "fid": "far", "user": "", "pw": "marker-far"}
         ]
@@ -345,11 +383,17 @@ async def test_an_xpath_reaches_into_a_frame_too(
     form = site.url("/form", frame_host, fid="xp")
     iid = await _open(tmp_empty_root, site.top(top_host, [form]))
     try:
+        picked = named(kind, frame_host)
         typed = await get_fn("type_text")(
-            instance_id=iid, selector="//input[@id='pw']", text="marker-xpath"
+            instance_id=iid,
+            selector="//input[@id='pw']",
+            text="marker-xpath",
+            frame=picked,
         )
         assert typed["frame_url"] == site.url("/form", frame_host)
-        await get_fn("click_element")(instance_id=iid, selector="//button[@id='go']")
+        await get_fn("click_element")(
+            instance_id=iid, selector="//button[@id='go']", frame=picked
+        )
         assert [p["pw"] for p in await _posted(site)] == ["marker-xpath"]
     finally:
         await get_fn("close_instance")(instance_id=iid)
@@ -377,5 +421,136 @@ async def test_a_page_with_no_frames_answers_as_before(site, tmp_empty_root):
         )
         with pytest.raises(Exception, match="Element not found"):
             await get_fn("type_text")(instance_id=iid, selector="#nothing", text="x")
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+#: Frames of ONE process, three documents deep: ``(id, middle host, form host)``.
+NESTED = pytest.mark.parametrize(
+    ("middle_host", "form_host", "kind"),
+    [
+        ("a.x.localhost", "a.x.localhost", "same-origin"),
+        ("b.x.localhost", "c.x.localhost", "same-site"),
+    ],
+    ids=["same-origin", "same-site"],
+)
+
+
+@NESTED
+async def test_an_xpath_in_one_frame_does_not_resolve_in_a_frame_nested_in_it(
+    site, tmp_empty_root, middle_host, form_host, kind
+):
+    """``frame=`` names the MIDDLE page, which holds no ``#pw``: its nested form's field
+    is another document. ``DOM.performSearch`` answers for the whole tree, so the field
+    was resolved in the nested frame while the answer (and any host check) said the
+    middle page."""
+    form = site.url("/form", form_host, fid="nested")
+    middle = site.top(middle_host, [form])
+    iid = await _open(tmp_empty_root, site.top("a.x.localhost", [middle]))
+    try:
+        with pytest.raises(Exception, match="Element not found") as caught:
+            await get_fn("type_text")(
+                instance_id=iid,
+                selector="//input[@id='pw']",
+                text="marker-nested",
+                frame="/top",
+            )
+        assert "marker-nested" not in str(caught.value)
+        assert site.posts == []
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@NESTED
+async def test_an_xpath_for_a_field_in_a_nested_frame_is_not_ambiguous(
+    site, tmp_empty_root, middle_host, form_host, kind
+):
+    """The field is in ONE document (the nested form's) and is reported as that frame's,
+    not refused as a match in two (with no ``frame=`` for a frame of the page's origin)."""
+    form = site.url("/form", form_host, fid="nested")
+    middle = site.top(middle_host, [form])
+    iid = await _open(tmp_empty_root, site.top("a.x.localhost", [middle]))
+    try:
+        picked = named(kind, "/form")
+        typed = await get_fn("type_text")(
+            instance_id=iid,
+            selector="//input[@id='pw']",
+            text="marker-nested",
+            frame=picked,
+        )
+        assert typed == {"typed": True, "frame_url": site.url("/form", form_host)}
+        await get_fn("click_element")(
+            instance_id=iid, selector="//button[@id='go']", frame=picked
+        )
+        assert [p["pw"] for p in await _posted(site)] == ["marker-nested"]
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize(
+    ("top_host", "frame_host"),
+    [("a.x.localhost", "a.x.localhost"), ("a.localhost", "b.localhost")],
+    ids=["same-origin", "cross-site"],
+)
+async def test_a_field_the_page_draws_late_is_not_beaten_by_a_frame_that_has_one(
+    site, tmp_empty_root, top_host, frame_host
+):
+    """The review's scenario: the page's own field is not there yet, a frame already
+    has one that matches. The frame must not be acted in while the page is still
+    drawing: the page's document keeps its wait, and a frame is searched only once the
+    page has loaded and still has no match."""
+    framed = site.url("/form", frame_host, fid="frame")
+    iid = await _open(
+        tmp_empty_root, site.url("/late-own", top_host, frame=framed, delay="700")
+    )
+    try:
+        typed = await get_fn("type_text")(
+            instance_id=iid, selector="#pw", text="marker-page"
+        )
+        assert typed is True  # the page's own document, not a frame
+        await get_fn("click_element")(instance_id=iid, selector="#go")
+        assert [(p["fid"], p["pw"]) for p in await _posted(site)] == [
+            ("page", "marker-page")
+        ]
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+@pytest.mark.parametrize(
+    ("top_host", "frame_host"),
+    [("a.x.localhost", "b.x.localhost"), ("a.localhost", "b.localhost")],
+    ids=["same-site", "cross-site"],
+)
+async def test_a_field_only_a_frame_of_another_origin_has_is_refused_until_the_frame_is_named(
+    site, tmp_empty_root, top_host, frame_host
+):
+    """The page did not ask for that frame: a third party's widget is not typed into or
+    clicked by a call that named none, whatever it reports."""
+    framed = site.url("/form", frame_host, fid="theirs")
+    iid = await _open(tmp_empty_root, site.top(top_host, [framed]))
+    try:
+        for call in (
+            get_fn("type_text")(
+                instance_id=iid, selector="#pw", text="marker-no", clear_first=False
+            ),
+            get_fn("click_element")(instance_id=iid, selector="#go"),
+        ):
+            with pytest.raises(Exception, match="another origin") as caught:
+                await call
+            assert site.url("/form", frame_host) in str(caught.value)
+            assert "frame=" in str(caught.value)
+        assert site.posts == []
+
+        typed = await get_fn("type_text")(
+            instance_id=iid,
+            selector="#pw",
+            text="marker-yes",
+            clear_first=False,
+            frame=frame_host,
+        )
+        assert typed["frame_url"] == site.url("/form", frame_host)
+        await get_fn("click_element")(instance_id=iid, selector="#go", frame=frame_host)
+        # nothing was typed by the refused calls: the field held only the named one
+        assert [p["pw"] for p in await _posted(site)] == ["marker-yes"]
     finally:
         await get_fn("close_instance")(instance_id=iid)

@@ -1,34 +1,38 @@
-"""``type_secret``: where a secret comes from, and where it may go (T-25100).
+"""``type_secret``: where a secret comes from, and what it does and does not protect.
 
 ``type_text`` takes the text from its caller, so the text is in the model's context.
 A password must not be: ``type_secret(instance_id, selector, source)`` names WHERE the
-secret is and the backend types it, so the model learns that it was typed and nothing
-else. ``source`` is one of
+secret is (the first line of a local file a person points at) and the backend types it,
+so the model learns that it was typed and nothing else. The file goes through the same
+rules every path tool does (:mod:`path_confinement`), plus the vault, its audit log and
+the backend token by name wherever they were moved to, so a secret location is never a
+source; it is a regular file no larger than :data:`MAX_FILE_BYTES`. Which page it is
+typed into is the person's decision: a file has no hosts to check.
 
-* ``vault:LABEL``: the password of a stored login, only while the vault is
-  unlocked, and only into a page the login allows (:func:`gate`: the login tool's own
-  check, :func:`login_frames.type_gate`, of the field's frame, the page around it and
-  where the form sends);
-* a path: the first line of a local file a person points at. It goes through the same
-  rules every path tool does (:mod:`path_confinement`), plus the vault, its audit log
-  and the backend token by name wherever they were moved to, so a secret location is
-  never a source. Which page it is typed into is the person's decision: a file has no
-  hosts to check.
+**There is no ``vault:`` source, on purpose.** A stored password typed into the agent's
+OWN tab sits in a page the agent can script: ``execute_script`` returns it as
+``btoa(pw.value)``, reversed, split, or all but the last character, in no form a mask
+matches, and a key listener the agent installed earlier sees every character as it is
+typed. Sealing that tab (:mod:`login_seal`) cannot fix it, because a seal is only sound
+for a tab the agent never had script in: the ``login`` tool opens a fresh one, seals
+it, types and closes it. So a stored password is typed by ``login`` and by nothing else,
+and a ``vault:`` source says so (:data:`VAULT_REFUSAL`).
 
 **It is the typing of ``type_text``.** The secret goes through
 :meth:`DOMHandler.type_text` (the resolve, the focus confirmation, the frame, the
-key-by-key read-back), with one extra hook, ``guard``, that runs after the field is
-resolved and before the first key. There is no second typing path: a fix to
-``type_text`` is a fix here.
+key-by-key read-back). There is no second typing path: a fix to ``type_text`` is a fix
+here.
 
-**What never carries it.** The value is registered with :mod:`secret_registry` before
-anything uses it, so a log record, the debug ring, an error report or a network record
-that a library writes masks it from then on. What this module returns is ``{"typed":
-True}``: not the value and not its length. What it raises is a sentence that names no
-value, and the message of an error from deeper down is masked before it leaves. The
-timing of a call still tells a length (keys are typed one by one) and a secret shorter
-than :data:`secret_registry.MIN_LENGTH` is not masked; both are named in the tool's
-description rather than hidden.
+**What never carries it, and what this does not give.** The value is registered with
+:mod:`secret_registry` before anything uses it, so a log record, the debug ring, an
+error report, a network record and every tool answer mask the literal and its
+URL-encoded and JSON-escaped forms from then on. What this module returns is
+``{"typed": True}``: not the value and not its length. What it raises is a sentence that
+names no value, and the message of an error from deeper down is masked before it leaves.
+It does NOT stop a script the agent runs in that page from reading the field back in
+another form, and the timing of a call still tells a length (keys are typed one by
+one); a secret shorter than :data:`secret_registry.MIN_LENGTH` is not masked. The
+tool's description says all three.
 """
 
 from __future__ import annotations
@@ -36,16 +40,13 @@ from __future__ import annotations
 import asyncio
 import codecs
 import os
+import stat
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, NamedTuple
 
 from stealth_chrome_devtools_mcp.embedded import (
     backend_token,
-    login_cause,
-    login_flow,
-    login_frames,
     secret_registry,
-    vault_site,
     vault_store,
 )
 from stealth_chrome_devtools_mcp.embedded.path_confinement import refuse_secret_path
@@ -54,72 +55,44 @@ from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 if TYPE_CHECKING:
     from nodriver import Tab
 
-    from stealth_chrome_devtools_mcp.embedded.login_frames import Field
-
 VAULT_PREFIX = "vault:"
-#: How much of a file is read: a password is one short line, and a file that is not one
-#: (a key, a database, a log) is refused rather than typed from its start.
+#: The one sentence a ``vault:`` source gets.
+VAULT_REFUSAL = (
+    "type_secret: a vault: source is not supported, because a password typed into "
+    "your own tab can be read back by a script run in it; use the `login` tool, which "
+    "types a stored password in a tab you cannot reach"
+)
+#: The largest file that is read: a password is one short line, and a file that is not
+#: one (a key, a database, a log) is refused rather than typed from its start.
 MAX_FILE_BYTES = 4096
 #: The longest first line that is typed. Longer is not a password a person keeps in a
 #: file for this.
 MAX_SECRET_CHARS = 1024
 
-_SOURCE_HELP = "source must be a file path or vault:LABEL"
+_SOURCE_HELP = "source must be the path of a file whose first line is the secret"
 _UTF8_BOM = "\ufeff"
 
 
 class Loaded(NamedTuple):
-    """A secret, and the vault login it came from (``None`` for a file)."""
+    """A secret that was read and registered."""
 
     secret: secret_registry.Secret
-    entry: vault_store.Entry | None
-    label: str
 
 
-#: The hook :meth:`DOMHandler.type_text` calls between the resolve and the first key:
-#: the resolved field and the frame it is in (``None``: the page itself).
-Guard = Callable[["Field", str | None], Awaitable[None]]
 TypeText = Callable[..., Awaitable[object]]
 
 
 def load(source: str) -> Loaded:
-    """The secret ``source`` names, registered with :mod:`secret_registry`.
+    """The secret ``source`` (a file) holds, registered with :mod:`secret_registry`.
 
-    Raises :class:`ToolError` for a source that is not usable, and
-    :class:`vault_store.VaultLocked` when it names a login and the vault is locked (the
-    tool says what a person does about that)."""
+    Raises :class:`ToolError` for a source that is not usable, and for a ``vault:``
+    one, which is not a source (:data:`VAULT_REFUSAL`): nothing of the vault is read."""
     text = (source or "").strip() if isinstance(source, str) else ""
-    if not text or text == VAULT_PREFIX.strip():
+    if not text:
         raise ToolError(f"type_secret: {_SOURCE_HELP}")
     if text.lower().startswith(VAULT_PREFIX):
-        label = text[len(VAULT_PREFIX) :].strip()
-        if not label:
-            raise ToolError(f"type_secret: {_SOURCE_HELP}")
-        return _from_vault(label)
-    return Loaded(secret_registry.Secret(_from_file(text)), None, "")
-
-
-def _from_vault(label: str) -> Loaded:
-    try:
-        entry = vault_store.entry(label)
-    except KeyError:
-        raise ToolError(
-            f"type_secret: there is no stored login named {label!r}; list_logins "
-            "shows the stored ones"
-        ) from None
-    password = entry.get("password")
-    if entry.get("kind") != "password" or not isinstance(
-        password, secret_registry.Secret
-    ):
-        raise ToolError(
-            f"type_secret: the login {label!r} signs in through another login and "
-            "holds no password of its own"
-        )
-    if entry.get("frozen"):
-        command = login_cause.command(f"stealthy login edit {label}")
-        raise ToolError(login_flow.FROZEN_REFUSAL.format(command=command))
-    secret_registry.register(password.reveal())
-    return Loaded(password, entry, label)
+        raise ToolError(f"{VAULT_REFUSAL} (the source must be a file path)")
+    return Loaded(secret_registry.Secret(_from_file(text)))
 
 
 def _never_a_source() -> list[str]:
@@ -141,6 +114,19 @@ def _from_file(text: str) -> str:
             "own token"
         )
     try:
+        # Judged from ``stat``, which opens nothing: opening a named pipe waits for a
+        # writer, and a device or socket is not a password.
+        info = real.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ToolError(
+                "type_secret: the source is not a regular file (a folder, a pipe or "
+                "a device cannot hold a password)"
+            )
+        if info.st_size > MAX_FILE_BYTES:
+            raise ToolError(
+                f"type_secret: the file is larger than {MAX_FILE_BYTES} bytes, so it "
+                "is not read as a password file"
+            )
         with real.open("rb") as handle:
             head = handle.read(MAX_FILE_BYTES + 1)
     except OSError:
@@ -170,32 +156,6 @@ def _from_file(text: str) -> str:
     return first
 
 
-def _allowed(url: str, hosts: list[str]) -> bool:
-    # Looked up at call time, as login_flow's own gate does.
-    return login_flow.origin_allowed(url, hosts)
-
-
-async def gate(tab: Tab, loaded: Loaded, field: Field, frame_id: str | None) -> None:
-    """Refuse (:class:`ToolError`) unless the login ``loaded`` may be typed into
-    ``field``: the login tool's own three checks, from the browser and never from page
-    script (:func:`login_frames.type_gate`)."""
-    entry = loaded.entry
-    if entry is None:
-        return
-    try:
-        hosts = vault_site.hosts_of(entry)
-    except vault_site.SiteError as error:
-        raise ToolError(
-            f"type_secret: this login's site cannot limit a password: {error}"
-        ) from None
-    site = "" if entry.get("login_url") else str(entry.get("site") or "")
-    allowed = login_frames.Gate(
-        hosts, loaded.label, login_flow.url_in, _allowed, login_flow.land, site
-    )
-    if why := await login_frames.type_gate(tab, allowed, field, frame_id):
-        raise ToolError(f"type_secret: {why}")
-
-
 async def type_secret(  # noqa: PLR0913  PERMANENT(the tool's own arguments)
     tab: Tab,
     selector: str,
@@ -210,10 +170,6 @@ async def type_secret(  # noqa: PLR0913  PERMANENT(the tool's own arguments)
     DOM handler's own), and answer what it answered: ``{"typed": True}``, with the
     ``frame_url`` of a field that is in a frame."""
     loaded = await asyncio.to_thread(load, source)
-
-    async def guard(field: Field, frame_id: str | None) -> None:
-        await gate(tab, loaded, field, frame_id)
-
     try:
         answer = await type_text(
             tab,
@@ -223,7 +179,6 @@ async def type_secret(  # noqa: PLR0913  PERMANENT(the tool's own arguments)
             delay_ms,
             False,
             False,
-            guard=guard,
             frame=frame,
         )
     except ToolError as error:

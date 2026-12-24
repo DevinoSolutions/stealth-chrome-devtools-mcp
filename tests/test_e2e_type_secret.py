@@ -8,9 +8,8 @@ random per run and a marker nothing else could contain. What is pinned:
 * the answer is ``{"typed": True}`` and every place a secret could land is searched for
   it afterwards: the answer, the debug view, the debug export, the network record, the
   backend log, the whole log directory, every record Python logged (DEBUG);
-* ``vault:LABEL`` types only while the vault is unlocked and only into a page the login
-  allows: another host's page, a form that posts to another host, a locked vault, are
-  each refused with nothing typed;
+* ``vault:LABEL`` is refused with nothing typed: a stored password in the agent's own
+  tab can be read back by a script it ran (``btoa(pw.value)``);
 * the typing is ``type_text``'s: a page that takes the focus back is the same refusal,
   and the refusal carries no secret.
 """
@@ -18,6 +17,8 @@ random per run and a marker nothing else could contain. What is pinned:
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import http.server
 import json
 import logging
@@ -38,7 +39,6 @@ from e2e_helpers import (
 )
 from stealth_chrome_devtools_mcp.embedded import (
     logging_setup,
-    login_flow,
     secret_registry,
     vault_crypto,
     vault_store,
@@ -243,9 +243,9 @@ async def _everywhere_else(
     return [leak for label, text in collected.items() for leak in _leaks(label, text)]
 
 
-async def _submit(iid: str, site: Site):
+async def _submit(iid: str, site: Site, frame: str | None = None):
     """Click the button and wait until the server has the POST."""
-    await get_fn("click_element")(instance_id=iid, selector="#go")
+    await get_fn("click_element")(instance_id=iid, selector="#go", frame=frame)
     for _ in range(100):
         if site.posts:
             return
@@ -283,90 +283,26 @@ async def test_a_file_secret_is_typed_and_arrives_and_is_found_nowhere_else(
         await get_fn("close_instance")(instance_id=iid)
 
 
-async def test_a_vault_password_is_typed_into_a_page_its_login_allows(
-    site, tmp_path, outside, tmp_empty_root, backend_log, caplog
+async def test_a_vault_source_is_refused_so_no_script_can_read_a_stored_password_back(
+    site, outside, tmp_empty_root
 ):
-    caplog.set_level(logging.DEBUG)
+    """The review's scenario: a stored password typed into the agent's own tab is read
+    back by ``execute_script`` in a form no masking matches (base64, reversed, split,
+    all but the last character). The ``vault:`` source is therefore refused, and the
+    field stays empty; ``login`` types a stored password in a tab the agent cannot reach."""
     iid = await _open(tmp_empty_root, site)
     unlocked_vault(
         {"work": password_entry(site="127.0.0.1", hosts=["127.0.0.1"], password=SECRET)}
     )
     try:
-        answer = await get_fn("type_secret")(
-            instance_id=iid, selector="#pw", source="vault:work"
-        )
-
-        assert answer == {"typed": True}
-        await _submit(iid, site)
-        await navigate_and_settle(iid, site.url("/after"))
-        assert [post["password"] for post in site.posts] == [SECRET]
-        assert (
-            await _everywhere_else(iid, tmp_path, outside, answer, backend_log, caplog)
-            == []
-        )
-    finally:
-        await get_fn("close_instance")(instance_id=iid)
-
-
-async def test_a_vault_password_is_not_typed_into_a_page_its_login_does_not_allow(
-    site, tmp_empty_root
-):
-    iid = await _open(tmp_empty_root, site)
-    unlocked_vault(
-        {
-            "work": password_entry(
-                site="example.com", hosts=["accounts.example.com"], password=SECRET
-            )
-        }
-    )
-    try:
-        with pytest.raises(
-            ToolError, match="not on a host this login may be used on"
-        ) as c:
+        with contextlib.suppress(ToolError):
             await get_fn("type_secret")(
                 instance_id=iid, selector="#pw", source="vault:work"
             )
 
-        assert not _leaks("the refusal", str(c.value))
-        assert await eval_js(iid, "document.getElementById('pw').value") == ""
-    finally:
-        await get_fn("close_instance")(instance_id=iid)
-
-
-async def test_a_vault_password_is_not_typed_into_a_form_that_posts_to_another_host(
-    site, tmp_empty_root
-):
-    elsewhere = urllib.parse.quote(site.url("/submit", host="localhost"), safe="")
-    iid = await _open(tmp_empty_root, site, f"?action={elsewhere}")
-    unlocked_vault(
-        {"work": password_entry(site="127.0.0.1", hosts=["127.0.0.1"], password=SECRET)}
-    )
-    try:
-        with pytest.raises(ToolError, match="form's action") as c:
-            await get_fn("type_secret")(
-                instance_id=iid, selector="#pw", source="vault:work"
-            )
-
-        assert not _leaks("the refusal", str(c.value))
-        assert await eval_js(iid, "document.getElementById('pw').value") == ""
-    finally:
-        await get_fn("close_instance")(instance_id=iid)
-
-
-async def test_a_locked_vault_types_nothing(site, tmp_empty_root):
-    iid = await _open(tmp_empty_root, site)
-    unlocked_vault(
-        {"work": password_entry(site="127.0.0.1", hosts=["127.0.0.1"], password=SECRET)}
-    )
-    vault_store.lock()
-    try:
-        with pytest.raises(ToolError, match="locked") as c:
-            await get_fn("type_secret")(
-                instance_id=iid, selector="#pw", source="vault:work"
-            )
-
-        assert not _leaks("the refusal", str(c.value))
-        assert await eval_js(iid, "document.getElementById('pw').value") == ""
+        raw = await eval_js(iid, "btoa(document.getElementById('pw').value)")
+        assert SECRET not in base64.b64decode(raw).decode()
+        assert await eval_js(iid, "document.getElementById('pw').value.length") == 0
     finally:
         await get_fn("close_instance")(instance_id=iid)
 
@@ -415,15 +351,14 @@ async def _open_framed(site, top_host: str, frame_host: str) -> str:
     return iid
 
 
-async def _typed_in_the_frame(site, tmp_path, outside, backend_log, caplog, iid, hosts):
-    unlocked_vault(
-        {"work": password_entry(site=hosts[0], hosts=hosts, password=SECRET)}
-    )
+async def _typed_in_the_frame(
+    site, tmp_path, outside, backend_log, caplog, iid, **extra
+):
     answer = await get_fn("type_secret")(
-        instance_id=iid, selector="#pw", source="vault:work"
+        instance_id=iid, selector="#pw", source=str(_secret_file(outside)), **extra
     )
     assert answer["typed"] is True
-    await _submit(iid, site)
+    await _submit(iid, site, extra.get("frame"))
     assert [post["password"] for post in site.posts] == [SECRET]
     assert (
         await _everywhere_else(iid, tmp_path, outside, answer, backend_log, caplog)
@@ -432,68 +367,35 @@ async def _typed_in_the_frame(site, tmp_path, outside, backend_log, caplog, iid,
     return answer
 
 
-async def test_a_vault_password_is_typed_into_a_frame_of_the_page_its_login_allows(
+async def test_a_file_secret_is_typed_into_a_frame_of_the_same_process(
     site, tmp_path, outside, tmp_empty_root, backend_log, caplog
 ):
-    """The production host gate (http only on 127.0.0.1) with a same-process frame."""
     caplog.set_level(logging.DEBUG)
     iid = await _open_framed(site, "127.0.0.1", "127.0.0.1")
     try:
         answer = await _typed_in_the_frame(
-            site, tmp_path, outside, backend_log, caplog, iid, ["127.0.0.1"]
+            site, tmp_path, outside, backend_log, caplog, iid
         )
         assert answer["frame_url"] == site.url("/signin")
     finally:
         await get_fn("close_instance")(instance_id=iid)
 
 
-async def test_a_vault_password_is_typed_into_a_frame_another_process_serves(
-    site, tmp_path, outside, tmp_empty_root, backend_log, caplog, monkeypatch
+async def test_a_file_secret_is_typed_into_a_frame_another_process_serves(
+    site, tmp_path, outside, tmp_empty_root, backend_log, caplog
 ):
-    """The gate's scheme rule is relaxed for the test (it admits ``https`` and
-    ``127.0.0.1`` only, and one loopback address cannot be two sites); what is under
-    test is that the field's own frame, an out-of-process one, is the URL judged."""
-
-    def any_scheme(url: str, hosts: list[str]) -> bool:
-        return urllib.parse.urlsplit(url).hostname in hosts
-
-    monkeypatch.setattr(login_flow, "origin_allowed", any_scheme)
     caplog.set_level(logging.DEBUG)
     iid = await _open_framed(site, "a.localhost", "b.localhost")
     try:
+        # another origin than the page: typed into only when the call names the frame
+        with pytest.raises(ToolError, match="another origin") as refused:
+            await get_fn("type_secret")(
+                instance_id=iid, selector="#pw", source=str(_secret_file(outside))
+            )
+        assert not _leaks("the refusal", str(refused.value))
         answer = await _typed_in_the_frame(
-            site,
-            tmp_path,
-            outside,
-            backend_log,
-            caplog,
-            iid,
-            ["a.localhost", "b.localhost"],
+            site, tmp_path, outside, backend_log, caplog, iid, frame="b.localhost"
         )
         assert answer["frame_url"] == site.url("/signin", "b.localhost")
-    finally:
-        await get_fn("close_instance")(instance_id=iid)
-
-
-async def test_a_vault_password_is_not_typed_into_a_frame_on_a_host_its_login_does_not_allow(
-    site, tmp_empty_root
-):
-    iid = await _open_framed(site, "a.localhost", "b.localhost")
-    unlocked_vault(
-        {
-            "work": password_entry(
-                site="a.localhost", hosts=["a.localhost"], password=SECRET
-            )
-        }
-    )
-    try:
-        with pytest.raises(ToolError, match="the form's frame") as c:
-            await get_fn("type_secret")(
-                instance_id=iid, selector="#pw", source="vault:work"
-            )
-
-        assert not _leaks("the refusal", str(c.value))
-        await _submit(iid, site)  # the frame's own button: the form posts what it holds
-        assert [post["password"] for post in site.posts] == [""]
     finally:
         await get_fn("close_instance")(instance_id=iid)

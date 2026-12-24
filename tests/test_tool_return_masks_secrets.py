@@ -10,7 +10,9 @@ With nothing registered it changes nothing (the same object comes back).
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -140,3 +142,67 @@ def test_a_sync_error_keeps_its_cause_chain_too():
 
     assert caught.value.__cause__ is cause
     assert MARKER not in str(caught.value)
+
+
+# ------------------------------------------------- an answer too large to inline
+
+
+def _spilled(handler, payload, tmp_path):
+    answer = handler.handle_response(payload, "page_content")
+    assert "file_path" in answer, "the payload was small enough to inline: not a spill"
+    return answer, Path(answer["file_path"]).read_text(encoding="utf-8")
+
+
+def test_a_large_answer_is_masked_before_it_is_written_to_the_spill_file(tmp_path):
+    """The review's scenario: a big page or network answer that holds a registered secret
+    was written in plain text and the caller got the file's path, so the secret was one
+    file read away from the masking that the answer itself gets."""
+    from stealth_chrome_devtools_mcp.embedded.response_handler import ResponseHandler
+
+    secret_registry.register(MARKER)
+    handler = ResponseHandler(max_tokens=50, clone_dir=str(tmp_path / "spill"))
+    payload = {"page": "filler " * 400 + f"password={MARKER}", "title": MARKER}
+
+    answer, written = _spilled(handler, payload, tmp_path)
+
+    assert MARKER not in written
+    assert secret_registry.MASK in written
+    assert MARKER not in json.dumps(answer)
+
+
+def test_the_spill_metadata_is_masked_too(tmp_path):
+    from stealth_chrome_devtools_mcp.embedded.response_handler import ResponseHandler
+
+    secret_registry.register(MARKER)
+    handler = ResponseHandler(max_tokens=50, clone_dir=str(tmp_path / "spill"))
+
+    answer = handler.handle_response(
+        {"page": "filler " * 400},
+        "page_content",
+        metadata={"url": f"https://x.example/?token={MARKER}"},
+    )
+
+    assert MARKER not in json.dumps(answer)
+    assert MARKER not in Path(answer["file_path"]).read_text(encoding="utf-8")
+
+
+def test_a_secret_that_only_appears_once_encoded_is_masked_in_the_spill(tmp_path):
+    from stealth_chrome_devtools_mcp.embedded.response_handler import ResponseHandler
+
+    secret_registry.register(MARKER)
+    handler = ResponseHandler(max_tokens=50, clone_dir=str(tmp_path / "spill"))
+    payload = {"body": "filler " * 400 + "password=Mk7-answer-marker-2c1%26%3Dx&u=1"}
+
+    _, written = _spilled(handler, payload, tmp_path)
+
+    assert "Mk7-answer-marker-2c1" not in written
+
+
+def test_nothing_registered_leaves_a_spill_as_it_was(tmp_path):
+    from stealth_chrome_devtools_mcp.embedded.response_handler import ResponseHandler
+
+    handler = ResponseHandler(max_tokens=50, clone_dir=str(tmp_path / "spill"))
+
+    _, written = _spilled(handler, {"page": "filler " * 400 + MARKER}, tmp_path)
+
+    assert MARKER in written

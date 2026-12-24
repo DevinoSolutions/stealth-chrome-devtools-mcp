@@ -2,7 +2,6 @@
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -311,7 +310,7 @@ class DOMHandler:
                     )
                     if not found:
                         raise ToolError(f"Element not found: {selector}")
-                    at = frame_reach.Reached(tab, None, None, None, found)
+                    at = frame_reach.Reached(tab, None, None, found)
                 else:
                     at = await frame_reach.find(
                         tab, selector, frame, budget, resolve_element
@@ -520,7 +519,6 @@ class DOMHandler:
         delay_ms: int = 50,
         parse_newlines: bool = False,
         shift_enter: bool = False,
-        guard: Callable[[Any, str | None], Awaitable[None]] | None = None,
         frame: str | None = None,
     ) -> bool | dict[str, Any]:
         """
@@ -543,11 +541,6 @@ class DOMHandler:
                 (for chat apps).
             frame: A part of the URL of the frame the field is in, for a selector
                 that matches in more than one (``frame_reach``).
-            guard: Called with the resolved field and the frame it is in (``None``:
-                the page itself) before the first key; it raises to stop the call.
-                ``type_secret`` (:mod:`secret_typing`) is its one user: its host
-                check runs here, so the secret goes through THIS path and not a
-                copy of it.
 
         Returns:
             bool: True \u2014 the characters were typed AND the page took them; for a
@@ -562,9 +555,6 @@ class DOMHandler:
             async with frame_reach.reach(
                 tab, selector, frame, resolve=resolve_element
             ) as at:
-                if guard is not None:
-                    await guard(at.element, at.frame_id)
-
                 await text_entry.type_lines(
                     at.tab,
                     at.element,
