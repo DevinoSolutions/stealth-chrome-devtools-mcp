@@ -235,6 +235,8 @@ def test_each_ending_of_a_provider_login_has_its_cause_and_its_fix():
         ("provider_signed_out", said.row_signed_out(google, "owner@example.com")),
         ("provider_account_missing", said.account_missing(google, 2)),
         ("provider_account_missing", said.account_missing(google, 1)),
+        ("provider_account_missing", said.account_other(google, 2)),
+        ("provider_account_missing", said.consent_unnamed(google)),
         ("provider_reauth", said.reauth(google)),
         ("provider_consent", said.consent(google)),
         ("provider_stuck", said.unreached(google)),

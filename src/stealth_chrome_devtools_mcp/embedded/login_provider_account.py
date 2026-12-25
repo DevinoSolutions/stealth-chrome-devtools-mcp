@@ -33,6 +33,16 @@ person would do on the site's sign-in page, and says plainly where it cannot:
    needs an answer (one account signed in, nothing to accept): the browser is then back
    on the site, which is asked as in step 4:
 
+   * **the entry's own account must be SEEN on a page of the provider** before a
+     consent button is pressed or ``logged_in`` is said: its chooser row pressed, or a
+     page whose visible words name it (a consent screen does; see
+     :attr:`login_providers.Provider.account_shape`: only a match leaves the page, and
+     none is noted or said). A page that names accounts and not the entry's is
+     ``needs_user`` / ``provider_account_missing`` (the count, never which), nothing
+     pressed; a consent screen that names nobody is not pressed either. A provider that
+     went straight through, with no page that names an account, ends ``logged_in`` only
+     on step 4's evidence, with ``account_confirmed: false`` and a detail saying the
+     account was not confirmed (every other ``logged_in`` says ``true``);
    * its chooser lists the signed-in accounts: the row whose account is the entry's,
      whole and with no regard to case, is pressed; none is ``needs_user`` naming only
      HOW MANY accounts were offered; a listed account the chooser calls signed out is
@@ -74,7 +84,7 @@ import json
 import time
 import urllib.parse
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from nodriver import cdp
 from nodriver.core import element as nodriver_element
@@ -144,8 +154,10 @@ NO_SESSION = (
 
 #: What the provider's page shows, as the isolated world sees it (``why`` of
 #: ``login_form.LIB_JS`` is the one definition of a control a person could use):
-#: whether a password box and an identifier box are usable, and the chooser's rows
-#: with the account each names and the words it says. Nothing else leaves the page.
+#: whether a password box and an identifier box are usable, the chooser's rows with the
+#: account each names and the words it says, and which accounts the page's visible
+#: words name (``Provider.account_shape``: only what matches leaves, lower-cased, and is
+#: never noted or said). Nothing else leaves the page.
 _PAGE_JS = (
     "(() => {"
     + login_form.LIB_JS
@@ -154,6 +166,11 @@ const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
 const matches = native(Element, 'matches');
 const rows = Array.from(document.querySelectorAll(__ROWS__))
     .filter((el) => why(el) === '').slice(0, __MAX__);
+const accountShape = new RegExp(__SHAPE__, 'g');
+const pageWords = document.body ? textIn(document.body) : '';
+const accountsNamed = new Set(
+    (pageWords.match(accountShape) || []).map((one) => one.toLowerCase()),
+);
 return {
     password: passwords.length > 0,
     identifier: inputs.some((el) => matches.call(el, __IDENTIFIER__)),
@@ -161,6 +178,7 @@ return {
         account: clean(attrOf.call(el, __ATTR__)),
         text: clean(textIn(el)),
     })),
+    named: Array.from(accountsNamed).slice(0, 20),
 };
 })()"""
 )
@@ -188,6 +206,7 @@ def _script(
         template.replace("__ROWS__", json.dumps(provider.account_selector))
         .replace("__ATTR__", json.dumps(provider.account_attr))
         .replace("__IDENTIFIER__", json.dumps(provider.identifier_selector))
+        .replace("__SHAPE__", json.dumps(provider.account_shape))
         .replace("__ACCOUNT__", json.dumps(account))
         .replace("__MAX__", str(_ROWS_MAX))
     )
@@ -236,6 +255,21 @@ def account_missing(provider: login_providers.Provider, count: int) -> str:
     return (
         f"{provider.name} offers {count} account{plural} in this browser, and none is "
         "the one this login names, so none was picked"
+    )
+
+
+def account_other(provider: login_providers.Provider, count: int) -> str:
+    plural = "" if count == 1 else "s"
+    return (
+        f"{provider.name} shows a page for {count} account{plural} in this browser, "
+        "and none is the one this login names, so nothing was pressed"
+    )
+
+
+def consent_unnamed(provider: login_providers.Provider) -> str:
+    return (
+        f"{provider.name}'s consent screen shows no account, so none is the one this "
+        "login names, and nothing was pressed"
     )
 
 
@@ -298,6 +332,26 @@ def foreign_window(provider: login_providers.Provider) -> str:
     )
 
 
+_SESSION = (
+    "the site's home page shows a session (a sign-out control and no offer to sign in)"
+)
+
+
+def signed_in_as(provider: login_providers.Provider) -> str:
+    return (
+        f"signed in through {provider.name} as the account this login names, which "
+        f"this browser was already signed in at (nothing was typed); {_SESSION}"
+    )
+
+
+def signed_in_unconfirmed(provider: login_providers.Provider) -> str:
+    return (
+        f"signed in through {provider.name}, which this browser was already signed in "
+        f"at (nothing was typed); {_SESSION}. {provider.name} showed no chooser or "
+        "page that names an account, so the account this login names was not confirmed"
+    )
+
+
 def unconfirmed(why: str) -> str:
     return f"the provider sent the browser back, but {why}; look at it"
 
@@ -314,6 +368,18 @@ def refused(provider: login_providers.Provider, code: str) -> str:
 # ----------------------------------------------------------------------- the login
 
 
+class Ended(NamedTuple):
+    """How a login ended: the outcome and the sentence, and, for ``logged_in`` through
+    a provider, whether the entry's own account was SEEN on a page of the provider (its
+    chooser row picked, or a page that names it) before the session was taken:
+    ``account_confirmed`` of the answer (:func:`login_flow._answer`). ``None``: the
+    question does not arise (the login did not sign in)."""
+
+    outcome: str
+    detail: str
+    account_confirmed: bool | None = None
+
+
 async def run(
     browser_manager: BrowserManager,
     instance_id: str,
@@ -321,7 +387,8 @@ async def run(
     entry: dict[str, object],
 ) -> login_flow.LoginResult:
     """Sign ``label``'s provider login in to ``instance_id``'s browser (the module doc).
-    ``{"outcome", "label", "detail", "closed_devtools_windows"}``; ``ToolError`` for a
+    ``{"outcome", "label", "detail", "closed_devtools_windows"}`` and, for a login that
+    signed in, ``account_confirmed``; ``ToolError`` for a
     refusal of the sealed tab (a browser or a page that fails a guard)."""
     provider = login_providers.PROVIDERS.get(str(entry.get("provider")))
     if provider is None:  # a vault edited by hand: nothing is pressed
@@ -340,7 +407,10 @@ async def run(
         )
     finally:
         login_seal.stop_keeping(instance_id, wants)
-    result = login_flow._answer(label, answer[0], answer[1], windows)
+    ended = Ended(*answer)
+    result = login_flow._answer(
+        label, ended.outcome, ended.detail, windows, ended.account_confirmed
+    )
     if not closed:
         result["detail"] = f"{result['detail']}{login_flow.UNCLOSED_NOTE}"
     return result
@@ -453,7 +523,7 @@ async def _drive(
     provider: login_providers.Provider,
     instance_id: str,
     label: str,
-) -> tuple[str, str]:
+) -> tuple[str, str] | Ended:
     """:func:`_go`, then every window of the provider it opened is closed."""
     try:
         return await _go(tab, entry, provider, instance_id, label)
@@ -467,7 +537,7 @@ async def _go(
     provider: login_providers.Provider,
     instance_id: str,
     label: str,
-) -> tuple[str, str]:
+) -> tuple[str, str] | Ended:
     site = str(entry["site"])
     scope = vault_site.DiscoveryHosts(site)  # nothing is typed: the site's own hosts
     start = str(entry.get("login_url") or f"https://{site}/")
@@ -583,8 +653,11 @@ class _Through:
     foreign: dict[str, float] = field(default_factory=dict)
     #: Whether the site's home page was asked although the provider was never read.
     asked: bool = False
+    #: Whether the entry's own account was SEEN on a page of the provider: its chooser
+    #: row pressed, or a page whose words name it (a consent screen does).
+    confirmed: bool = False
 
-    async def run(self) -> tuple[str, str]:
+    async def run(self) -> tuple[str, str] | Ended:
         started = time.monotonic()
         deadline = started + THROUGH_S
         settled: tuple[str, str] | None = None
@@ -691,15 +764,27 @@ class _Through:
             return await self._chooser(tab, rows, account, here)
         if page.get("identifier"):
             return "needs_user", signed_out(self.provider, account)
-        return await self._screen(tab, parts.path, here)
+        shown = page.get("named")
+        names = (
+            [n for n in shown if isinstance(n, str)] if isinstance(shown, list) else []
+        )
+        return await self._screen(tab, parts.path, here, names)
 
     async def _screen(
-        self, tab: Tab, path: str, here: tuple[str, str]
+        self, tab: Tab, path: str, here: tuple[str, str], names: list[str]
     ) -> tuple[str, str] | None:
         """A page that is no chooser and no sign-in: the provider's consent screen when
-        its path says so, else a page this login reads nothing on."""
+        its path says so, else a page this login reads nothing on. ``names`` are the
+        accounts its words name: a page that names accounts and not the entry's is a
+        page of another account (``needs_user``, nothing pressed); one that names the
+        entry's is where the account was seen (:attr:`confirmed`)."""
+        account = str(self.entry["account"])
+        named = any(login_providers.same_account(one, account) for one in names)
+        if names and not named:
+            return "needs_user", account_other(self.provider, len(names))
+        self.confirmed = self.confirmed or named
         if self.provider.consent_page.search(path):
-            if (done := await self._consent(tab, here)) is not None:
+            if (done := await self._consent(tab, here, named)) is not None:
                 return done
             if self.pressed == here:  # its button was pressed: that is being answered
                 return None
@@ -748,13 +833,19 @@ class _Through:
             return self._waiting(here)
         login_flow._at(f"picking the account in {self.provider.name}'s chooser")
         element = await _row(tab, self.provider, str(wanted[0]["account"]))
-        if element is not None:
-            await self._press(tab, element, "an account row", here)
+        if element is not None and await self._press(
+            tab, element, "an account row", here
+        ):
+            self.confirmed = True
         return None
 
-    async def _consent(self, tab: Tab, here: tuple[str, str]) -> tuple[str, str] | None:
+    async def _consent(
+        self, tab: Tab, here: tuple[str, str], named: bool
+    ) -> tuple[str, str] | None:
         """The provider's consent screen (the caller checked its path): ``None`` when it
-        shows no button to press yet."""
+        shows no button to press yet. Its button is pressed only when the screen itself
+        names the entry's account (``named``): consent is never given for an account
+        nobody has seen."""
         records = await login_form.link_records(tab)
         found = [
             record
@@ -765,6 +856,8 @@ class _Through:
             return None  # it may still be drawn
         if self.entry.get("allow_consent") is not True:
             return "needs_user", consent(self.provider)
+        if not named:
+            return "needs_user", consent_unnamed(self.provider)
         if not self._may_press(here):
             return self._waiting(here)
         login_flow._at(f"accepting {self.provider.name}'s consent screen")
@@ -786,7 +879,7 @@ class _Through:
         self.presses += 1
         return await _press_element(tab, element, what)
 
-    async def _back(self, url: str) -> tuple[str, str] | None:
+    async def _back(self, url: str) -> tuple[str, str] | Ended | None:
         """The browser is back on the site (at ``url``): an OAuth error in its address
         is the provider refusing; else the site's home page, the one the login found
         signed out, is judged again as it was (:func:`login_session.already`: a sign-out
@@ -803,11 +896,9 @@ class _Through:
                 return "needs_user", unconfirmed(NO_SESSION)
             self.asked = True
             return None
-        return "logged_in", (
-            f"signed in through {self.provider.name}, which this browser was already "
-            "signed in at (nothing was typed), and the site's home page shows a "
-            "session (a sign-out control and no offer to sign in)"
-        )
+        if self.confirmed:
+            return Ended("logged_in", signed_in_as(self.provider), True)
+        return Ended("logged_in", signed_in_unconfirmed(self.provider), False)
 
 
 async def _read(

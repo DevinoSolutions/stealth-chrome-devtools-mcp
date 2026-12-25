@@ -446,6 +446,8 @@ class ProviderCase:
     interstitial: bool = False  #: a page of the provider that is not recognised
     untraced: tuple[str, ...] = ()  #: words the login's trace must not hold
     deny: bool = False  #: the provider sends the visitor back with an OAuth error
+    confirmed: bool | None = None  #: ``account_confirmed``; None: True if logged_in
+    says: tuple[str, ...] = ()  #: what the detail must hold
     shape: str = "provider_site"  #: the site; "single" has a password form only
     grant: bool = False  #: the profile is signed in at the SITE before the login
     start: str = "login"
@@ -459,6 +461,7 @@ PROVIDER_CASES = [
         "signed_in",
         True,
         picked=(fakegle.OWNER,),
+        confirmed=True,
     ),
     ProviderCase(
         "found_through_the_home_page",
@@ -533,6 +536,7 @@ PROVIDER_CASES = [
         posts=("/consent",),
         consent=True,
         allow_consent=True,
+        confirmed=True,
     ),
     ProviderCase(
         "the_provider_asks_for_its_password",
@@ -551,6 +555,33 @@ PROVIDER_CASES = [
         accounts=(fakegle.OWNER,),
         auto=True,
         never=("/chooser",),
+        confirmed=False,
+        says=("showed no chooser", "was not confirmed"),
+    ),
+    ProviderCase(
+        "no_chooser_and_the_only_account_is_another_one_is_not_confirmed",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OTHER,),
+        accounts=(fakegle.OTHER,),
+        auto=True,
+        never=("/chooser",),
+        confirmed=False,
+        says=("showed no chooser", "was not confirmed"),
+    ),
+    ProviderCase(
+        "no_chooser_and_a_consent_screen_for_another_account_is_not_pressed",
+        "needs_user",
+        "provider_account_missing",
+        False,
+        accounts=(fakegle.OTHER,),
+        auto=True,
+        consent=True,
+        allow_consent=True,
+        never=("/chooser",),
+        untraced=(fakegle.OTHER,),
+        says=("none is the one this login names",),
     ),
     ProviderCase(
         "no_chooser_and_consent_straight_away_is_not_allowed",
@@ -574,6 +605,7 @@ PROVIDER_CASES = [
         consent=True,
         allow_consent=True,
         never=("/chooser",),
+        confirmed=True,
     ),
     ProviderCase(
         "a_continue_button_on_a_page_that_is_not_the_consent_screen_is_not_pressed",
@@ -696,6 +728,20 @@ async def test_provider_account(case, bed_for, monkeypatch):
         wrong.append(f"site session cookie: {signed_in}, wanted {case.cookie}")
     if tuple(bed.provider.picked) != case.picked:
         wrong.append(f"accounts picked {bed.provider.picked}, wanted {case.picked}")
+    confirmed = (
+        case.confirmed
+    )  # a login that signed in saw the account unless it says not
+    if confirmed is None and case.outcome == "logged_in":
+        confirmed = True
+    if result.get("account_confirmed") is not confirmed:
+        wrong.append(
+            f"account_confirmed {result.get('account_confirmed')!r}, wanted {confirmed!r}"
+        )
+    wrong.extend(
+        f"the detail lacks {text!r}"
+        for text in case.says
+        if text not in str(result.get("detail"))
+    )
     posted = tuple(post["path"] for post in bed.posts)
     if posted != case.posts:
         wrong.append(f"POSTs {posted}, wanted {case.posts}")

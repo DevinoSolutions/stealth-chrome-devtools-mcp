@@ -165,3 +165,104 @@ async def test_a_landing_page_whose_root_shows_no_sign_in_is_no_session(monkeypa
     assert answer[0] == "needs_user", answer
     assert f"{API}/" not in site.visits, "the landing page's own root was judged"
     assert site.visits.count(w.HOME) >= 2, "the home page was not asked again"
+
+
+# --------------------------------- the account: seen on a provider page, or not confirmed
+
+CONSENT = f"{w.GOOGLE}/signin/oauth/consent?authuser=0"
+
+
+def _consent_site(named, **entry_more):
+    """A site whose button goes to the provider's consent screen (the provider showed no
+    chooser: one account is signed in), naming the accounts in ``named``."""
+    consent = {
+        "links": [w.link("Continue", goes=f"{CALLBACK}?as=consent", index=0)],
+        "provider": {"named": named},
+    }
+    return {
+        w.HOME: _button_home,
+        CONSENT: consent,
+        f"{CALLBACK}?as=consent": {"signs_in": True},
+    }, {f"{CALLBACK}?as=consent": w.HOME}
+
+
+def _consenting(monkeypatch, named):
+    pages, redirects = _consent_site(named)
+    site = w.install(monkeypatch, pages, redirects)
+    site.lands = CONSENT
+    return site
+
+
+async def test_consent_is_not_pressed_on_a_screen_that_shows_another_account(
+    monkeypatch,
+):
+    """The profile is signed in only as ``other@``; the entry names ``owner@`` and allows
+    consent. The consent screen names ``other@``: the button was pressed for it."""
+    site = _consenting(monkeypatch, [w.OTHER])
+    answer, _trace = await _go(allow_consent=True)
+    assert site.presses() == [], "a consent button was pressed for another account"
+    assert answer[0] == "needs_user", answer
+    assert login_cause.of(*answer[:2]) == "provider_account_missing"
+    assert w.OTHER not in answer[1], "another account's address was said"
+
+
+async def test_consent_is_not_pressed_on_a_screen_that_names_no_account(monkeypatch):
+    site = _consenting(monkeypatch, [])
+    answer, _trace = await _go(allow_consent=True)
+    assert site.presses() == [], (
+        "a consent button was pressed on a screen with no account"
+    )
+    assert answer[0] == "needs_user", answer
+    assert login_cause.of(*answer[:2]) == "provider_account_missing"
+
+
+async def test_consent_is_pressed_on_the_screen_that_shows_the_entrys_account(
+    monkeypatch,
+):
+    site = _consenting(monkeypatch, [w.OWNER.upper(), w.OTHER])
+    answer, _trace = await _go(allow_consent=True)
+    assert site.presses() == [("a consent button", "Continue")]
+    assert answer[0] == "logged_in", answer
+    assert answer[2] is True, "the account was seen on the consent screen"
+
+
+async def test_a_login_that_saw_no_account_page_says_the_account_was_not_confirmed(
+    monkeypatch,
+):
+    """The provider went straight through (one account, no chooser, no consent): the
+    site now reads signed in, so the login is ``logged_in``, but no page ever named the
+    account, and the answer says so instead of claiming the entry's account."""
+    pages = {
+        w.HOME: _button_home,
+        f"{CALLBACK}?as=auto": {"signs_in": True},
+    }
+    site = w.install(monkeypatch, pages, {f"{CALLBACK}?as=auto": w.HOME})
+    site.lands = f"{CALLBACK}?as=auto"
+    answer, _trace = await _go()
+    assert answer[0] == "logged_in", answer
+    assert answer[2] is False
+    assert "not confirmed" in answer[1]
+
+
+async def test_a_picked_chooser_row_confirms_the_account(monkeypatch):
+    pages, redirects = _site([_row(w.OTHER), _row(w.OWNER)])
+    w.install(monkeypatch, pages, redirects)
+    answer, _trace = await _go()
+    assert answer[0] == "logged_in", answer
+    assert answer[2] is True
+    assert "not confirmed" not in answer[1]
+
+
+async def test_a_page_that_names_only_other_accounts_ends_the_login(monkeypatch):
+    other = f"{w.GOOGLE}/signin/v2/welcome"
+    pages = {
+        w.HOME: _button_home,
+        other: {"provider": {"named": [w.OTHER, "third@example.test"]}},
+    }
+    site = w.install(monkeypatch, pages)
+    site.lands = other
+    answer, _trace = await _go()
+    assert answer[0] == "needs_user", answer
+    assert login_cause.of(*answer[:2]) == "provider_account_missing"
+    assert "2 account" in answer[1]
+    assert site.presses() == []

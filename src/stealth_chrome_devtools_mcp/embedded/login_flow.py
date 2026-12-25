@@ -139,7 +139,9 @@ def launch_refusal(options: object, cmdline: list[str]) -> str | None:
 _T = TypeVar("_T")
 
 #: What ``run`` answers: outcome, label, detail, ``closed_devtools_windows`` (DevTools
-#: windows the login closed) and its ``trace`` (:mod:`login_trace`, never a secret).
+#: windows the login closed) and its ``trace`` (:mod:`login_trace`, never a secret); a
+#: provider login that signed in adds ``account_confirmed`` (whether the entry's own
+#: account was seen on a page of the provider).
 LoginResult = dict[str, object]
 
 
@@ -328,19 +330,30 @@ async def sealed(
     return cast("_T", answer), windows, closed
 
 
-def _answer(label: str, outcome: str, detail: str, windows: int) -> LoginResult:
+def _answer(
+    label: str,
+    outcome: str,
+    detail: str,
+    windows: int,
+    account_confirmed: bool | None = None,
+) -> LoginResult:
     """The result of a login that ended with ``outcome``: the detail gains where the
-    form was found, the freeze of a rejection, or where to read the steps."""
+    form was found, the freeze of a rejection, or where to read the steps.
+    ``account_confirmed`` is a provider login's: whether the entry's own account was
+    seen on a page of the provider before it signed in (``None``: not said)."""
     if _FORM_HOST.get():
         detail += f" (the sign-in form was found on {_FORM_HOST.get()})"
     if outcome == "rejected":
         detail += login_freeze.note(label)
-    return {
+    result: LoginResult = {
         "outcome": outcome,
         "label": label,
         "detail": detail,
         "closed_devtools_windows": windows,
     }
+    if account_confirmed is not None:
+        result["account_confirmed"] = account_confirmed
+    return result
 
 
 async def _open_sealed_tab(browser: Browser, instance_id: str) -> Tab:

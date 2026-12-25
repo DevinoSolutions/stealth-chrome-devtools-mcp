@@ -134,7 +134,11 @@ async def login(instance_id: str, label: str) -> dict[str, object]:
     Returns:
         Dict[str, Any]: outcome, label, detail, cause, next, trace (a list of steps) and
             closed_devtools_windows (how many open DevTools windows the login
-            closed in this browser). outcome is one of:
+            closed in this browser), and, for a provider login that signed in,
+            account_confirmed (true when the entry's own account was seen on a
+            page of the provider, false when the provider showed no chooser and
+            no page naming an account, so which account it signed in is not
+            known: the detail says so). outcome is one of:
             logged_in (signed in), already_logged_in (the page needed no
             sign-in), needs_totp (a one-time code is asked for, which this tool
             cannot give), needs_user (a step it cannot take: a passkey, a device

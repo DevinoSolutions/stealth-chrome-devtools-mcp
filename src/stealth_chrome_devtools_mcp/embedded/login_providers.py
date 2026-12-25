@@ -41,6 +41,10 @@ _ACCOUNT_OK = re.compile(r"[^\s\x00-\x1f\x7f]+")
 _ERROR_CODE = re.compile(r"[a-z][a-z_]{0,39}")
 
 
+#: An email address, the way every provider this release reads shows an account.
+_EMAIL = r"[^\s@<>()\[\]\"',;:]+@[^\s@<>()\[\]\"',;:]+\.[A-Za-z]{2,}"
+
+
 class Provider(NamedTuple):
     """One provider's data: all a login needs to read its pages."""
 
@@ -67,6 +71,12 @@ class Provider(NamedTuple):
     consent: re.Pattern[str]
     #: The words a chooser row says when its account is listed but no longer signed in.
     signed_out: re.Pattern[str]
+    #: What an account looks like in the VISIBLE WORDS of any other page of the
+    #: provider (a consent screen names the account it is for): a regular expression
+    #: whose source means the same in Python and in the page. Only what matches leaves
+    #: the page, and a page that shows a match that is not the entry's account is a
+    #: page of another account.
+    account_shape: str = _EMAIL
 
 
 _GOOGLE_BUTTON = re.compile(

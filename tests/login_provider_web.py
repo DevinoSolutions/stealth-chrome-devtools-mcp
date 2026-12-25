@@ -60,6 +60,7 @@ class Web:
         self.clicks: list[str] = []  #: synthetic clicks (the walk's own)
         self.pressed: list[tuple[str, str]] = []  #: real presses: (what, words)
         self.reads: list[str] = []  #: the URL of every page whose controls were read
+        self.loads = 0  #: every load is a new document (the loader id changes)
 
     def page(self):
         page = self.pages.get(self.url, {})
@@ -70,6 +71,7 @@ class Web:
         if not callable(raw) and raw.get("signs_in"):
             self.signed = True
         self.url = self.redirects.get(url, url)
+        self.loads += 1
 
     async def navigate(self, _tab, url):
         self.visits.append(url)
@@ -80,7 +82,7 @@ class Web:
         return {**NO_FORM, **self.page().get("state", {})}
 
     async def main(self, _tab):
-        return self.url, f"loader:{self.url}"
+        return self.url, f"loader:{self.loads}"
 
     async def records(self, _tab):
         self.reads.append(self.url)
@@ -96,6 +98,10 @@ class Web:
         self.clicks.append(str(element.get("text")))
         self._land(element["goes"])
         return True
+
+    def presses(self):
+        """What was pressed on the provider's pages (not the site's own button)."""
+        return [p for p in self.pressed if p[0] != "the sign-in-with button"]
 
     async def read(self, _tab, _provider):
         provider = self.page().get("provider")
