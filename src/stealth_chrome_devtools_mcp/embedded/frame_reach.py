@@ -36,6 +36,17 @@ names no frame safe:
    them, because typing into the wrong one of two sign-in forms is worse than not
    typing.
 
+5. **One rule for every tool that takes a selector.** ``type_text``, ``type_secret``,
+   ``click_element``, ``paste_text``, ``select_option``, ``upload_file``,
+   ``get_element_state``, ``query_elements`` and ``wait_for_element`` all find their
+   element here (:func:`find`, or :func:`locate` for the two that answer "nothing" and
+   do not raise), and the reading ones are no exception: what a third party's frame
+   holds is not read, any more than it is typed into, by a call that did not name it.
+   The refusal says which ``frame=`` to pass (:func:`_value`).
+6. **The wait and the frames' pass are separate budgets.** The page keeps the caller's
+   whole wait; the frames are asked once after it, so a tool's whole-call limit is that
+   wait plus :data:`FRAME_PASS_SECONDS` (:func:`call_limit`), never the wait alone.
+
 What it answers with is :class:`Reached`: the tab to act through, and the frame's URL
 without query or fragment, which is what an answer and an error may carry (a query can
 hold a token).
@@ -66,9 +77,24 @@ if TYPE_CHECKING:
 
     #: ``element_resolution.resolve_element``'s shape, as a caller hands it in.
     Resolve = Callable[..., Awaitable[Element | None]]
+    #: The state a caller waits for besides the element existing.
+    Accept = Callable[["Reached"], Awaitable[bool]]
 
 #: The longest URL an answer or an error carries.
 _URL_CAP = 200
+
+#: What a tool's whole-call limit holds beyond the wait the caller asked for: the
+#: frames' pass (a frame tree and a query per frame) and the work after it.
+FRAME_PASS_SECONDS = 15.0
+
+
+def call_limit(wait: float, floor: float) -> float:
+    """The whole-call limit of a tool that waits ``wait`` seconds for its element:
+    that wait and the frames' pass after it, and never less than ``floor`` (the
+    limit it had). A limit the wait alone uses up answers the caller a timeout in
+    place of the frames' match, or of the refusal that says which ``frame=`` to
+    pass."""
+    return max(wait + FRAME_PASS_SECONDS, floor)
 
 
 class Reached(NamedTuple):
@@ -200,8 +226,8 @@ async def _frames(tab: Tab) -> list[_Frame]:
 
 
 async def _match(frame: _Frame, selector: str, resolve: Resolve) -> Element | None:
-    """What ``selector`` matches first in ``frame`` now: one locked query, no waiting.
-    A frame that went away under the query has no match."""
+    """What ``selector`` matches first in ``frame`` now (what ``resolve`` answers): one
+    locked query, no waiting. A frame that went away under the query has no match."""
     try:
         # A probe of every frame is not the call's resolution: only the frame that is
         # chosen is remembered (``element_lineage``), and it is below.
@@ -222,45 +248,92 @@ def _listing(frames: list[_Frame]) -> str:
 
 
 async def _hits(
-    frames: list[_Frame], selector: str, resolve: Resolve
+    frames: list[_Frame],
+    selector: str,
+    resolve: Resolve,
+    accept: Accept | None = None,
 ) -> list[tuple[_Frame, Element]]:
-    matched = [(f, await _match(f, selector, resolve)) for f in frames]
-    return [(f, element) for f, element in matched if element is not None]
+    """The frames that hold ``selector`` (in a state ``accept`` takes, when given)."""
+    hits: list[tuple[_Frame, Element]] = []
+    for f in frames:
+        element = await _match(f, selector, resolve)
+        if element is not None and (
+            accept is None
+            or await accept(Reached(f.tab, shown(f.url), f.scope, element))
+        ):
+            hits.append((f, element))
+    return hits
 
 
-def _another_origin(selector: str, hits: list[tuple[_Frame, Element]]) -> ToolError:
+def _value(frame: _Frame, frames: list[_Frame]) -> str:
+    """The ``frame=`` that names ``frame``: its host, else the host and its port, else
+    with its path, the first of them that names no other frame of the page (a value
+    that names two is refused as ambiguous)."""
+    parts = urlsplit(frame.url)
+    if parts.scheme == "about":
+        return f"{parts.scheme}:{parts.path}"
+    host = parts.hostname or ""
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    names = [host, *([f"{host}:{port}"] if port else [])]
+    candidates = [*names, *(f"{name}{parts.path}" for name in names)]
+    if not host:
+        candidates = [parts.path]
+    for candidate in candidates:
+        if {f.frame_id for f in frames if _named(f, candidate)} == {frame.frame_id}:
+            return candidate
+    return candidates[-1]
+
+
+def _another_origin(
+    selector: str, hits: list[tuple[_Frame, Element]], frames: list[_Frame]
+) -> ToolError:
+    lines = "\n".join(
+        f'  {shown(f.url)}  ->  frame="{_value(f, frames)[:_URL_CAP]}"' for f, _ in hits
+    )
     return ToolError(
         f"{selector!r} is only in a frame of another origin than this page, not in "
         "its own document or in a frame of its origin, so nothing was done; pass "
         "frame= (a host or a path of the frame's URL) to act in it. The frames "
-        f"that match:\n{_listing([f for f, _ in hits])}"
+        f"that match, and the frame= that names each:\n{lines}"
     )
 
 
-async def find(
+async def locate(  # noqa: PLR0913  PERMANENT(the wait, the resolver and the state)
     tab: Tab,
     selector: str,
     frame: str | None,
     timeout: float | None,  # noqa: ASYNC109  PERMANENT(the one wait, element_resolution.poll's)
     resolve: Resolve = resolve_element,
-) -> Reached:
+    accept: Accept | None = None,
+) -> Reached | None:
+    """Where ``selector`` is, or ``None`` when nothing holds it once the wait is over.
+
+    The rule in the module docstring. ``accept`` (an async predicate on a
+    :class:`Reached`) is the state the caller waits for, besides the element existing
+    (``wait_for_element``: visible, holding a text): an element it does not take is not
+    a match, in the page or in a frame. Raises ``ToolError`` for what is not an answer
+    of "nothing": a match only another origin's frame has, a selector in more than one
+    frame, a ``frame`` that names none of the frames.
+    """
     wanted = given(frame)
 
     async def own() -> Reached | None:
         if element := await resolve(tab, selector, timeout=0):
-            return Reached(tab, None, None, element)
+            at = Reached(tab, None, None, element)
+            return at if accept is None or await accept(at) else None
         return None
 
     async def named() -> Reached | None:
-        return await _in_frames(tab, selector, wanted, resolve)
+        return await _in_frames(tab, selector, wanted, resolve, accept)
 
     if wanted is None:
         # The page for the whole wait; the frames only when it is over.
         if found := await poll(own, timeout):
             return found
-        if found := await _in_frames(tab, selector, None, resolve):
-            return found
-        raise ToolError(f"Element not found: {selector}")
+        return await _in_frames(tab, selector, None, resolve, accept)
     if found := await poll(named, timeout):
         return found
     frames = await _frames(tab)
@@ -269,24 +342,95 @@ async def find(
             f"no frame of this page has {wanted!r} in its URL, so nothing was done. "
             f"The frames:\n{_listing(frames)}"
         )
-    raise ToolError(f"Element not found: {selector} (in the frames named {wanted!r})")
+    return None
+
+
+async def find(  # noqa: PLR0913  PERMANENT(locate's arguments and the noun)
+    tab: Tab,
+    selector: str,
+    frame: str | None,
+    timeout: float | None,  # noqa: ASYNC109  PERMANENT(the one wait, element_resolution.poll's)
+    resolve: Resolve = resolve_element,
+    noun: str = "Element",
+    accept: Accept | None = None,
+) -> Reached:
+    """:func:`locate`, with ``"{noun} not found: {selector}"`` raised for no match."""
+    if found := await locate(tab, selector, frame, timeout, resolve, accept):
+        return found
+    wanted = given(frame)
+    raise ToolError(
+        f"{noun} not found: {selector}"
+        + ("" if wanted is None else f" (in the frames named {wanted!r})")
+    )
+
+
+class Locator:
+    """``element_resolution.act_on_current``'s ``locate``: finds the element as
+    :func:`find` does, and remembers where (``url``, ``tab``) for the answer and for the
+    reads the caller makes through the tab the element is on."""
+
+    def __init__(self, tab: Tab, selector: str, frame: str | None) -> None:
+        self.tab = tab
+        self.url: str | None = None
+        self._selector = selector
+        self._frame = frame
+
+    async def __call__(self, budget: float, resolve: Resolve, noun: str) -> Reached:
+        at = await find(self.tab, self._selector, self._frame, budget, resolve, noun)
+        self.tab, self.url = at.tab, at.url
+        return at
+
+
+async def locate_all(
+    tab: Tab,
+    selector: str,
+    frame: str | None,
+    timeout: float | None,  # noqa: ASYNC109  PERMANENT(the one wait, element_resolution.poll's)
+    resolve_all: Callable[..., Awaitable[list[Element]]],
+) -> tuple[Reached, list[Element]] | None:
+    """:func:`locate` for a caller that lists every match (``query_elements``):
+    where the first match is, and every match there (``resolve_all`` is
+    ``element_resolution.resolve_elements``). ``None`` when there is none."""
+    listed: dict[int, list[Element]] = {}
+
+    async def first(on: Tab, query: str, **_options: object) -> Element | None:
+        found = await resolve_all(on, query, timeout=0)
+        if not found:
+            return None
+        listed[id(found[0])] = found
+        return found[0]
+
+    at = await locate(tab, selector, frame, timeout, first)
+    return None if at is None else (at, listed[id(at.element)])
+
+
+def tagged(record: dict[str, object], url: str | None) -> dict[str, object]:
+    """``record``, with the frame it was found in when it was found in one."""
+    return record if url is None else {**record, "frame_url": url}
 
 
 async def _in_frames(
-    tab: Tab, selector: str, wanted: str | None, resolve: Resolve
+    tab: Tab,
+    selector: str,
+    wanted: str | None,
+    resolve: Resolve,
+    accept: Accept | None = None,
 ) -> Reached | None:
     """One look in the frames: the named ones (any origin), or, with no name, those of
     the page's origin, refusing by name a match only a frame of another origin has."""
     frames = [f for f in await _frames(tab) if _named(f, wanted)]
     hits = await _hits(
-        [f for f in frames if wanted is not None or f.same_origin], selector, resolve
+        [f for f in frames if wanted is not None or f.same_origin],
+        selector,
+        resolve,
+        accept,
     )
     if not hits and wanted is None:
         strangers = await _hits(
-            [f for f in frames if not f.same_origin], selector, resolve
+            [f for f in frames if not f.same_origin], selector, resolve, accept
         )
         if strangers:
-            raise _another_origin(selector, strangers)
+            raise _another_origin(selector, strangers, frames)
     if len(hits) > 1:
         raise ToolError(
             f"{selector!r} matches in more than one frame, so nothing was done; "

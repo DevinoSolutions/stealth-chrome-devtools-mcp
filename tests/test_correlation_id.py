@@ -66,6 +66,9 @@ from stealth_chrome_devtools_mcp.embedded.logging_setup import (
 # F-962 adds ONE property, on purpose, to every PAGE tool: ``tab_id`` (the
 # tab to act on; ``tab_binding.scoped``, applied by ``section_tool``). The five
 # page tools below carry it; the six instance-level ones are unchanged.
+# The element tools that take a selector gain ONE optional property, ``frame`` (the
+# frame to act in, the one ``type_text`` and ``click_element`` already had); the
+# same property moved, and nothing else, in the HARD golden.
 _GOLDEN_SCHEMA_JSON = r"""
 {
   "browser-management": {
@@ -161,6 +164,7 @@ _GOLDEN_SCHEMA_JSON = r"""
       "properties": {
         "instance_id": {"type": "string"},
         "tab_id": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
+        "frame": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},
         "limit": {"anyOf": [{}, {"type": "null"}], "default": null},
         "selector": {"type": "string"},
         "text_filter": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": null},

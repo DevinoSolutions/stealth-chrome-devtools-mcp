@@ -102,6 +102,15 @@ FORM = """<html><body><form id=f method=post action="/collect?fid={fid}">
 <button id=go>go</button></form></body></html>"""
 
 
+#: A frame with one of each control the element tools act on.
+TOOLS = """<html><body><form id=f method=post action="/collect?fid={fid}">
+<input id=pw name=pw type=text>
+<select id=sel name=sel><option value=a>A</option><option value=b>B</option></select>
+<input id=up name=up type=file>
+<div id=box>marker-box</div>
+<button id=go>go</button></form></body></html>"""
+
+
 class Site:
     def __init__(self):
         self.posts: list[dict[str, str]] = []
@@ -147,6 +156,14 @@ def site():
                 )
             elif parts.path.startswith("/form"):
                 self._send(FORM.format(fid=query.get("fid", "")))
+            elif parts.path == "/tools":
+                self._send(TOOLS.format(fid=query.get("fid", "")))
+            elif parts.path == "/sandbox-src":
+                # a sandboxed frame whose URL is on the page's own origin
+                self._send(
+                    '<html><body><iframe sandbox src="/form?fid=sbsrc" width=420 '
+                    "height=260></iframe></body></html>"
+                )
             elif parts.path == "/srcdoc":
                 inner = html.escape(FORM.format(fid="srcdoc"), quote=True)
                 sandbox = " sandbox" if query.get("sandbox") else ""
@@ -656,5 +673,179 @@ async def test_frame_names_a_host_and_never_a_substring_of_the_query(
             instance_id=iid, selector="#pw", text="marker-host", frame="localhost"
         )
         assert typed["frame_url"] == site.url("/form", "b.localhost")
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+# ------------------------------------------------ the caller's timeout and the frames
+
+
+@pytest.mark.parametrize(
+    ("top_host", "frame_host", "kind"),
+    [(t, f, i) for i, t, f in (SAME_ORIGIN, CROSS_SITE)],
+    ids=[SAME_ORIGIN[0], CROSS_SITE[0]],
+)
+async def test_a_wait_longer_than_the_whole_call_limit_still_reaches_the_frames(
+    site, tmp_empty_root, monkeypatch, top_host, frame_host, kind
+):
+    """The page keeps the whole wait, and the frames are asked after it. A whole-call
+    limit that the wait alone uses up (the default 30 s against a ``timeout`` of 35 s)
+    gave the caller a timeout instead of the frame's match or the refusal that says
+    ``frame=``. The limit is 3 s here and the wait 5 s: the same arithmetic, quickly."""
+    monkeypatch.setattr(runtime, "CDP_OPERATION_TIMEOUT", 3)
+    form = site.url("/form", frame_host, fid="slow")
+    iid = await _open(tmp_empty_root, site.top(top_host, [form]))
+    try:
+        call = get_fn("click_element")(instance_id=iid, selector="#go", timeout=5000)
+        if kind == "same-origin":
+            clicked = await call
+            assert clicked["frame_url"] == site.url("/form", frame_host)
+        else:
+            with pytest.raises(Exception, match="another origin") as caught:
+                await call
+            assert "timed out" not in str(caught.value)
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_a_sandboxed_frame_whose_url_is_the_pages_own_origin_is_another_origin(
+    site, tmp_empty_root
+):
+    """``<iframe sandbox src="/form">``: the URL is on the page's origin, the document's
+    origin is opaque. A call that named no frame must not act in it."""
+    iid = await _open(tmp_empty_root, site.url("/sandbox-src", "a.x.localhost"))
+    try:
+        for call in (
+            get_fn("type_text")(
+                instance_id=iid, selector="#pw", text="marker-sbsrc", clear_first=False
+            ),
+            get_fn("click_element")(instance_id=iid, selector="#go"),
+        ):
+            with pytest.raises(Exception, match="another origin"):
+                await call
+        assert site.posts == []
+        typed = await get_fn("type_text")(
+            instance_id=iid,
+            selector="#pw",
+            text="marker-sbsrc",
+            clear_first=False,
+            frame="/form",
+        )
+        assert typed["frame_url"] == site.url("/form", "a.x.localhost")
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+# ------------------------------------------- every tool that takes a selector, in a frame
+
+
+@KINDS
+async def test_every_element_tool_reaches_a_frame_by_the_same_rule(
+    site, tmp_empty_root, tmp_path_factory, monkeypatch, top_host, frame_host, kind
+):
+    """``wait_for_element``, ``query_elements``, ``paste_text``, ``select_option``,
+    ``upload_file`` and ``get_element_state`` take the ``frame`` the typing and clicking
+    tools take, through the same helper: the page keeps the whole wait; a frame of the
+    page's origin is then used (and the answer carries ``frame_url``); a frame of
+    another origin is refused by name and ``frame=`` reaches it. The reading tools
+    follow the same rule as the acting ones."""
+    monkeypatch.setattr(element_resolution, "_DEFAULT_WAIT_SECONDS", 1.5)
+    form = site.url("/tools", frame_host, fid="tools")
+    iid = await _open(tmp_empty_root, site.top(top_host, [form]))
+    # NOT ``tmp_path``: ``tmp_empty_root`` makes that the browser-session root.
+    upload = tmp_path_factory.mktemp("uploads") / "marker-upload.txt"
+    upload.write_text("x")
+    url = site.url("/tools", frame_host)
+    picked = named(kind, frame_host)
+    try:
+        calls = {
+            "wait_for_element": {"selector": "#box", "timeout": 1500},
+            "query_elements": {"selector": "#box"},
+            "paste_text": {"selector": "#pw", "text": "marker-paste"},
+            "select_option": {"selector": "#sel", "value": "b"},
+            "upload_file": {
+                "selector": "#up",
+                "file_paths": str(upload),
+                "timeout": 1500,
+            },
+            "get_element_state": {"selector": "#box"},
+        }
+        if kind != "same-origin":
+            for name, args in calls.items():
+                with pytest.raises(Exception, match="another origin") as caught:
+                    await get_fn(name)(instance_id=iid, **args)
+                assert url in str(caught.value), name
+                # the refusal says what to pass
+                assert f'frame="{frame_host}"' in str(caught.value), name
+            assert site.posts == []
+
+        answers = {
+            name: await get_fn(name)(instance_id=iid, frame=picked, **args)
+            for name, args in calls.items()
+        }
+
+        assert answers["wait_for_element"] == {"found": True, "frame_url": url}
+        assert [(e["text"], e["frame_url"]) for e in answers["query_elements"]] == [
+            ("marker-box", url)
+        ]
+        assert answers["paste_text"] == {"pasted": True, "frame_url": url}
+        assert answers["select_option"]["frame_url"] == url
+        assert answers["select_option"]["changed"] is True
+        assert answers["upload_file"]["frame_url"] == url
+        assert answers["upload_file"]["attached"] == 1
+        assert answers["get_element_state"]["frame_url"] == url
+        assert answers["get_element_state"]["text_all"] == "marker-box"
+
+        await get_fn("click_element")(instance_id=iid, selector="#go", frame=picked)
+        (post,) = await _posted(site)
+        assert (post["fid"], post["pw"], post["sel"]) == ("tools", "marker-paste", "b")
+        assert post["up"] == "marker-upload.txt"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
+async def test_a_page_with_no_frames_answers_every_element_tool_as_before(
+    site, tmp_empty_root, tmp_path_factory, monkeypatch
+):
+    monkeypatch.setattr(element_resolution, "_DEFAULT_WAIT_SECONDS", 1.5)
+    iid = await _open(tmp_empty_root, site.url("/tools", "a.x.localhost", fid="own"))
+    # NOT ``tmp_path``: ``tmp_empty_root`` makes that the browser-session root.
+    upload = tmp_path_factory.mktemp("uploads") / "marker-upload.txt"
+    upload.write_text("x")
+    try:
+        assert await get_fn("wait_for_element")(
+            instance_id=iid, selector="#box", timeout=1500
+        )
+        assert (
+            await get_fn("wait_for_element")(
+                instance_id=iid, selector="#nothing", timeout=800
+            )
+            is False
+        )
+        rows = await get_fn("query_elements")(instance_id=iid, selector="#box")
+        assert [(r["text"], "frame_url" in r) for r in rows] == [("marker-box", False)]
+        assert (
+            await get_fn("query_elements")(instance_id=iid, selector="#nothing") == []
+        )
+        assert (
+            await get_fn("paste_text")(
+                instance_id=iid, selector="#pw", text="marker-own"
+            )
+            is True
+        )
+        selected = await get_fn("select_option")(
+            instance_id=iid, selector="#sel", value="b"
+        )
+        assert "frame_url" not in selected
+        attached = await get_fn("upload_file")(
+            instance_id=iid, selector="#up", file_paths=str(upload), timeout=1500
+        )
+        assert "frame_url" not in attached
+        state = await get_fn("get_element_state")(instance_id=iid, selector="#box")
+        assert "frame_url" not in state
+        with pytest.raises(Exception, match="Select element not found"):
+            await get_fn("select_option")(
+                instance_id=iid, selector="#nothing", value="b"
+            )
     finally:
         await get_fn("close_instance")(instance_id=iid)
