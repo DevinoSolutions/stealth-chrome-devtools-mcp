@@ -33,12 +33,26 @@ provider's frame is (those keep their own handling in ``captcha_clicker``).
 **What it clicks (``rule``).** The first visible element a user's own
 ``captcha-rules.json`` entry (``captcha_rules``) matches on a page of its host.
 
-**What became of a click** (``judge``, the click record's ``state``): ``pending`` until
-a later scan reads the box. ``solved``: it is checked (a rule: checked, disabled, or
-gone from the page). ``unsolved``: still unchecked ``RETRY_AFTER`` seconds after the
-click, when the clicker clicks again. ``unknown``: the box left the page after the
-click (a navigation or a re-render: nothing says it passed), and every provider widget
-until its response token is read. Never guessed.
+**What became of a click** (``judge``, the click record's ``state``, for a provider's
+widget as for a box): ``pending`` until a later scan reads it. ``solved``: a box is
+checked (a rule: checked, disabled, or gone from the page); a provider's response
+token is filled, or its own checkbox reads ``aria-checked``. ``unsolved``: none of
+that ``RETRY_AFTER`` seconds after the click, when the clicker clicks again (or the
+click was dropped and retried at once), unless a provider's puzzle is on screen, which
+a person may still solve. ``unknown``: the widget left the page after the click (a
+navigation or a re-render: nothing says it passed). ``unsafe``: see below. Never
+guessed. Turnstile has no checkbox to read, so its only signal is the token.
+
+**The press, and the one check CDP cannot make atomic.** The mouse moves onto the box
+FIRST and the last check (``lands_on``) comes after the move, so a page that brings a
+frame in on ``mousemove``, ``mouseover`` or a 0 ms timer after them is seen by it and
+nothing is pressed (moving after the check, in one pipelined batch, would hide exactly
+those). What no check can see is a frame that comes in between that check and the press
+(a timer; the press's own ``pointerdown``). Right after the press (``landed_safely``)
+Chrome and the page are asked once more whether a frame or a control is where it went;
+if so the click is ``unsafe`` (``disown``), the box is never found, so never clicked,
+again, and ``get_captcha_status`` shows it. This does not prevent that press (at most
+one per box), only makes it the last.
 
 **How it looks.** In the package's isolated world of the page's main frame
 (``page_natives``: the page cannot steer an answer or see the script), through ONE
@@ -83,6 +97,9 @@ TYPES = (CHECKBOX, RULE)
 
 #: The click record's ``state``.
 PENDING, SOLVED, UNSOLVED, UNKNOWN = "pending", "solved", "unsolved", "unknown"
+#: A press after which a frame or a control was where the press went: the page swapped
+#: something in between the last check and the press. The box is never clicked again.
+UNSAFE = "unsafe"
 
 #: A box is clicked once its page has settled this long, and again when still
 #: unchecked this long after a click (the clicker's own timers, by ``kind``).
@@ -493,8 +510,13 @@ LANDS_JS = (
     + r"""
 const ref = reg.refs.get(ARGS.id);
 const el = ref ? ref.deref() : null;
-if (!el || connectivity(el) !== __YES__ || isDone(el)) return false;
-if (ARGS.kind === 'checkbox' && unsafeBox(el)) return false;
+// ``after``: asked once the press is made. Then the box is expected to have changed (it
+// is checked), and only what the press may have reached counts: a frame or a control
+// at the point, which is all there is to say of a box the page re-rendered.
+const after = ARGS.after === true;
+const gone = !el || connectivity(el) !== __YES__;
+if (!after && (gone || isDone(el))) return false;
+if (!gone && ARGS.kind === 'checkbox' && unsafeBox(el)) return false;
 let x = ARGS.x;
 let y = ARGS.y;
 let hit = elementFromPoint.call(document, x, y);
@@ -511,11 +533,14 @@ for (let depth = 0;
   if (!deeper) return false;
   hit = deeper;
 }
+if (!hit) return after;
 for (let n = hit; n; n = parent.call(n)) {
   if (n === el) return true;
-  if (behaves(n)) return false;
+  if (gone ? nodeType.call(n) === 1 && FRAMES.includes(tag.call(n)) : behaves(n)) {
+    return false;
+  }
 }
-return false;
+return after && gone;
 })()""".replace("__YES__", json.dumps(click_target.CONNECTED_YES))
 )
 
@@ -524,6 +549,11 @@ CALL_WAIT = 5.0
 
 #: Rule selectors the page refused, so each is named once, not on every scan.
 _reported: set[tuple[str, str]] = set()
+
+#: ``(type, address, label)`` of every box a press on which was followed by a frame or
+#: a control where it went (``UNSAFE``): never found, so never clicked, again, on that
+#: page or its next document, until the backend restarts.
+_banned: set[tuple[str, str, str]] = set()
 
 Record = dict[str, object]
 
@@ -632,8 +662,9 @@ async def find(tab: Tab, send: Callable[..., Awaitable[object]]) -> list[Captcha
         )
         if label is not None:
             where = _where(str(found.get("href", "")))
-            key = _key(CHECKBOX, token, where, normalize(label), seen)
-            hits.append(_hit(CHECKBOX, key, label, found, root))
+            if (CHECKBOX, where, label) not in _banned:
+                key = _key(CHECKBOX, token, where, normalize(label), seen)
+                hits.append(_hit(CHECKBOX, key, label, found, root))
     rules = captcha_rules.book.rules_for(str(root.get("host", "")))
     if rules:
         asked = [{"i": i, "selector": rule.selector} for i, rule in enumerate(rules)]
@@ -645,8 +676,9 @@ async def find(tab: Tab, send: Callable[..., Awaitable[object]]) -> list[Captcha
             for found in _records(ruled.get("rules")):
                 rule = rules[int(_number(found, "rule"))]
                 where = _where(str(found.get("href", "")))
-                key = _key(RULE, token, where, rule.selector, seen)
-                hits.append(_hit(RULE, key, rule.label, found, root))
+                if (RULE, where, rule.label) not in _banned:
+                    key = _key(RULE, token, where, rule.selector, seen)
+                    hits.append(_hit(RULE, key, rule.label, found, root))
     return hits
 
 
@@ -691,7 +723,9 @@ _CANDIDATE_JS = (
 
 def _pierced(node: cdp.dom.Node) -> Iterable[cdp.dom.Node]:
     """*node* and everything under it as Chrome (not the page) sees it: children,
-    shadow roots of any mode, frame documents and templates."""
+    shadow roots of any mode, frame documents, templates and pseudo-elements (a tick
+    drawn by ``::before``/``::after`` is the node Chrome finds under a press, with its
+    own backend id, in neither ``children`` nor the page's ``elementFromPoint``)."""
     stack = [node]
     while stack:
         current = stack.pop()
@@ -701,6 +735,7 @@ def _pierced(node: cdp.dom.Node) -> Iterable[cdp.dom.Node]:
             current.shadow_roots,
             [current.content_document],
             [current.template_content],
+            current.pseudo_elements,
         ):
             stack.extend(child for child in group or [] if child is not None)
 
@@ -720,18 +755,21 @@ def _presses_something(node: cdp.dom.Node) -> bool:
 async def _chrome_agrees(
     tab: Tab,
     hit: CaptchaHit,
-    point: tuple[float, float],
-    scroll: tuple[float, float],
+    document_point: tuple[float, float],
     send: Callable[..., Awaitable[object]],
+    after: bool = False,
 ) -> bool:
     """What the PAGE cannot hide from Chrome (F5): a closed shadow root answers
     neither ``querySelector`` nor ``elementFromPoint``, so a frame or a button in one
     is invisible to the script. Asked through the DevTools DOM, which pierces every
     root: the candidate's whole subtree holds nothing a press would trigger, and the
-    node under ``(cx, cy)`` IS in that subtree. Any failure to ask is a refusal."""
+    node under *document_point* (the press, in DOCUMENT coordinates) IS in that
+    subtree. Any failure to ask is a refusal, except ``after`` the press
+    (``landed_safely``), when it is no evidence of anything and the candidate being
+    gone leaves nothing to compare."""
     target = getattr(getattr(tab, "target", None), "target_id", None)
     if target is None:
-        return False
+        return after
     try:
         async with asyncio.timeout(CALL_WAIT):
             context = await page_natives.frame_world(tab, cdp.page.FrameId(str(target)))
@@ -748,7 +786,7 @@ async def _chrome_agrees(
             ),
         )
         if thrown is not None or answer.object_id is None:
-            return False
+            return after
         root = cast(
             "cdp.dom.Node",
             await send(
@@ -763,12 +801,12 @@ async def _chrome_agrees(
             await send(
                 tab,
                 cdp.dom.get_node_for_location(
-                    x=round(point[0] + scroll[0]), y=round(point[1] + scroll[1])
+                    x=round(document_point[0]), y=round(document_point[1])
                 ),
             ),
         )
     except (ProtocolException, TimeoutError):
-        return False
+        return after
     inside = list(_pierced(root))
     return not any(_presses_something(n) for n in inside[1:]) and any(
         n.backend_node_id == backend_id for n in inside
@@ -795,13 +833,70 @@ async def lands_on(
     )
     if answer is not True:
         return False
-    return hit.type == RULE or await _chrome_agrees(tab, hit, point, scroll, send)
+    return hit.type == RULE or await _chrome_agrees(
+        tab, hit, (point[0] + scroll[0], point[1] + scroll[1]), send
+    )
+
+
+async def landed_safely(
+    tab: Tab,
+    hit: CaptchaHit,
+    point: tuple[float, float],
+    send: Callable[..., Awaitable[object]],
+) -> bool:
+    """Asked right after the press (the same turn, nothing else sent in between):
+    whether a frame or a control is where it went. False is a finding, from the page's
+    script or from Chrome through every shadow root: the press went to something
+    that was not there at the last check. An answer that cannot be had (the page
+    navigated, the box was re-rendered, a command failed) is not one. CDP cannot make
+    the check and the press one step: this cannot stop that press, only say it
+    happened, so that it is the last."""
+    try:
+        metrics = cast(
+            "tuple[cdp.page.VisualViewport, ...]",
+            await send(tab, cdp.page.get_layout_metrics()),
+        )[4]
+        answer = await _evaluate(
+            tab,
+            send,
+            LANDS_JS,
+            {
+                "id": hit.target,
+                "x": point[0],
+                "y": point[1],
+                "kind": hit.type,
+                "after": True,
+            },
+        )
+        if answer is False:
+            return False
+        return hit.type == RULE or await _chrome_agrees(
+            tab,
+            hit,
+            (point[0] + metrics.page_x, point[1] + metrics.page_y),
+            send,
+            after=True,
+        )
+    except (ProtocolException, TimeoutError):
+        return True
+
+
+def disown(entry: dict[str, object], hit: CaptchaHit) -> None:
+    """Record the click *entry* of *hit* as ``unsafe`` and never find *hit* again."""
+    entry["state"] = UNSAFE
+    _banned.add((hit.type, hit.src, hit.label))
+    debug_logger.log_warning(
+        "captcha_checkbox",
+        "press",
+        f"a frame or a control was where the press on {hit.label!r} at {hit.src} "
+        "went: that box is not clicked again",
+    )
 
 
 def describe(hit: CaptchaHit) -> dict[str, object]:
     """What a click record says of *hit* beyond what every one does: the ``state`` it
     starts in and, for a box found in the page, what it is called."""
-    out: dict[str, object] = {"state": PENDING if hit.type in TYPES else UNKNOWN}
+    out: dict[str, object] = {"state": PENDING}
     if hit.label:
         out["label"] = hit.label
     return out
@@ -813,6 +908,16 @@ class _Judged(Protocol):
     clicks: int
     last_click: float
     entry: dict[str, object] | None
+    #: The widget's own checkbox read ``aria-checked="true"`` (a provider's).
+    checked: bool
+
+
+def supersede(entry: dict[str, object] | None) -> None:
+    """The clicker clicks a widget AGAIN while its latest click is still ``pending``
+    (a provider's dropped click, retried after ``DROPPED_AFTER``): that click did not
+    pass, which is what it is recorded as."""
+    if entry is not None and entry["state"] == PENDING:
+        entry["state"] = UNSOLVED
 
 
 def judge(
@@ -820,10 +925,15 @@ def judge(
     hits: Mapping[str, CaptchaHit],
     now: float,
     retry_after: Mapping[str, float],
+    puzzle: bool = False,
 ) -> None:
     """Settle the ``state`` of each widget's latest click from what a scan of its tab
-    saw (*widgets*, *hits*: by frame id; *now*: ``time.monotonic()``). Only a click
-    still ``pending`` or ``unknown`` is looked at, and only ever forward."""
+    saw (*widgets*, *hits*: by frame id; *now*: ``time.monotonic()``; *puzzle*: a
+    provider's puzzle is on screen). Only a click still ``pending`` or ``unknown`` is
+    looked at, and only ever forward. ``solved``: the box reads checked, or a provider's
+    response token is there or its checkbox reads checked. ``unsolved``: none of that
+    ``RETRY_AFTER`` seconds after the click, and no puzzle on screen for a person to
+    solve (a provider's click). ``unknown``: the widget is gone from the page."""
     for frame_id, widget in widgets.items():
         entry = widget.entry
         if (
@@ -834,12 +944,14 @@ def judge(
             continue
         kind, hit = str(entry["type"]), hits.get(frame_id)
         state = None
-        if hit is not None and hit.already_checked:
+        if widget.checked or (hit is not None and hit.already_checked):
             state = SOLVED
-        elif entry["state"] == PENDING and kind in TYPES:
+        elif entry["state"] == PENDING:
             if hit is None:
                 state = SOLVED if kind == RULE else UNKNOWN
-            elif now - widget.last_click >= retry_after[kind]:
+            elif now - widget.last_click >= retry_after[kind] and not (
+                puzzle and kind not in TYPES
+            ):
                 state = UNSOLVED
         if state is not None:
             entry["state"] = state

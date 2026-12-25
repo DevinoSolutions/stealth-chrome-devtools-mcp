@@ -8,9 +8,11 @@ The script itself, in real Chrome, is ``tests/test_captcha_checkbox_integration.
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
+from nodriver.core.connection import ProtocolException
 
 from fakes import FakeBrowser, FakeBrowserManager, fake_instance
 from stealth_chrome_devtools_mcp.embedded import (
@@ -25,6 +27,7 @@ from stealth_chrome_devtools_mcp.embedded.captcha_clicker import (
     CaptchaMonitor,
 )
 from test_captcha_clicker import (
+    RECAPTCHA_BFRAME,
     CaptchaTab,
     _chrome_node,
     frame,
@@ -76,6 +79,7 @@ def _quick(monkeypatch, tmp_path):
     monkeypatch.setattr(backend_registry, "STATE_DIR", tmp_path)
     monkeypatch.setattr(captcha_rules, "book", captcha_rules.RuleBook())
     monkeypatch.setattr(captcha_checkbox, "_reported", set())
+    monkeypatch.setattr(captcha_checkbox, "_banned", set())
 
 
 def manager_with(tab):
@@ -466,22 +470,22 @@ class TestTheClickerAndABoxInThePage:
         monitor.start("i1", manager_with(tab))
         await until(lambda: presses(tab))
         methods = tab.methods()
-        last_look = max(
-            i for i, m in enumerate(methods) if m == "DOM.getNodeForLocation"
-        )
-        press = next(
-            i for i, m in enumerate(methods) if m == "Input.dispatchMouseEvent"
-        )
-        # one look before the mouse moved (aim), one after it and before the press
-        assert methods.count("DOM.getNodeForLocation") >= 2
         pressed = next(
             i
             for i, f in enumerate(tab.cdp_frames)
             if f["method"] == "Input.dispatchMouseEvent"
             and f["params"]["type"] == "mousePressed"
         )
-        assert last_look < pressed
-        assert press < last_look
+        moved = next(
+            i for i, m in enumerate(methods) if m == "Input.dispatchMouseEvent"
+        )
+        looks = [
+            i for i, m in enumerate(methods[:pressed]) if m == "DOM.getNodeForLocation"
+        ]
+        # one look before the mouse moved (aim), one after it and before the press
+        assert len(looks) >= 2
+        assert looks[-1] < pressed
+        assert moved < looks[-1]
 
     async def test_a_box_that_is_already_checked_is_never_clicked(self, monitor):
         tab = CaptchaTab()
@@ -584,15 +588,263 @@ class TestTheClickerAndABoxInThePage:
         ys = sorted(round(p["y"] / 100) for p in presses(tab))
         assert ys == [1, 3]
 
-    async def test_a_provider_click_is_unknown_until_its_token_is_read(self, monitor):
+    async def test_a_provider_click_is_pending_until_its_token_is_read(self, monitor):
         tab = CaptchaTab(frame("turnstile"))
         monitor.start("i1", manager_with(tab))
         await until(lambda: presses(tab))
         click = await first_click(monitor)
-        assert click["state"] == "unknown"
+        assert click["state"] == "pending"
         assert "label" not in click
         tab.frames[0]["solved"] = True  # the response field holds a token now
         await until(lambda: click["state"] == "solved")
+
+
+PROVIDERS = ["turnstile", "recaptcha-v2", "hcaptcha"]
+
+
+def puzzle():
+    """A reCAPTCHA puzzle frame on screen (``scan`` reports ``challenge_showing``)."""
+    return frame(
+        url=RECAPTCHA_BFRAME, frame_id="F-puzzle", y=150, width=400, height=580
+    )
+
+
+class TestTheOutcomeOfAProviderClick:
+    """``state`` for the providers, from signals that need no solving: the response
+    token, the widget's own ``aria-checked``, the puzzle frame; else never guessed."""
+
+    @pytest.mark.parametrize("kind", PROVIDERS)
+    async def test_a_token_that_never_comes_is_unsolved_and_one_that_comes_is_solved(
+        self, monitor, monkeypatch, kind
+    ):
+        monkeypatch.setitem(RETRY_AFTER, kind, 0.15)
+        tab = CaptchaTab(frame(kind))
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: len(monitor.status("i1")["clicks"]) == 2)
+        first, second = monitor.status("i1")["clicks"]
+        assert first["state"] == "unsolved" and first["attempt"] == 1
+        tab.frames[0]["solved"] = True
+        await until(lambda: second["state"] == "solved")
+        assert first["state"] == "unsolved"  # an outcome is not rewritten
+
+    @pytest.mark.parametrize("kind", PROVIDERS)
+    async def test_a_widget_that_is_gone_without_a_token_is_unknown(
+        self, monitor, kind
+    ):
+        tab = CaptchaTab(frame(kind))
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        click = await first_click(monitor)
+        tab.frames.clear()  # a navigation, or the page took the widget away
+        await until(lambda: click["state"] == "unknown")
+
+    async def test_a_click_that_was_dropped_is_unsolved_when_it_is_retried(
+        self, monitor, monkeypatch
+    ):
+        """A checkbox that stays idle (never busy) after the click dropped it: the
+        retry comes at ``DROPPED_AFTER``, long before ``RETRY_AFTER``."""
+        monkeypatch.setattr(captcha_clicker, "DROPPED_AFTER", 0.05)
+        tab = CaptchaTab(frame("hcaptcha", checkbox="idle"))
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: len(monitor.status("i1")["clicks"]) == 2)
+        first, second = monitor.status("i1")["clicks"]
+        assert first["state"] == "unsolved"
+        assert second["state"] == "pending"
+
+    async def test_a_checkbox_that_reads_checked_is_solved_without_a_token(
+        self, monitor
+    ):
+        tab = CaptchaTab(frame("recaptcha-v2", checkbox="idle"))
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        click = await first_click(monitor)
+        tab.frames[0]["checkbox"] = "checked"  # aria-checked="true"
+        await until(lambda: click["state"] == "solved")
+
+    async def test_a_puzzle_on_screen_keeps_the_click_pending_then_settles_it(
+        self, monitor, monkeypatch
+    ):
+        """The checkbox did not pass and a puzzle came: a person may still solve it,
+        so nothing is called unsolved until the puzzle is gone."""
+        monkeypatch.setitem(RETRY_AFTER, "recaptcha-v2", 0.1)
+        tab = CaptchaTab(frame("recaptcha-v2"))
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        click = await first_click(monitor)
+        tab.frames.append(puzzle())
+        await scans(tab, 6)
+        await asyncio.sleep(0.3)  # well past RETRY_AFTER
+        assert click["state"] == "pending"
+        tab.frames.pop()  # the puzzle was dismissed, and no token came
+        await until(lambda: click["state"] == "unsolved")
+
+    async def test_a_token_while_a_puzzle_shows_is_solved(self, monitor, monkeypatch):
+        monkeypatch.setitem(RETRY_AFTER, "recaptcha-v2", 0.1)
+        tab = CaptchaTab(frame("recaptcha-v2"))
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        click = await first_click(monitor)
+        tab.frames.append(puzzle())
+        await scans(tab, 4)
+        tab.frames[0]["solved"] = True
+        await until(lambda: click["state"] == "solved")
+
+
+def _pseudo(backend_id, kind="before", **extra):
+    """A pseudo-element as ``DOM.describeNode`` lists it (``pseudoElements``)."""
+    return _chrome_node(f"::{kind}", backend_id, pseudoType=kind, **extra)
+
+
+class TestPseudoElements:
+    """Chrome answers the pseudo-element itself for a press on a tick drawn by
+    ``::before``/``::after`` (measured in real Chrome, with and without
+    ``includeUserAgentShadowDOM`` and ``ignorePointerEventsNone``:
+    ``tests/test_captcha_checkbox_integration.py``). The box's subtree holds it in
+    ``pseudoElements``, not in ``children``."""
+
+    @pytest.mark.parametrize(
+        "tree",
+        [
+            _chrome_node("DIV", 77, pseudoElements=[_pseudo(90)]),
+            _chrome_node("DIV", 77, pseudoElements=[_pseudo(90, "after")]),
+            # drawn by a child span's pseudo-element
+            _chrome_node(
+                "DIV", 77, [_chrome_node("SPAN", 78, pseudoElements=[_pseudo(90)])]
+            ),
+            # an appearance:none input: the box is the input
+            _chrome_node("INPUT", 77, pseudoElements=[_pseudo(90)]),
+            # a pseudo-element within a pseudo-element
+            _chrome_node(
+                "DIV",
+                77,
+                pseudoElements=[_pseudo(91, pseudoElements=[_pseudo(90, "marker")])],
+            ),
+        ],
+        ids=["before", "after", "child-span", "native-input", "nested"],
+    )
+    async def test_a_press_on_a_pseudo_element_of_the_box_lands_on_it(
+        self, monitor, tree
+    ):
+        tab = CaptchaTab()
+        tab.page_boxes = [box()]
+        tab.page_tree = tree
+        tab.page_hit = 90
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+
+    async def test_a_pseudo_element_of_another_element_is_not_the_box(self, monitor):
+        """One laid over the box that belongs to something else (not in the box's
+        subtree) is a press on that something else."""
+        tab = CaptchaTab()
+        tab.page_boxes = [box()]
+        tab.page_tree = _chrome_node("DIV", 77, pseudoElements=[_pseudo(90)])
+        tab.page_hit = 95
+        monitor.start("i1", manager_with(tab))
+        await scans(tab, 8)
+        assert presses(tab) == []
+
+    async def test_a_pseudo_element_that_holds_a_control_is_not_a_box(self, monitor):
+        tab = CaptchaTab()
+        tab.page_boxes = [box()]
+        tab.page_tree = _chrome_node(
+            "DIV",
+            77,
+            pseudoElements=[_pseudo(90, children=[_chrome_node("BUTTON", 92)])],
+        )
+        tab.page_hit = 90
+        monitor.start("i1", manager_with(tab))
+        await scans(tab, 8)
+        assert presses(tab) == []
+
+
+class SwappedTab(CaptchaTab):
+    """A page that brings a victim's frame over the box the moment it is pressed: the
+    node at the point and the page's own answer change with the press, after every
+    check that came before it. ``swap=False``: nothing changes. ``fail_after``: from
+    the press on, Chrome answers every question about the page with an error (it
+    navigated away)."""
+
+    def __init__(self, *args, swap=True, fail_after=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.swap, self.fail_after, self.pressed = swap, fail_after, False
+
+    def _reply(self, method, params):
+        if self.pressed and self.fail_after and method.split(".")[0] != "Input":
+            raise ProtocolException({"code": -32000, "message": "Cannot find context"})
+        return super()._reply(method, params)
+
+    async def send(self, cdp_obj, *args, **kwargs):
+        answer = await super().send(cdp_obj, *args, **kwargs)
+        last = self.cdp_frames[-1]
+        if (
+            last["method"] == "Input.dispatchMouseEvent"
+            and last["params"]["type"] == "mousePressed"
+        ):
+            self.pressed = True
+            if self.swap:
+                self.lands, self.page_hit = False, 9999
+        return answer
+
+
+class TestAFrameThatComesInAtThePress:
+    """CDP cannot make the check and the press one step. After the press the box is
+    looked at once more: a frame or a control where it went makes the click
+    ``unsafe`` and it is the last on that box."""
+
+    async def test_it_is_recorded_unsafe_and_the_box_is_never_clicked_again(
+        self, monitor, monkeypatch
+    ):
+        monkeypatch.setitem(RETRY_AFTER, "checkbox", 0.05)
+        tab = SwappedTab()
+        tab.page_boxes = [box()]
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        click = await first_click(monitor)
+        await until(lambda: click["state"] == "unsafe")
+        assert click["type"] == "checkbox" and click["attempt"] == 1
+        tab.lands, tab.page_hit = True, 78  # the frame went away again
+        await scans(tab, 10)
+        await asyncio.sleep(0.3)  # many times the retry
+        assert len(presses(tab)) == 1
+        assert click["state"] == "unsafe"  # final
+        assert len(monitor.status("i1")["clicks"]) == 1
+        # the box is not found at all any more, on this page or the next document
+        assert await captcha_checkbox.find(tab, captcha_clicker._send) == []
+
+    async def test_a_press_that_lands_on_the_box_is_not_unsafe(self, monitor):
+        tab = SwappedTab(swap=False)
+        tab.page_boxes = [box()]
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        click = await first_click(monitor)
+        assert click["state"] == "pending"
+        # one more look at the point, after the release, in the same turn
+        methods = tab.methods()
+        assert methods.index("Input.dispatchMouseEvent") < len(methods) - 1
+        released_at = max(
+            i
+            for i, f in enumerate(tab.cdp_frames)
+            if f["method"] == "Input.dispatchMouseEvent"
+        )
+        assert "DOM.getNodeForLocation" in methods[released_at:]
+        assert "Runtime.evaluate" in methods[released_at:]
+
+    async def test_an_answer_that_cannot_be_had_is_not_a_finding(self, monitor):
+        """The page navigated at the press: nothing says a frame was there."""
+        tab = SwappedTab(swap=False, fail_after=True)
+        tab.page_boxes = [box()]
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        click = await first_click(monitor)
+        assert click["state"] in ("pending", "unknown")
+
+    async def test_a_provider_press_is_not_asked_again(self, monitor):
+        tab = SwappedTab(frame("turnstile"))
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        click = await first_click(monitor)
+        assert click["state"] == "pending"
+        assert "DOM.describeNode" not in tab.methods()
 
 
 class TestTheClickerAndARulesFile:

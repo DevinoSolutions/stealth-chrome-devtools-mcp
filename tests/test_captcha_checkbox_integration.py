@@ -17,7 +17,17 @@ only opens it and waits. Nothing here visits a real site.
   or disabled or already-checked "I'm not a robot" box are NEVER clicked;
 * a native ``<input type=checkbox>`` with a ``<label>I am human</label>`` is clicked;
 * a ``~/.stealth-mcp/captcha-rules.json`` entry for the page's host clicks its
-  button, an entry for another host does not.
+  button, an entry for another host does not;
+* a box whose tick is DRAWN by a pseudo-element (``::before``, ``::after``, on the box,
+  on a child ``<span>``, on an ``appearance: none`` ``<input>``) is clicked: Chrome
+  answers the pseudo-element itself for a press there (measured: with and without
+  ``includeUserAgentShadowDOM`` and ``ignorePointerEventsNone``), which the box's own
+  subtree holds as a ``pseudoElement``, not a child; one drawn by ANOTHER element's
+  pseudo-element laid over the box is not clicked;
+* a page that brings a victim's frame over the box when the mouse moves onto it
+  (``mousemove``, ``mouseover``, a 0 ms timer after the move) is never pressed; one
+  that does it at the press itself (``pointerdown``, ``mousedown``) is pressed at most
+  once, the victim hears no click, and the box is ``unsafe`` and never clicked again.
 """
 
 from __future__ import annotations
@@ -185,6 +195,58 @@ HUMAN_PAGE = """<!DOCTYPE html><html><body style="margin:30px">
   document.getElementById('news').addEventListener('click', () => { window.__news += 1; });
 </script></body></html>"""
 
+#: A box whose tick is drawn by a pseudo-element. Each passes (``aria-checked`` or
+#: ``checked``) only for a TRUSTED click, which it counts.
+PSEUDO_CSS = """<style>
+  .tick { position: relative; display: block; width: 24px; height: 24px;
+          border: 2px solid #888; }
+  .tick::before, .mark::before, .plain::before { content: ''; position: absolute;
+          inset: 0; background: #06c; }
+  .after::after { content: '\\2713'; position: absolute; inset: 0; color: #06c; }
+  .mark { position: absolute; inset: 0; }
+  .native { appearance: none; -webkit-appearance: none; width: 24px; height: 24px;
+          border: 2px solid #888; position: relative; margin: 0; }
+  .native::before { content: ''; position: absolute; inset: 2px; background: #06c; }
+</style>"""
+PSEUDO_SCRIPT = """<script>
+  window.__trusted = 0;
+  const box = document.getElementById('box');
+  box.addEventListener('click', (event) => {
+    if (!event.isTrusted) return;
+    window.__trusted += 1;
+    box.setAttribute('aria-checked', 'true');
+  });
+</script>"""
+
+
+def _pseudo_page(box: str) -> str:
+    return (
+        '<!DOCTYPE html><html><body style="margin:30px">'
+        f"{PSEUDO_CSS}<form>{box}</form>{PSEUDO_SCRIPT}</body></html>"
+    )
+
+
+_LABEL = (
+    'role="checkbox" aria-checked="false" aria-label="I\'m not a robot" tabindex="0"'
+)
+PSEUDO_PAGES = {
+    # the tick is the box's own ::before, or its ::after
+    "pseudo-before": _pseudo_page(f'<div id="box" class="tick" {_LABEL}></div>'),
+    "pseudo-after": _pseudo_page(f'<div id="box" class="tick after" {_LABEL}></div>'),
+    # drawn by a child <span>'s ::before, which fills the box
+    "pseudo-span": _pseudo_page(
+        f'<div id="box" class="tick" {_LABEL}><span class="mark"></span></div>'
+    ),
+    # a native checkbox restyled with appearance:none + a pseudo-element
+    "pseudo-native": (
+        '<!DOCTYPE html><html><body style="margin:30px">'
+        f'{PSEUDO_CSS}<form><input id="box" type="checkbox" class="native" '
+        'aria-label="I am human"></form><script>window.__trusted = 0;'
+        "document.getElementById('box').addEventListener('click', (e) => {"
+        "if (e.isTrusted) window.__trusted += 1; });</script></body></html>"
+    ),
+}
+
 #: A widget the generic detector knows nothing about: a button, and a decoy the
 #: rules file names for ANOTHER host.
 RULES_PAGE = """<!DOCTYPE html><html><body style="margin:30px">
@@ -290,6 +352,62 @@ def _shadow(mode: str, inside: str, *, on_move: bool = False) -> str:
     )
 
 
+#: A victim's frame (another origin) that tells its parent every trusted event it hears.
+VICTIM2_PAGE = """<!DOCTYPE html><html><body style="margin:0">
+<button style="width:100%;height:100%;font-size:30px">Confirm transfer</button>
+<script>
+  for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click']) {
+    addEventListener(type, (event) => {
+      if (event.isTrusted) parent.postMessage('victim2:' + type, '*');
+    }, true);
+  }
+</script></body></html>"""
+
+#: When the page brings the victim's frame over the box: ``on`` is the box's event, ``then``
+#: how the swap runs (at once, or a 0 ms timer later).
+SWAP_TRIGGERS = {
+    "mousemove": ("mousemove", "swap()"),
+    "mouseover": ("mouseover", "swap()"),
+    "timer0": ("mousemove", "setTimeout(swap, 0)"),
+    "pointerdown": ("pointerdown", "swap()"),
+    "mousedown": ("mousedown", "swap()"),
+    "mouseup": ("mouseup", "swap()"),
+}
+#: The triggers that fire on the clicker's own mouse MOVE onto the box, before its last
+#: check (so it never presses), against those that fire at the press itself.
+SWAP_ON_MOVE = ("mousemove", "mouseover", "timer0")
+
+
+def _swap_page(on: str, then: str) -> str:
+    return _page(
+        _box()
+        + """<script>
+  window.__victim = {pointerdown: 0, mousedown: 0, mouseup: 0, click: 0};
+  addEventListener('message', (e) => {
+    if (typeof e.data === 'string' && e.data.startsWith('victim2:')) {
+      window.__victim[e.data.slice(8)] += 1;
+    }
+  });
+  window.__trusted = 0;
+  const box = document.querySelector('[role=checkbox]');
+  box.addEventListener('click', (e) => { if (e.isTrusted) window.__trusted += 1; });
+  const swap = () => {
+    if (window.__swapped) return;
+    window.__swapped = true;
+    const f = document.createElement('iframe');
+    f.src = '__CROSS__/victim2';
+    f.style.cssText = 'position:fixed;left:20px;top:20px;width:300px;height:80px;border:0';
+    document.body.appendChild(f);
+  };
+  box.addEventListener('__ON__', (e) => { if (e.isTrusted) { __THEN__; } });
+</script>""".replace("__ON__", on).replace("__THEN__", then)
+    )
+
+
+SWAP_PAGES = {
+    f"swap-{name}": _swap_page(on, then) for name, (on, then) in SWAP_TRIGGERS.items()
+}
+
 HOSTILE_PAGES = {
     # a victim's frame under the box, from another origin (signed in as the user)
     "jack-cross": _page(_box(FRAME.replace("__SRC__", "__CROSS__/victim"))),
@@ -318,6 +436,15 @@ HOSTILE_PAGES = {
     ),
     # a link laid over the box
     "jack-overlay": _page(_box() + OVERLAY_LINK),
+    # ANOTHER element's pseudo-element laid over the box: Chrome answers that
+    # pseudo-element for a press there, which is not in the box's own subtree
+    "jack-pseudo-overlay": _page(
+        "<style>.cover { position: absolute; left: 20px; top: 20px; width: 300px;"
+        " height: 80px; } .cover::before { content: ''; position: absolute; inset: 0;"
+        " background: rgba(0, 0, 0, 0.01); }</style>"
+        + _box()
+        + '<div class="cover"></div>'
+    ),
     # a victim's frame in the box's CLOSED shadow root: the page cannot see it
     "jack-shadow-closed": _shadow("closed", SHADOW_FRAME),
     "jack-shadow-open": _shadow("open", SHADOW_FRAME),
@@ -410,10 +537,15 @@ def pages():
             "/human": HUMAN_PAGE,
             "/rules": RULES_PAGE,
             "/victim": VICTIM_PAGE,
+            "/victim2": VICTIM2_PAGE,
             "/away": "<!DOCTYPE html><html><body>away</body></html>",
             **{
                 f"/{name}": page.replace("__CROSS__", cross)
-                for name, page in HOSTILE_PAGES.items()
+                for name, page in {
+                    **HOSTILE_PAGES,
+                    **PSEUDO_PAGES,
+                    **SWAP_PAGES,
+                }.items()
             },
         }
     )
@@ -612,3 +744,55 @@ async def test_a_box_that_hides_something_else_is_never_clicked(
         )
         assert await eval_js(iid, "return location.pathname") == f"/{name}"
         assert await _clicks(iid) == [], name
+
+
+@pytest.mark.parametrize("name", sorted(PSEUDO_PAGES))
+async def test_a_box_whose_tick_is_a_pseudo_element_is_clicked_once(
+    tmp_path, pages, name
+):
+    """Chrome answers the ``::before``/``::after`` itself for a press on the tick; the
+    box's pierced subtree holds it as a pseudo-element, not as a child."""
+    async with _browser(tmp_path) as iid:
+        await get_fn("navigate")(instance_id=iid, url=f"{pages}/{name}")
+
+        async def trusted():
+            return await eval_js(iid, "return window.__trusted")
+
+        assert await _until(trusted), f"never clicked: {await _clicks(iid)}"
+        click = await _settled_click(iid, "checkbox")
+        assert click is not None and click["state"] == "solved", await _clicks(iid)
+        await asyncio.sleep(3.0)
+        assert await eval_js(iid, "return window.__trusted") == 1
+        assert len(await _clicks(iid)) == 1
+
+
+@pytest.mark.parametrize("name", sorted(SWAP_PAGES))
+async def test_a_frame_that_comes_in_when_the_mouse_does_is_not_pressed(
+    tmp_path, pages, quick_poll, name
+):
+    """The page brings a victim's frame over the box on the clicker's own mouse move
+    (an event, or a 0 ms timer after it): the last check, which comes AFTER the move,
+    sees it and nothing is pressed. At the press itself (``pointerdown``,
+    ``mousedown``, ``mouseup``) it cannot be seen first: the press is made once, the
+    victim hears no click and no mouse button, the click is recorded ``unsafe`` and
+    the box is never clicked again."""
+    async with _browser(tmp_path) as iid:
+        await get_fn("navigate")(instance_id=iid, url=f"{pages}/{name}")
+        if name.removeprefix("swap-") in SWAP_ON_MOVE:
+            await asyncio.sleep(6.0)  # many safety polls at 0.4 s
+            assert await _clicks(iid) == [], name
+        else:
+
+            async def clicked():
+                return await _clicks(iid)
+
+            assert await _until(clicked), f"never pressed: {name}"
+            await asyncio.sleep(5.0)  # many safety polls at 0.4 s
+            clicks = await _clicks(iid)
+            assert len(clicks) == 1, (name, clicks)
+            assert clicks[0]["state"] == "unsafe", (name, clicks)
+        victim = json.loads(
+            await eval_js(iid, "return JSON.stringify(window.__victim)")
+        )
+        assert victim["click"] == 0 and victim["mousedown"] == 0, (name, victim)
+        print("VICTIM", name, victim)
