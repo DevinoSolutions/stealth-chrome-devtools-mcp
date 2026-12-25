@@ -12,9 +12,16 @@ person would do on the site's sign-in page, and says plainly where it cannot:
    :mod:`login_discover`'s walk, which here stops at the page that shows the
    provider's button, ``Ops.found``) is asked for the control that signs in WITH the
    provider (:attr:`login_providers.Provider.button`) and it is pressed;
+   The button may be on an IDENTITY page of another domain that the site's own
+   "Sign In" sent the tab to (:mod:`login_identity`), which is read and pressed on but
+   never typed on;
 3. each page of the provider that the browser then reaches is read, from the browser's
    own URL (never page script) and only when its origin is exactly the provider's
-   (:func:`login_providers.owns`):
+   (:func:`login_providers.owns`). The provider is reached in the SAME tab or, as most
+   sites' buttons do, in a POP-UP window the tab opened: such a window is kept open
+   for the login (:func:`login_seal.keep_popups`), read exactly like the tab while it
+   is on the provider's origin, and closed before the login ends. A button that opens
+   no window and moves the tab nowhere is ``provider_window_missing``:
 
    * its chooser lists the signed-in accounts: the row whose account is the entry's,
      whole and with no regard to case, is pressed; none is ``needs_user`` naming only
@@ -61,12 +68,16 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_flow,
     login_form,
     login_home,
+    login_identity,
     login_providers,
+    login_seal,
     login_session,
     login_trace,
+    tab_open,
     vault_site,
 )
 from stealth_chrome_devtools_mcp.embedded.click_target import InputSent, synthetic_click
+from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.embedded.login_frames import origin_allowed
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
@@ -87,8 +98,12 @@ PRESS_WAIT_S = 12.0
 #: screen or two. More is a loop.
 MAX_PRESSES = 4
 POLL_S = 0.4
-#: How many polls in a row the browser must be back on the site before it is asked.
-BACK_POLLS = 2
+#: How long a pressed button may leave the tab where it was, with no window of the
+#: provider opened, before the login says no window came.
+WINDOW_S = 15.0
+#: How many polls in a row the browser must be on the SAME page of the site (a
+#: redirect chain home has settled) before it is asked.
+BACK_POLLS = 3
 _TRIES = 3
 _ROWS_MAX = 50
 
@@ -213,6 +228,14 @@ def unchanged(provider: login_providers.Provider) -> str:
     )
 
 
+def window_missing(provider: login_providers.Provider) -> str:
+    return (
+        f"pressing the button that signs in with {provider.name} opened no window of "
+        f"it and did not move the tab within {WINDOW_S:g} s (a pop-up the browser did "
+        "not allow, or a button that does nothing); nothing was typed"
+    )
+
+
 def unconfirmed(why: str) -> str:
     return f"the provider sent the browser back, but {why}; look at it"
 
@@ -236,9 +259,15 @@ async def run(
             f"{login_providers.provider_problem(entry.get('provider'))}"
         )
     login_trace.note(provider=provider.name)
-    answer, windows, closed = await login_flow.sealed(
-        browser_manager, instance_id, lambda tab: _drive(tab, entry, provider)
-    )
+    login_seal.keep_popups(instance_id)
+    try:
+        answer, windows, closed = await login_flow.sealed(
+            browser_manager,
+            instance_id,
+            lambda tab: _drive(tab, entry, provider, instance_id),
+        )
+    finally:
+        login_seal.stop_keeping(instance_id)
     result = login_flow._answer(label, answer[0], answer[1], windows)
     if not closed:
         result["detail"] = f"{result['detail']}{login_flow.UNCLOSED_NOTE}"
@@ -280,13 +309,30 @@ async def _press_button(tab: Tab, provider: login_providers.Provider) -> bool:
 
 
 async def _drive(
-    tab: Tab, entry: dict[str, object], provider: login_providers.Provider
+    tab: Tab,
+    entry: dict[str, object],
+    provider: login_providers.Provider,
+    instance_id: str,
+) -> tuple[str, str]:
+    """:func:`_go`, then every window of the provider it opened is closed."""
+    try:
+        return await _go(tab, entry, provider, instance_id)
+    finally:
+        await tab_open.close_kept_popups(tab.browser, instance_id)
+
+
+async def _go(
+    tab: Tab,
+    entry: dict[str, object],
+    provider: login_providers.Provider,
+    instance_id: str,
 ) -> tuple[str, str]:
     site = str(entry["site"])
     scope = vault_site.DiscoveryHosts(site)  # nothing is typed: the site's own hosts
     start = str(entry.get("login_url") or f"https://{site}/")
     home = login_home.root(start)
     ops = login_flow.ops(tab, scope, home, site)
+    ops = ops._replace(allowed=login_identity.Gate(ops.allowed, scope))
     signed, walk = await login_session.already(ops, home)
     if signed:
         return "already_logged_in", signed
@@ -303,9 +349,10 @@ async def _drive(
             why = "no page that was looked at has one"
         return "needs_user", no_button(provider, str(why))
     login_flow._at(f"pressing the button that signs in with {provider.name}")
+    before = await login_flow._main(tab)
     if not await _press_button(tab, provider):
         return "needs_user", no_button(provider, "it went away before it was pressed")
-    return await _Through(tab, entry, provider, scope).run()
+    return await _Through(tab, entry, provider, scope, instance_id, before).run()
 
 
 @dataclass
@@ -316,8 +363,14 @@ class _Through:
     entry: dict[str, object]
     provider: login_providers.Provider
     scope: vault_site.DiscoveryHosts
-    #: Whether the tab has been on a page of the provider.
+    instance_id: str
+    #: The tab's page (address and document) just before the button was pressed.
+    before: tuple[str, str]
+    #: Whether the tab has been on a page of the provider, or a window of it was.
     seen: bool = False
+    #: Whether anything answered the press: the tab moved, a window opened, a page of
+    #: the provider was read.
+    moved: bool = False
     #: The page (its address without the query, and its document) a control was last
     #: pressed on, when, and how many presses were made in all.
     pressed: tuple[str, str] | None = None
@@ -327,27 +380,68 @@ class _Through:
     noted: tuple[str, str] | None = None
 
     async def run(self) -> tuple[str, str]:
-        deadline = time.monotonic() + THROUGH_S
-        back = 0
+        started = time.monotonic()
+        deadline = started + THROUGH_S
+        settled: tuple[str, str] | None = None
+        steady = 0
         while True:
-            url, loader = await login_flow._main(self.tab)
+            page = await login_flow._main(self.tab)
+            url, loader = page
+            self.moved = self.moved or page != self.before
             if login_providers.owns(self.provider, url):
-                self.seen, back = True, 0
-                if (done := await self._on_provider(url, loader)) is not None:
+                self.seen = self.moved = True
+                settled, steady = None, 0
+                if (done := await self._on_provider(self.tab, url, loader)) is not None:
                     return done
             elif self.seen and origin_allowed(url, self.scope):
-                back += 1
-                if back >= BACK_POLLS:
+                steady = steady + 1 if page == settled else 1
+                settled = page
+                if steady >= BACK_POLLS:
                     return await self._back(url)
             else:
-                back = 0
+                settled, steady = None, 0
+            if (done := await self._windows()) is not None:
+                return done
+            if not self.moved and time.monotonic() - started >= WINDOW_S:
+                return "needs_user", window_missing(self.provider)
             if time.monotonic() >= deadline:
                 return "needs_user", (
                     unreadable(self.provider) if self.seen else unreached(self.provider)
                 )
             await asyncio.sleep(POLL_S)
 
-    async def _on_provider(self, url: str, loader: str) -> tuple[str, str] | None:
+    async def _windows(self) -> tuple[str, str] | None:
+        """The pop-up windows the tab opened (kept open for this login by
+        :mod:`login_seal`): each one on the provider's origin is read and answered
+        like the tab; any other stays as it is, sealed, until the login ends."""
+        kept = login_seal.kept_popups(self.instance_id)
+        if not kept:
+            return None
+        browser = self.tab.browser
+        await tab_open.update_targets(browser)
+        for target in kept:
+            window = tab_open.find(browser, target)
+            if window is None:  # it closed itself: the opener goes on alone
+                continue
+            self.moved = True
+            try:
+                url, loader = await login_flow._main(window)
+            except Exception as error:  # noqa: BLE001  PERMANENT(a window that closed or is navigating under the read is read again on the next poll)
+                debug_logger.log_debug(
+                    "login_provider_account",
+                    "_windows",
+                    f"a window was not read: {type(error).__name__}",
+                )
+                continue
+            if login_providers.owns(self.provider, url):
+                self.seen = True
+                if (done := await self._on_provider(window, url, loader)) is not None:
+                    return done
+        return None
+
+    async def _on_provider(
+        self, tab: Tab, url: str, loader: str
+    ) -> tuple[str, str] | None:
         """What a page of the provider asks: ``None`` while it is not drawn yet or a
         pressed control is being answered, else the outcome that ends the login."""
         parts = urllib.parse.urlsplit(url)
@@ -355,7 +449,7 @@ class _Through:
         if self.noted != here:
             self.noted = here
             login_flow._at(f"reading a page of {self.provider.name}")
-        page = await _read(self.tab, self.provider)
+        page = await _read(tab, self.provider)
         if page is None:
             return None
         account = str(self.entry["account"])
@@ -367,10 +461,10 @@ class _Through:
         )
         login_trace.note(accounts=len(rows), identifier=page.get("identifier") is True)
         if rows:
-            return await self._chooser(rows, account, here)
+            return await self._chooser(tab, rows, account, here)
         if page.get("identifier"):
             return "needs_user", signed_out(self.provider, account)
-        return await self._consent(here)
+        return await self._consent(tab, here)
 
     def _waiting(self, here: tuple[str, str]) -> tuple[str, str] | None:
         """``None`` while a control pressed on this very page is being answered; the
@@ -383,7 +477,11 @@ class _Through:
         return self.pressed != here and self.presses < MAX_PRESSES
 
     async def _chooser(
-        self, rows: list[dict[str, object]], account: str, here: tuple[str, str]
+        self,
+        tab: Tab,
+        rows: list[dict[str, object]],
+        account: str,
+        here: tuple[str, str],
     ) -> tuple[str, str] | None:
         wanted = [
             row
@@ -397,13 +495,13 @@ class _Through:
         if not self._may_press(here):
             return self._waiting(here)
         login_flow._at(f"picking the account in {self.provider.name}'s chooser")
-        element = await _row(self.tab, self.provider, str(wanted[0]["account"]))
+        element = await _row(tab, self.provider, str(wanted[0]["account"]))
         if element is not None:
-            await self._press(element, "an account row", here)
+            await self._press(tab, element, "an account row", here)
         return None
 
-    async def _consent(self, here: tuple[str, str]) -> tuple[str, str] | None:
-        records = await login_form.link_records(self.tab)
+    async def _consent(self, tab: Tab, here: tuple[str, str]) -> tuple[str, str] | None:
+        records = await login_form.link_records(tab)
         found = [
             record
             for record in records
@@ -416,18 +514,20 @@ class _Through:
         if not self._may_press(here):
             return self._waiting(here)
         login_flow._at(f"accepting {self.provider.name}'s consent screen")
-        element = await login_form.link_element(self.tab, found[0])
+        element = await login_form.link_element(tab, found[0])
         if element is not None:
-            await self._press(element, "a consent button", here)
+            await self._press(tab, element, "a consent button", here)
         return None
 
-    async def _press(self, element: Element, what: str, here: tuple[str, str]) -> bool:
-        """Press ``element`` if the browser says the tab is still on the provider's
+    async def _press(
+        self, tab: Tab, element: Element, what: str, here: tuple[str, str]
+    ) -> bool:
+        """Press ``element`` if the browser says ``tab`` is still on the provider's
         pages; the press is noted so it is not made again on this page."""
-        url, _loader = await login_flow._main(self.tab)
+        url, _loader = await login_flow._main(tab)
         if not login_providers.owns(self.provider, url):
             return False
-        await debug_port_guard.verify_clean(self.tab.browser)
+        await debug_port_guard.verify_clean(tab.browser)
         self.pressed, self.pressed_at = here, time.monotonic()
         self.presses += 1
         return await synthetic_click(element, what, InputSent())
