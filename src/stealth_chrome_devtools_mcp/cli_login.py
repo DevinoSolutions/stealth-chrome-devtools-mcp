@@ -363,14 +363,30 @@ def _new_secret(what: str) -> str:
 
 
 def _password(args: argparse.Namespace) -> str:
+    """The new password, typed twice or read from stdin. The tools refuse an ordinary
+    one at the door; a person is let keep it and told once (naming no value)."""
     if args.password_stdin:
-        line = sys.stdin.readline().rstrip("\r\n")
-        if not line:
+        password = sys.stdin.readline().rstrip("\r\n")
+        if not password:
             raise _RefusedError(
                 "--password-stdin: stdin had no password on its first line"
             )
-        return line
-    return _new_secret(f"password for {args.label}")
+    else:
+        password = _new_secret(f"password for {args.label}")
+    from stealth_chrome_devtools_mcp.embedded import secret_registry
+
+    if secret_registry.protocol_word_refusal(password):
+        print(
+            cli_style.warn(
+                "warning: this password is an ordinary word, so it will be masked "
+                "wherever it appears in tool answers (URLs and page text that "
+                "contain it will read [vault-secret]); a longer one with a capital, "
+                "a digit or a symbol avoids that",
+                sys.stderr,
+            ),
+            file=sys.stderr,
+        )
+    return password
 
 
 # ----------------------------------------------------------------------- vault

@@ -87,12 +87,19 @@ def test_a_timed_secret_too_short_to_mask_is_ignored():
 @pytest.mark.parametrize(
     "word", ["true", "FALSE", "null", "success", "error", "result", "Typed"]
 )
-def test_a_word_of_the_servers_answers_is_never_registered(word):
-    secret_registry.register(word)
+def test_a_word_of_the_servers_answers_is_never_typed_registered_but_a_stored_one_is_masked(
+    word,
+):
+    """The door refuses it and ``register_for`` (a typed secret) holds nothing; one that a
+    vault already STORES is masked everywhere, as any stored password is."""
     secret_registry.register_for(word, 60)
 
     assert secret_registry.redact(f"the answer is {word}") == f"the answer is {word}"
     assert secret_registry.protocol_word_refusal(word, "that password")
+
+    secret_registry.register(word)
+
+    assert word not in secret_registry.redact(f"the answer is {word}")
 
 
 def test_a_tool_parameter_name_is_a_protocol_word_once_a_tool_has_it():

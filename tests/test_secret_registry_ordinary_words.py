@@ -1,14 +1,16 @@
-"""A secret that is ordinary text must not be masked INSIDE longer strings.
+"""An ordinary secret is refused at the door; one that is HELD is masked everywhere.
 
-A stored or typed secret equal to a fragment this server's own answers are made of
-(``https``, ``html``, ``json``, ``text``) used to be replaced wherever it occurred, so
-every URL in every answer read ``[vault-secret]://a.com`` until a person changed the
-password. The rule, in the one home (``secret_registry.ordinary_secret_refusal``): a secret
-is refused, and never substring-registered, when it is a piece of this server's own
-vocabulary (tool parameter names, URL and content-type words) or only 4-7 lowercase letters.
+A secret equal to a fragment this server's own answers are made of (``https``,
+``html``, ``json``, ``text``) or only 4-7 lowercase letters would rewrite every URL it
+is a piece of, so a NEW one is refused by one sentence (``secret_registry.
+protocol_word_refusal``, the one home) and a typed one is never registered. A password
+the vault already stores is masked as a substring wherever it travels, whatever it is:
+a leaked password is worse than a garbled answer.
 """
 
 from __future__ import annotations
+
+import urllib.parse
 
 import pytest
 
@@ -66,27 +68,40 @@ def test_a_typed_fragment_never_rewrites_a_url_or_an_answer(word):
     assert secret_registry.redact(URL_LINE) == URL_LINE
 
 
-@pytest.mark.parametrize("word", ["https", "html", "json", "text"])
-def test_a_stored_fragment_masks_only_the_whole_value_not_the_text_around_it(word):
+@pytest.mark.parametrize("word", ["Element", "Secret", "monkey", "https"])
+def test_a_stored_ordinary_value_is_masked_everywhere_it_travels(word):
+    """A password already in the vault is masked as a SUBSTRING, whatever it is: a leaked
+    password is worse than a garbled answer. Every shape a reviewer found leaking."""
+    # the server's vocabulary as a running backend holds it (tool and parameter names)
+    secret_registry.note_protocol_words(["type_secret", "extract_element_styles"])
     secret_registry.register(word)  # a vault entry stored before the rule
+    mask = secret_registry.MASK
+    quoted = urllib.parse.quote(word, safe="")
+    shapes = [
+        f"password={word}&x=1",
+        f'{{"password":"{word}"}}',
+        f"?pw={word}",
+        f'value="{word}"',
+        f"%22{quoted}%22",
+        f"{word}\\nnext",  # a JSON-escaped newline right after it
+        f"{word}2 {word}_ x{word}x",
+        f"a monkeys' {word}s wrench",
+        word,
+    ]
+    for shape in shapes:
+        out = secret_registry.redact(shape)
+        assert word not in out, (shape, out)
+        assert mask in out, (shape, out)
+    assert secret_registry.redact_value({"k": word, "u": URL_LINE}, keys=False)[
+        "k"
+    ] == (mask)
 
-    assert secret_registry.redact(URL_LINE) == URL_LINE
-    assert secret_registry.redact(word) == secret_registry.MASK
-    assert secret_registry.redact_value({"k": word, "u": URL_LINE}, keys=False) == {
-        "k": secret_registry.MASK,
-        "u": URL_LINE,
-    }
 
+def test_a_stored_https_garbles_urls_by_design_the_door_is_where_it_is_refused():
+    secret_registry.register("https")
 
-def test_a_stored_short_word_is_masked_as_a_whole_token_only():
-    secret_registry.register("monkey")
-
-    assert secret_registry.redact("pw is monkey.") == f"pw is {secret_registry.MASK}."
-    assert secret_registry.redact("a monkeys' wrench") == "a monkeys' wrench"
-    assert secret_registry.redact("xmonkeyx monkey_ monkey2") == (
-        "xmonkeyx monkey_ monkey2"
-    )
-    assert secret_registry.redact("monkey") == secret_registry.MASK
+    assert secret_registry.redact(URL_LINE) != URL_LINE
+    assert secret_registry.protocol_word_refusal("https", "that password")
 
 
 def test_a_stored_ordinary_value_keeps_the_idle_fast_path_honest():

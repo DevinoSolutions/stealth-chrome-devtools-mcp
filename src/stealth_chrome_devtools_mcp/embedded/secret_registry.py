@@ -18,12 +18,12 @@ of defence, and this is the second.
 
 **Ordinary secrets.** A value that is a piece of this server's own vocabulary
 (``https``, ``json``, a parameter name) or only 4-7 lowercase letters would, masked as
-a substring, rewrite every URL and answer that carries the fragment, so a tool
-refuses it
-(:func:`protocol_word_refusal`) and :func:`register_for` ignores it. One already STORED
-(a vault entry from before the rule) is held in a weaker form instead of dropped: a
-vocabulary fragment is masked only where it is the WHOLE string (a value, a log line),
-a short word only as a whole token (not touching a letter, digit or ``_``).
+a substring, rewrite every URL and answer that carries the fragment. That is dealt with
+at the DOOR and nowhere else: a tool refuses such a NEW value
+(:func:`protocol_word_refusal`) and :func:`register_for` ignores one, so it is never
+held. A value that IS held (a vault entry stored before the rule, a ``type_secret``
+value) is masked as a substring everywhere, whatever it is: a leaked password is worse
+than a garbled answer, so there is no weaker form for it.
 
 **Cost when idle.** With nothing registered :func:`redact` returns the SAME
 string object after one truthiness check, so the logging factory and the debug
@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import re
 import threading
 import time
 import traceback
@@ -146,13 +145,6 @@ _protocol_words: set[str] = {
 #: A value of this many letters or more is not "a short word".
 SHORT_WORD_MAX = 8
 
-#: Held in a weaker form: ``_exact`` is masked only when the whole string is the value,
-#: ``_tokens`` only as a whole token. See the module docstring.
-_exact: frozenset[str] = frozenset()
-_tokens: re.Pattern[str] | None = None
-#: Whether anything at all is held (one truthiness check for the idle fast path).
-_active = False
-
 
 class Secret:
     """One secret string that cannot be rendered by accident.
@@ -180,47 +172,27 @@ class Secret:
         raise TypeError("a Secret cannot be pickled or copied")
 
 
-def _is_ordinary(value: str) -> str | None:
-    """``"vocabulary"`` when ``value`` is, or is a piece of, a word this server's own
-    answers are made of; ``"short"`` when it is only 4 to :data:`SHORT_WORD_MAX` - 1
-    lowercase ASCII letters; else ``None``."""
+def _is_ordinary(value: str) -> bool:
+    """Whether ``value`` is, or is a piece of, a word this server's own answers are made
+    of, or is only 4 to :data:`SHORT_WORD_MAX` - 1 lowercase ASCII letters."""
     lowered = value.lower()
     if any(lowered in word for word in tuple(_protocol_words)):
-        return "vocabulary"
-    if value.isascii() and value.isalpha() and value.islower():
-        return "short" if len(value) < SHORT_WORD_MAX else None
-    return None
+        return True
+    return (
+        value.isascii()
+        and value.isalpha()
+        and value.islower()
+        and (len(value) < SHORT_WORD_MAX)
+    )
 
 
 def _rebuild() -> None:
-    """Set the needles from what is registered and what a block holds. Called with
+    """Set :data:`_needles` from what is registered and what a block holds. Called with
     ``_lock`` held."""
-    global _needles, _exact, _tokens, _active  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
+    global _needles  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
     held = _registered | _scoped.keys() | _timed.keys()
-    strong: set[str] = set()
-    exact: set[str] = set()
-    short: set[str] = set()
-    for original in held:
-        kind = _is_ordinary(original)
-        if kind is None:
-            strong |= _forms(original)
-        elif kind == "vocabulary":
-            exact |= _forms(original)
-        else:
-            short |= _forms(original)
-    _needles = tuple(sorted(strong, key=lambda form: (-len(form), form)))
-    _exact = frozenset(exact)
-    ordered = sorted(short, key=lambda form: (-len(form), form))
-    _tokens = (
-        re.compile(
-            r"(?<![A-Za-z0-9_])(?:"
-            + "|".join(map(re.escape, ordered))
-            + r")(?![A-Za-z0-9_])"
-        )
-        if ordered
-        else None
-    )
-    _active = bool(_needles or _exact or _tokens)
+    forms = {form for original in held for form in _forms(original)}
+    _needles = tuple(sorted(forms, key=lambda form: (-len(form), form)))
 
 
 def register(value: str) -> None:
@@ -229,7 +201,7 @@ def register(value: str) -> None:
     global _registered  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
     if not isinstance(value, str) or len(value) < MIN_LENGTH:
         return
-    with _lock:  # an ordinary one is held weakly (_rebuild), never as a substring
+    with _lock:
         _registered = _registered | {value}
         _rebuild()
 
@@ -245,11 +217,7 @@ def register_for(value: object, seconds: float) -> None:
     (:func:`protocol_word_refusal`) is ignored. A vault lock (:func:`clear`) leaves it
     masked until its own deadline: it is in the page, not in the vault.
     ``clear(timed=True)`` forgets it."""
-    if (
-        not isinstance(value, str)
-        or len(value) < MIN_LENGTH
-        or _is_ordinary(value) is not None
-    ):
+    if not isinstance(value, str) or len(value) < MIN_LENGTH or _is_ordinary(value):
         return
     deadline = time.monotonic() + seconds
     with _lock:
@@ -282,11 +250,7 @@ def protocol_word_refusal(value: object, what: str = "a secret") -> str | None:
     BEFORE registering or storing ``value``: ``type_secret`` does, and ``add_login`` /
     ``edit_login`` call it through ``vault_store.password_problem`` with
     ``what="that password"``. Names no value."""
-    if (
-        isinstance(value, str)
-        and len(value) >= MIN_LENGTH
-        and _is_ordinary(value) is not None
-    ):
+    if isinstance(value, str) and len(value) >= MIN_LENGTH and _is_ordinary(value):
         return (
             f"{what} is too ordinary to mask safely: it is only {MIN_LENGTH} to "
             f"{SHORT_WORD_MAX - 1} lowercase letters, or a word this server uses in "
@@ -344,16 +308,9 @@ def clear(*, timed: bool = False) -> None:
 def redact(text: str) -> str:
     """``text`` with every registered value (and encoded form) replaced by
     :data:`MASK`. The same object when nothing is registered."""
-    if not _active:
-        return text
-    if text in _exact:
-        return MASK
     for needle in _needles:
         if needle in text:
             text = text.replace(needle, MASK)
-    tokens = _tokens
-    if tokens is not None and tokens.search(text):
-        text = tokens.sub(MASK, text)
     return text
 
 
@@ -362,7 +319,7 @@ def redact_bytes(data: bytes) -> bytes:
     nothing matched. For a body that is about to be encoded (base64, a file): a mask
     applied to the encoded form finds nothing. Bytes that are not UTF-8 survive
     unmatched stretches exactly (``surrogateescape``)."""
-    if not _active or not data:
+    if not _needles or not data:
         return data
     text = data.decode("utf-8", errors="surrogateescape")
     masked = redact(text)
@@ -379,7 +336,7 @@ def redact_value(value: object, *, keys: bool = True) -> object:
     are the protocol the caller reads it by, and a secret that equalled one would rename
     it in every answer.
     """
-    if not _active:
+    if not _needles:
         return value
     if isinstance(value, str):
         return redact(value)
@@ -415,7 +372,7 @@ def redact_args(args: tuple[object, ...]) -> tuple[object, ...]:
     """A log record's ``args`` with the secret removed. A non-string argument
     that RENDERS a secret (a dict, an exception) is replaced by its redacted
     text; everything else, numbers included, is left for ``%d`` to format."""
-    if not _active:
+    if not _needles:
         return args
     changed = False
     out: list[object] = []
@@ -450,7 +407,7 @@ def redact_record(record: logging.LogRecord) -> None:
     (``exc_text``, which ``logging.Formatter`` reuses), because an exception's
     MESSAGE is in it and is not ``msg`` or ``args``.
     """
-    if not _active:
+    if not _needles:
         return
     if record.exc_info and not record.exc_text:
         rendered = "".join(traceback.format_exception(*record.exc_info)).rstrip()
