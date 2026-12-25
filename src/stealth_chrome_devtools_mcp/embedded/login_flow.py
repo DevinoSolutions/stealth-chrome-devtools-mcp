@@ -669,7 +669,7 @@ async def _find_form(
         if _has_form(state, url):
             return login_discover.Found(state, url, str(login_url))
         stopped = await _no_form(tab, hosts, str(login_url), url)
-        home = login_home.walk_root(str(login_url), hosts)
+        home = login_home.walk_root(str(login_url))
         if stopped[0] != "needs_user" or not origin_allowed(home, hosts):
             return stopped
         budget = login_discover.FALLBACK_BUDGET_S

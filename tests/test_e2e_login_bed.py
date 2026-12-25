@@ -45,6 +45,7 @@ from e2e_helpers import (
 from stealth_chrome_devtools_mcp.embedded import (
     backend_registry,
     display_context,
+    login_home,
     tool_runtime,
     vault_crypto,
     vault_store,
@@ -170,6 +171,8 @@ def _isolated(tmp_empty_root, tmp_path, monkeypatch):
     monkeypatch.setattr(vault_store, "VAULT_PATH", vault_dir / "vault.json")
     monkeypatch.setattr(vault_store, "AUDIT_PATH", vault_dir / "audit.jsonl")
     monkeypatch.setenv(LOOPBACK_ENV, "1")
+    # a real site's walk starts from its https root; the bed's site is its own root
+    monkeypatch.setattr(login_home, "walk_root", login_home.root)
     get_settings.cache_clear()
     reset()
     yield tmp_empty_root
