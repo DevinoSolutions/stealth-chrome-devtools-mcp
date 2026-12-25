@@ -105,3 +105,73 @@ async def test_a_form_that_shows_up_still_wins_over_the_early_signal(
 async def test_without_an_early_signal_the_wait_runs_to_its_end(quick_reads):
     state, _url = await login_flow._wait_for(None, 0.05, login_flow._has_form)
     assert not login_flow._has_form(state, _url)
+
+
+# ------------------------------------------- a username is not submitted alone too early
+
+NOTHING = {"username": True, "password": False, "otp": False}
+DRAWN = {"username": True, "password": True, "otp": False}
+
+
+def _wait_that_sees(later, asked):
+    async def wait_for(_tab, seconds, ready, hosts):
+        asked.append((seconds, ready(later, ""), hosts))
+        return later, "https://a.example/"
+
+    return wait_for
+
+
+async def test_a_young_page_with_only_a_username_is_waited_on_for_a_password(
+    monkeypatch,
+):
+    """A one-form page still drawing its password field and an identifier-first page
+    look the same until the document has settled: Enter on the first posts the
+    username alone. The wait is on the condition (the field), bounded by the settle."""
+    aged(monkeypatch, 500)
+    asked, said = [], []
+    state = await login_settle.late_password(
+        None, NOTHING, ["a.example"], _wait_that_sees(DRAWN, asked), said.append
+    )
+    assert state == DRAWN
+    assert asked == [(pytest.approx(login_settle.SETTLE_S - 0.5), True, ["a.example"])]
+    assert said and "password" in said[0]
+
+
+async def test_a_young_page_that_draws_no_password_keeps_its_first_reading(monkeypatch):
+    aged(monkeypatch, 500)
+    state = await login_settle.late_password(
+        None, NOTHING, [], _wait_that_sees(NOTHING, []), lambda _step: None
+    )
+    assert state is NOTHING
+
+
+@pytest.mark.parametrize("shown", [DRAWN, {**NOTHING, "password": False, "otp": True}])
+async def test_a_page_that_already_shows_its_next_field_is_not_waited_on(
+    monkeypatch, shown
+):
+    aged(monkeypatch, 100)
+    asked = []
+    state = await login_settle.late_password(
+        None, shown, [], _wait_that_sees(NOTHING, asked), lambda _step: None
+    )
+    assert state is shown
+    assert asked == []
+
+
+async def test_a_settled_page_is_not_waited_on(monkeypatch):
+    aged(monkeypatch, int(login_settle.SETTLE_S * 1000))
+    asked = []
+    state = await login_settle.late_password(
+        None, NOTHING, [], _wait_that_sees(DRAWN, asked), lambda _step: None
+    )
+    assert state is NOTHING
+    assert asked == []
+
+
+async def test_outside_a_login_nothing_is_waited_on():
+    asked = []
+    state = await login_settle.late_password(
+        None, NOTHING, [], _wait_that_sees(DRAWN, asked), lambda _step: None
+    )
+    assert state is NOTHING
+    assert asked == []

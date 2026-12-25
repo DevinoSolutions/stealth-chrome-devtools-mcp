@@ -14,6 +14,15 @@ URL, and outside a login it is never true, so the wait stays as long as it was.
 A page still loading when it is called empty is loaded again, and the second wait is
 whatever is left of the first one's budget (never less than ``RELOAD_WAIT_S``), so a
 slow page that would have shown its form inside the old wait still does.
+
+The same signal answers a second question (:func:`late_password`): a form with a
+username and no password yet is either an identifier-first page or a one-form page
+still drawing its password field. Pressing Enter on the second posts the username
+alone (the site answers with an error, or a lockout counts it). Nothing on the page
+says which it is until it has had :data:`SETTLE_S`, so a username is not submitted
+alone before the document is that old; a password field that shows up inside the wait
+turns the page into the one-form kind. An identifier-first page costs the rest of
+that window (a few seconds) once per login.
 """
 
 from __future__ import annotations
@@ -25,6 +34,8 @@ from nodriver import cdp
 from stealth_chrome_devtools_mcp.embedded import login_trace
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from nodriver import Tab
 
 #: How long the main document must have been current, with no form and no frame,
@@ -49,3 +60,31 @@ def said(waited_s: float) -> str:
         f"{int(waited_s * 1000)} ms, so it is loaded again now instead of waiting "
         f"for it"
     )
+
+
+async def late_password(
+    tab: Tab,
+    state: dict[str, bool],
+    hosts: list[str],
+    wait_for: Callable[
+        [Tab, float, Callable[[dict[str, bool], str], bool], list[str]],
+        Awaitable[tuple[dict[str, bool], str]],
+    ],
+    at: Callable[[str], None],
+) -> dict[str, bool]:
+    """``state``, or the later reading that shows the password (or one-time code) field
+    a young page was still drawing. ``state`` as it is when it already shows one, when
+    the document is older than :data:`SETTLE_S` (or this is no login), or when none
+    appears by then. ``wait_for`` is ``login_flow._wait_for``: it polls a condition,
+    it does not sleep for a time."""
+    since = login_trace.since_load()
+    if state["password"] or state["otp"] or since is None:
+        return state
+    left = SETTLE_S - since[0] / 1000
+    if left <= 0:
+        return state
+    at("waiting for a password field the page may still be drawing")
+    later, _url = await wait_for(
+        tab, left, lambda seen, _u: bool(seen["password"] or seen["otp"]), hosts
+    )
+    return later if later["password"] or later["otp"] else state

@@ -13,8 +13,8 @@ OUTCOME, never a credential: ``logged_in``, ``already_logged_in``, ``needs_totp`
    ``tab_binding``, so the network interceptor and dynamic hooks never arm it;
 3. navigate to the entry's ``login_url`` and wait up to :data:`FIELD_WAIT_S` for a
    field (:mod:`login_form`); an entry with no ``login_url`` (T-22231) opens its site's
-   home page and, unless that is a session (:mod:`login_session`),
-   finds the form itself (:mod:`login_discover`), as does one that shows none;
+   home page and, unless that is a session (:mod:`login_session`), finds the form
+   itself (:mod:`login_discover`), as does one that shows none;
 4. before EACH field, re-read that frame's URL from the browser (not from page
    script) and require :func:`origin_allowed`; a page that fails it gets nothing
    typed and the call raises;
@@ -625,14 +625,6 @@ def _edit(flags: str) -> str:
     return login_cause.command(f"stealthy login edit {_LABEL.get() or 'LABEL'} {flags}")
 
 
-def _no_form_found(site: str, why: str) -> tuple[str, str]:
-    return (
-        "needs_user",
-        f"no sign-in form was found on {site} ({why}); a person can give the "
-        f"sign-in page with {_edit('--login-url https://...')}",
-    )
-
-
 async def _find_form(
     tab: Tab, entry: dict[str, object], hosts: list[str]
 ) -> login_discover.Found | tuple[str, str]:
@@ -705,7 +697,11 @@ def _unfound(
     the site this login does not allow), else why there was none."""
     if isinstance(found, login_discover.Blocked):
         return login_frames.not_allowed(_LABEL.get(), hosts, found.host, _SITE.get())
-    return _no_form_found(site, found)
+    return (
+        "needs_user",
+        f"no sign-in form was found on {site} ({found}); a person can give the "
+        f"sign-in page with {_edit('--login-url https://...')}",
+    )
 
 
 async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
@@ -724,6 +720,7 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
     if refusal := await _framed_elsewhere(tab, hosts, state):
         return refusal
     if state["username"]:
+        state = await login_settle.late_password(tab, state, hosts, _wait_for, _at)
         field = await _type_into(tab, "username", entry["username"], hosts)
         if field is None:
             return "needs_user", "the username field did not take all of the typed text"

@@ -119,7 +119,6 @@ CASES = [
         "late_password",
         **IN,
         posts=1,
-        red="the username is submitted alone before the password field appears",
     ),
     Case(
         "newegg_both",

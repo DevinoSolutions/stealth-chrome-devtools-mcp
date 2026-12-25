@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Login bed: a late password field and a login URL on another origin
+
+- **`login`: a username is no longer submitted alone while the page may still be drawing its password field.** A form with a username and no password yet is either an identifier-first page or a one-form page whose script adds the password field a moment later; Enter on the second posted the username alone, the page came back, and the password was typed into a form whose username was empty. The login now waits on the condition (a password or one-time-code field showing), bounded by the 3 s the document needs to count as settled (`login_settle.late_password`); an identifier-first page costs the rest of that window once. Bed case `late_password` (was `xfail`), `tests/test_login_settle.py`.
+- **`login`: when the entry's `login_url` shows no form, the look at the site's home page (and the walk after it) starts from that URL's own origin, not from `https://<host>/`.** For a real site nothing changes (https, default port); on any other origin (the bed's loopback pages) the home page was a page the site never served, so a signed-in profile read as `needs_user` / `no_form` instead of `already_logged_in`. Bed case `reauth` (was `xfail`), `tests/test_login_already_signed_in.py`. A second bed case, `reauth_page`, pins the password re-entry page itself: the password is typed there once and the login ends `logged_in`.
+
 ### Typing: a field in a frame, a secret typed unseen, a focus that is taken back, the shots folder
 
 Each item has a test that failed before its fix (`tests/test_e2e_frame_reach.py`, `tests/test_frame_scope_and_reach_hermetic.py`, `tests/test_e2e_type_secret.py`, `tests/test_type_secret_source.py`, `tests/test_tool_return_masks_secrets.py`, `tests/test_e2e_type_text_focus_theft.py`, `tests/test_screenshot_shots_folder.py`).
