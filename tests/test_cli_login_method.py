@@ -15,7 +15,7 @@ from vault_helpers import PASSPHRASE, reset
 
 USER = "someone@example.test"
 GMAIL = "person@gmail.test"
-MENU = "choice (1-4; Enter is 1): "
+MENU = "choice (1-5; Enter is 1): "
 ONE_ACCOUNT = "choice (1-2; Enter is 1): "  # the account, and "another account"
 
 
@@ -107,7 +107,7 @@ def test_an_answer_that_is_no_choice_is_asked_again(term):
     code = term.run("add", "amazon.ca", typed=["9", "x", "2", ""], hidden=[PASSPHRASE])
     assert code == 0
     assert term.asked == [MENU, MENU, MENU, ONE_ACCOUNT]
-    assert "choose a number from 1 to 4" in term.out
+    assert "choose a number from 1 to 5" in term.out
 
 
 # ---------------------------------------------------- an account that is there

@@ -55,6 +55,24 @@ CAUSES: dict[str, str] = {
     "signed-in session",
     "timed_out": "the login ran out of its time and was stopped",
     "browser_not_ready": "the browser could not be used safely for a vault login",
+    # a provider login that stores no password (``login_provider_account``): the
+    # browser's own session at the provider is used, and nothing is ever typed there
+    "provider_button_missing": "the site shows no button for signing in with the "
+    "provider, so nothing was pressed",
+    "provider_signed_out": "the browser is not signed in at the provider, so nothing "
+    "was pressed or typed there",
+    "provider_account_missing": "the provider does not offer the account this login "
+    "names, so no account was picked",
+    "provider_reauth": "the provider asks for its password or another check, so "
+    "nothing was typed there",
+    "provider_consent": "the provider shows a consent screen and this login does not "
+    "allow pressing it, so nothing was pressed",
+    "provider_window_missing": "the provider's window did not open when the site's "
+    "button was pressed, so nothing more was pressed",
+    "provider_button_in_frame": "the site's button for the provider is drawn inside "
+    "the provider's own frame, which this login does not press, so nothing was pressed",
+    "provider_stuck": "the browser did not get through the provider's pages, so it was "
+    "stopped",
     "other": "the login stopped for a reason this list does not name",
 }
 
@@ -81,6 +99,19 @@ _FIX: dict[str, str] = {
     "timed_out": _WATCH,
     "browser_not_ready": _WHY,
     "other": _WHY,
+    "provider_button_missing": "`stealthy login edit {label} --login-url https://...`",
+    "provider_signed_out": "sign in to the provider by hand, as the account this "
+    "login names, once, in the default browser (a headed spawn_browser(session="
+    '"default")), then run the login again',
+    "provider_account_missing": "sign in to the provider as the account this login "
+    "names, by hand, in the default browser, or name the right one with "
+    "`stealthy login edit {label} --account EMAIL`",
+    "provider_reauth": "sign in to the provider again by hand, in the default "
+    "browser (it asked for its password or another check), then run the login again",
+    "provider_consent": "`stealthy login edit {label} --allow-consent`",
+    "provider_stuck": _WATCH,
+    "provider_window_missing": _WATCH,
+    "provider_button_in_frame": "`stealthy login edit {label} --login-url https://...`",
 }
 
 # Each rule: (cause, outcome or None, a phrase of the sentence or None). First wins.
@@ -95,6 +126,18 @@ _RULES: tuple[tuple[str, str | None, str | None], ...] = (
     ("vault_locked", "locked", None),
     ("unknown_login", None, "no stored login named"),
     ("frozen", None, "is frozen so it is not retried"),
+    ("provider_signed_out", "needs_user", "is not signed in in this browser"),
+    ("provider_account_missing", "needs_user", "none is the one this login names"),
+    ("provider_reauth", "needs_user", "asks for its password or another check"),
+    ("provider_consent", "needs_user", "shows a consent screen"),
+    ("provider_button_missing", "needs_user", "button for signing in with"),
+    ("provider_window_missing", "needs_user", "opened no window of"),
+    ("provider_button_in_frame", "needs_user", "inside a frame that belongs to"),
+    ("provider_stuck", "needs_user", "which was closed unread"),
+    ("provider_stuck", "needs_user", "did not reach the provider's"),
+    ("provider_stuck", "needs_user", "was not a page this login reads"),
+    ("provider_stuck", "needs_user", "did not change after a control"),
+    ("not_confirmed", "needs_user", "the provider sent the browser back, but"),
     ("covered_by_dialog", None, "a dialog is open over the page"),
     ("form_unreadable", None, "could not be read to check where it sends"),
     ("host_not_allowed", None, "does not allow"),

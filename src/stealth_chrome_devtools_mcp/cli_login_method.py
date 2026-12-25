@@ -10,6 +10,7 @@ only ``--via LABEL`` made one, and a person had to know the label. Here ``add`` 
       2  Google
       3  Microsoft
       4  LinkedIn
+      5  Google, already signed in in this browser (no password stored)
 
 ``1`` (or Enter) is the login it always was. A provider is then matched to the
 account logins the vault holds for it (a password login whose site is the provider's):
@@ -20,11 +21,15 @@ a login of its own, so the next site that signs in with it asks nothing. An acco
 whose hosts lack one the provider asks for its password on (``vault add google.com``
 has no ``accounts.google.com``) is used as it is, with the command that records it.
 ``--with NAME`` answers the question on the command line, and is how a script says it.
+The last choice stores NO password: it asks for the Google account the browser is signed
+in as and adds a provider login that names it (``cli_login_account``, whose flags
+``--provider`` and ``--account`` also say it on the command line).
 
 The question is asked only at a terminal and only when the command line has not
 already said (``--via``, ``--user``, ``--login-url``, ``--password-stdin``). A provider
-login is written with the passphrase, never through an unlocked backend: the backend's
-passphrase-less add takes a NEW password login and nothing else.
+login that signs in THROUGH another login is written with the passphrase, never through
+an unlocked backend: the backend's passphrase-less add takes a NEW password login or a
+provider login with an account and nothing else.
 
 Nothing here changes what the vault stores or how a login runs: the entries are the
 ``password`` and ``provider`` entries ``vault_store`` always validated. Its own module
@@ -71,6 +76,9 @@ CHOICES = (PASSWORD, *PROVIDERS)
 
 def add_flag(parser: argparse.ArgumentParser) -> None:
     """``--with``, on ``add``'s parser."""
+    from stealth_chrome_devtools_mcp import cli_login_account
+
+    cli_login_account.add_flags(parser)
     parser.add_argument(
         "--with",
         dest="method",
@@ -121,6 +129,8 @@ def _stray(args: argparse.Namespace) -> list[str]:
     """The flags that say a login has its own username and password."""
     given = (
         ("--via", args.via),
+        ("--provider", args.provider),
+        ("--account", args.account),
         ("--login-url", args.login_url),
         ("--host", args.host),
         ("--home-url", args.home_url),
@@ -136,7 +146,7 @@ def ask(args: argparse.Namespace) -> str | None:
 
     ``--with`` decides when given (and refuses the flags of the other kind); else the
     question is asked, at a terminal, when the command line has not already said."""
-    from stealth_chrome_devtools_mcp import cli_login_site
+    from stealth_chrome_devtools_mcp import cli_login_account, cli_login_site
     from stealth_chrome_devtools_mcp.cli_login import _fill, _RefusedError
 
     method = getattr(args, "method", None)
@@ -155,12 +165,15 @@ def ask(args: argparse.Namespace) -> str | None:
             )
         return str(method)
     said = method or args.via or args.user or args.login_url or args.password_stdin
-    if said or not secret_prompt.has_terminal():
+    if said or cli_login_account.wanted(args) or not secret_prompt.has_terminal():
         return None
     _fill(args, cli_login_site.ADD_QUESTIONS)  # the site first: the question names it
     rows = [(PASSWORD, "username and password")]
     rows += [(key, provider.name) for key, provider in PROVIDERS.items()]
+    rows.append((cli_login_account.CHOICE, cli_login_account.ROW))  # last: 1-4 stay put
     chosen = _menu(f"how do you sign in to {args.site}?", rows)
+    if chosen == cli_login_account.CHOICE:
+        cli_login_account.ask_account(args)  # the way in is told by args.provider
     return chosen if chosen in PROVIDERS else None
 
 

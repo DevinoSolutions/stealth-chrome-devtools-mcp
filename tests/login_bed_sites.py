@@ -256,6 +256,13 @@ REAUTH_PASSWORD = """<h1>Sign in</h1><p>Alice <a href="/__S__/switch">Change</a>
 
 ALERT = '<div role="alert">Your password is incorrect</div>'
 
+#: A site whose only sign-in is "Continue with Fakegle", a provider on the bed's OTHER
+#: listener (``login_bed_provider``). Its ``/callback`` signs in only for a code the
+#: provider issued.
+FAKEGLE_LOGIN = """<h1>Sign in to Shop</h1>
+<p><a id=fg href="__OTHER__/authorize?back=__MAIN__/callback">Continue with Fakegle</a></p>
+<p><a href="/about">About</a></p>"""
+
 #: shape -> the body of its ``/<shape>/login`` page (signed out).
 LOGIN_PAGES = {
     "single": ONE_FORM,
@@ -279,6 +286,9 @@ LOGIN_PAGES = {
     "newegg_both": ONE_FORM,
     "newegg_register_only": ONE_FORM,
     "newegg_frame": NEWEGG_FRAME_TOP,
+    "provider_site": FAKEGLE_LOGIN,
+    "provider_frame": '<iframe src="__OTHER__/gsi/button" width=300 height=60></iframe>',
+    "identity_site": ONE_FORM,  # never shown: ``login_bed_identity`` serves its pages
 }
 SHAPES = (*LOGIN_PAGES, "reauth", "reauth_page")
 
@@ -290,13 +300,21 @@ class Bed:
         assert shape in SHAPES, shape
         self.shape = shape
         self.gets: list[str] = []
+        #: The requests the PROVIDER's listener got (a path of the site's or the identity
+        #: host's that ends the same, as ``/authorize`` does, is not one of them).
+        self.provider_gets: list[str] = []
         self.posts: list[dict[str, str]] = []
         self.sessions: set[str] = set()
+        self.provider = None  #: a ``login_bed_provider.FakeProvider`` on ``other``
+        #: a ``login_bed_identity.IdentitySite``: the site's own pages, and the
+        #: identity host's on ``identity``
+        self.idp = None
         self.main: http.server.ThreadingHTTPServer | None = None
         self.other: http.server.ThreadingHTTPServer | None = None
+        self.identity: http.server.ThreadingHTTPServer | None = None
 
-    def url(self, path: str, *, other: bool = False) -> str:
-        server = self.other if other else self.main
+    def url(self, path: str, *, other: bool = False, identity: bool = False) -> str:
+        server = self.identity if identity else self.other if other else self.main
         assert server is not None
         return f"http://127.0.0.1:{server.server_port}{path}"
 
@@ -306,15 +324,19 @@ class Bed:
     def fetched(self, suffix: str) -> bool:
         return any(path.split("?")[0].endswith(suffix) for path in self.gets)
 
+    def provider_fetched(self, suffix: str) -> bool:
+        return any(path.split("?")[0].endswith(suffix) for path in self.provider_gets)
+
     def start(self) -> None:
         handler = _handler(self)
         self.main = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        for server in (self.main, self.other):
+        self.identity = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        for server in (self.main, self.other, self.identity):
             threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def stop(self) -> None:
-        for server in (self.main, self.other):
+        for server in (self.main, self.other, self.identity):
             if server is not None:
                 server.shutdown()
                 server.server_close()
@@ -348,10 +370,29 @@ def _handler(bed: Bed):
                 body.replace("/__S__/", "/")
                 .replace("__U__", user)
                 .replace("__OTHER__", bed.url("", other=True))
+                .replace("__MAIN__", bed.url(""))
+            )
+
+        def _provider_request(self):
+            """Whether this request is for the provider (the ``other`` listener of a bed
+            that has one): the provider's pages are served by it."""
+            return bed.provider is not None and (
+                self.server.server_port == bed.other.server_port
+            )
+
+        def _identity_request(self):
+            """Whether this request is for the identity host (the third listener)."""
+            return bed.idp is not None and (
+                self.server.server_port == bed.identity.server_port
             )
 
         def do_GET(self):
             bed.gets.append(self.path)
+            if self._provider_request():
+                bed.provider_gets.append(self.path)
+                return bed.provider.get(self, bed)
+            if self._identity_request():
+                return bed.idp.identity_get(self, bed)
             shape, sub = bed.shape, self.path.split("?")[0].strip("/")
 
             def fill(body):
@@ -362,6 +403,13 @@ def _handler(bed: Bed):
                 return self._send(200, "SIGNED-IN" if signed_in else "SIGNED-OUT")
             if sub == "grant":
                 return self._send(200, "granted", [self._session(shape)])
+            if bed.idp is not None and bed.idp.site_get(self, bed, sub, signed_in):
+                return None
+            if sub == "callback" and bed.provider is not None:
+                code = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
+                if code.get("code") in bed.provider.codes:
+                    return self._go("/home", [self._session(shape)])
+                return self._send(403, "no", title="Refused")
             if sub == "home":
                 if not signed_in:
                     return self._go("/login")
@@ -438,6 +486,8 @@ def _handler(bed: Bed):
             )
             path = self.path.split("?")[0]
             bed.posts.append({"path": path, **fields})
+            if self._provider_request():
+                return bed.provider.post(self, fields)
             shape, sub = bed.shape, path.strip("/")
             if sub == "user":
                 step = self._fill(shape, PASSWORD_STEP, fields.get("username", ""))

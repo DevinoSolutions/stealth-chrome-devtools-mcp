@@ -14,15 +14,18 @@ holds the passphrase.
   file (and changes nothing), ``400`` for a malformed request.
 * ``POST /_stealth/vault/lock``: drops the key. ``{"locked": true}``.
 * ``GET /_stealth/vault/status``: ``{"exists", "unlocked", "expires_in"}``.
-* ``POST /_stealth/vault/add`` body ``{"label", "entry"}``: a NEW password login,
-  added by the backend that holds the unlocked vault, so a person at a terminal need
-  not type the passphrase again (``stealthy vault add``). **Add only.** The entry is
-  the plain password login the CLI builds (``kind``, ``site``, ``username``,
-  ``password``, ``show_username`` and, for a sign-in page, ``login_url`` and ``hosts``):
-  any other field (``frozen``, ``via``, ``allow_consent``...), a provider, a label the
-  vault already has, an invalid entry or a key in the body is refused, so nothing
-  existing can be overwritten, edited, unfrozen or removed this way, and a login that
-  moves where an existing password is typed is never created. Every host the entry
+* ``POST /_stealth/vault/add`` body ``{"label", "entry"}``: a NEW login, added by the
+  backend that holds the unlocked vault, so a person at a terminal need not type the
+  passphrase again (``stealthy vault add``). **Add only.** The entry is the plain
+  password login the CLI builds (``kind``, ``site``, ``username``, ``password``,
+  ``show_username`` and, for a sign-in page, ``login_url`` and ``hosts``), or a provider
+  login that holds no secret and names the account the browser is signed in as at the
+  provider (``kind`` ``"provider"``, ``site``, ``provider``, ``account``, optionally
+  ``allow_consent`` and ``login_url``): any other field (``frozen``, ``via``...), a
+  provider login that signs in through another login, a label the vault already has, an
+  invalid entry or a key in the body is refused, so nothing existing can be overwritten,
+  edited, unfrozen or removed this way, and a login that moves where an existing
+  password is typed is never created. Every host the entry
   names (with a sign-in page or without) and its sign-in page's host must be the site
   or a subdomain of it: a login for a page or a host on another site is a person's, with
   the passphrase (``stealthy login add``). It needs the key the
@@ -37,12 +40,13 @@ holds the passphrase.
   login in the backend that holds the unlocked vault, so a person or an agent with no
   terminal can set one up (``stealthy login edit``, the ``edit_login`` tool).
   ``changes`` holds only what :data:`vault_edit.BACKEND_FIELDS` names (``password``,
-  ``username``, ``login_url``, ``home_url``, ``hosts``, ``via``, ``allow_consent`` and
-  ``unfreeze``); never ``site`` or ``show_username``, and a change that would let the
-  login be typed on a host it did not allow before is refused, whether or not the same
-  change replaces the password (``vault_store.edit_entry`` is the one write and the one
-  judge). Answers ``{"edited": true, "fields": [names], "hosts": [...],
-  "login_url_host": host|null}`` (where the password may now be typed) or ``409``
+  ``username``, ``login_url``, ``home_url``, ``hosts``, ``via``, ``provider``,
+  ``account``, ``allow_consent`` and ``unfreeze``); never ``site`` or
+  ``show_username``, and a change that would let the login be typed on a host it did
+  not allow before is refused, whether or not the same change replaces the password
+  (``vault_store.edit_entry`` is the one write and the one judge). Answers
+  ``{"edited": true, "fields": [names], "hosts": [...], "login_url_host":
+  host|null}`` (where the password may now be typed) or ``409``
   ``{"error", "reason"}`` with a reason of ``locked``, ``tainted``, ``missing``,
   ``widens``, ``invalid`` or ``changed``, ``400`` for a request it will not take. The
   error names fields and rules, never a value, and the new password is masked by
@@ -104,6 +108,10 @@ EDIT_PATH = "/_stealth/vault/edit"
 LIST_PATH = "/_stealth/vault/list"
 DISCOVER_PATH = "/_stealth/vault/discover"
 
+#: The fields of a provider login that holds no secret: nothing else is accepted.
+_ACCOUNT_FIELDS = frozenset(
+    ("kind", "site", "login_url", "provider", "account", "allow_consent")
+)
 #: The fields of a plain password login the CLI builds: nothing else is accepted.
 _ADD_FIELDS = frozenset(
     (
@@ -174,16 +182,26 @@ def _parse_add(body: object) -> tuple[str, dict[str, object]] | str:
     label, entry = body["label"], body["entry"]
     if not isinstance(label, str) or not isinstance(entry, dict):
         return "'label' must be a string and 'entry' an object"
-    if not set(entry) <= _ADD_FIELDS or entry.get("kind") != "password":
-        return "only a plain password login is added this way"
+    account = entry.get("kind") == "provider"
+    if entry.get("kind") not in ("password", "provider") or not set(entry) <= (
+        _ACCOUNT_FIELDS if account else _ADD_FIELDS
+    ):
+        return (
+            "only a plain password login or a provider account login is added this way"
+        )
+    if account and not {"provider", "account"} <= set(entry):
+        return "a provider login needs a provider and an account"
     new = {**entry, "frozen": None}
+    if account:
+        del new["frozen"]  # a provider login is never frozen
     try:
         vault_store.validate({label: new})
     except ValueError:
         return "the entry is not valid"
-    return vault_store.password_problem(new["password"]) or (
-        vault_store.entry_site_problem(new) or (label, new)
-    )
+    problem = (
+        None if account else vault_store.password_problem(new["password"])
+    ) or vault_store.entry_site_problem(new)
+    return problem or (label, new)
 
 
 def _add_refusal(refusal: Exception) -> tuple[str, str]:
@@ -212,7 +230,9 @@ async def _add(request: Request) -> Response:
         return _bad_request(parsed)
     label, entry = parsed
     try:
-        with secret_registry.scoped(entry["password"]):  # a login that is kept keeps it
+        with secret_registry.scoped(
+            entry.get("password")
+        ):  # a login that is kept keeps it
             count = vault_store.add_entry(label, entry)
     except ValueError:  # not reached for what _parse_add let through; never a 500
         return _bad_request("the entry is not valid")
@@ -225,9 +245,7 @@ async def _add(request: Request) -> Response:
     ) as refusal:
         reason, why = _add_refusal(refusal)
         return JSONResponse({"error": why, "reason": reason}, status_code=409)
-    return JSONResponse(
-        {"added": True, "entries": count, **vault_store.where_typed(entry)}
-    )
+    return JSONResponse({"added": True, "entries": count, **vault_store.shown(entry)})
 
 
 def _parse_edit(body: object) -> tuple[str, dict[str, object]] | str:

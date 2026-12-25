@@ -382,7 +382,11 @@ async def arm_popups(
         # the moment before the close lands.
         if str(info.opener_id) in state.internal:
             state.internal.add(str(info.target_id))
-            login_seal.seal_popup(str(info.opener_id), str(info.target_id))
+            login_seal.seal_popup(
+                str(info.opener_id), str(info.target_id), str(info.url or "")
+            )
+            if login_seal.popup_kept(str(info.target_id)):
+                return  # a provider login reads it, then closes it (below)
             popup = _close_popup(browser, info.target_id)
         else:
             popup = _arm_popup(browser, info.target_id, arm, args)
@@ -405,6 +409,14 @@ async def arm_popups(
             "popups will not be armed on arrival, and a closed tab's paused-request "
             "handlers will wait for Chrome to end its session, not end at once",
         )
+
+
+async def close_kept_popups(browser: Browser, instance_id: str) -> None:
+    """Close every popup kept for the logins of ``instance_id`` (:func:`keep_popups
+    <login_seal.keep_popups>`): what a provider login does before it ends. One that
+    will not close stays sealed, as any popup that would not."""
+    for target in login_seal.kept_popups(instance_id):
+        await _close_popup(browser, cdp.target.TargetID(target))
 
 
 async def _close_popup(browser: Browser, target_id: cdp.target.TargetID) -> None:

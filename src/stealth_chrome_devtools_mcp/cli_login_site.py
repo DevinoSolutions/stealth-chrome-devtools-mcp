@@ -19,7 +19,9 @@ them into the entry. A walk that finds nothing, or no backend to make it, leaves
 entry with the site and ``www.`` and says so, with the commands that record more
 (``stealthy login pin``, ``stealthy login edit LABEL --host``). There is no question
 about a sign-in page or about another login: ``--login-url`` gives the page and
-``--via`` is the ONE way to a login that signs in through another.
+``--via`` is the ONE way to a login that signs in through another, and ``--provider``
+with ``--account`` the one way to a login whose browser is already signed in at the
+provider and stores no password (``cli_login_account``).
 
 **No passphrase while the vault is unlocked, and no terminal needed.** When a
 backend of THIS release says a vault exists and holds the key, a NEW login (never
@@ -183,7 +185,9 @@ def _check_add(args: argparse.Namespace) -> None:
         if stray:
             raise _RefusedError(f"{', '.join(stray)} do not apply to a --via login", 2)
     elif args.allow_consent:
-        raise _RefusedError("--allow-consent applies to a --via login", code=2)
+        raise _RefusedError(
+            "--allow-consent applies to a --via or --provider login", code=2
+        )
     elif args.password_stdin and not args.user:
         raise _RefusedError("--password-stdin reads stdin, so give --user", code=2)
 
@@ -408,12 +412,18 @@ def _look(args: argparse.Namespace, backend: dict[str, object]) -> None:
 
 def cmd_add(args: argparse.Namespace) -> int:
     """``stealthy login add``; see the module docstring."""
-    from stealth_chrome_devtools_mcp import cli_login_method, cli_style
+    from stealth_chrome_devtools_mcp import (
+        cli_login_account,
+        cli_login_method,
+        cli_style,
+    )
 
     _ask_first_word(args)
     _resolve(args)
     if provider := cli_login_method.ask(args):  # "Sign in with Google": its own path
         return cli_login_method.add(args, provider)
+    if cli_login_account.wanted(args):  # already signed in there: no password at all
+        return cli_login_account.add(args)
     _ask_add(args)
     entry = None
     backend = _unlocked_backend(args)

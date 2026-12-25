@@ -43,6 +43,8 @@ FLAGS = {
     "username": "--user",
     "show_username": "--show-username",
     "via": "--via",
+    "provider": "--provider",
+    "account": "--account",
     "allow_consent": "--allow-consent",
     "password": "--password",
 }
@@ -69,6 +71,8 @@ def _changes(args: argparse.Namespace, password: str | None) -> dict[str, object
         "username": args.user,
         "show_username": args.show_username,
         "via": args.via,
+        "provider": args.provider,
+        "account": args.account,
         "allow_consent": args.allow_consent,
         "password": password,
         "unfreeze": True,
@@ -212,7 +216,11 @@ def _row(label: str, entry: dict[str, object], usernames: bool) -> str:
 
     kind = entry.get("kind")
     if kind == "provider":
-        detail = f"via {entry.get('via')}"
+        detail = (
+            f"via {entry['via']}"
+            if "via" in entry
+            else f"{entry.get('provider')} as {entry.get('account')}"
+        )
     else:
         names = cli_login_site.hosts_shown(entry)
         detail = f"hosts {','.join(names)}" if names else "no usable host"
@@ -230,7 +238,9 @@ def _row(label: str, entry: dict[str, object], usernames: bool) -> str:
 def _public_row(row: dict[str, object]) -> str:
     from stealth_chrome_devtools_mcp import cli_style
 
-    detail = f"  via {row['via']}" if row.get("kind") == "provider" else ""
+    detail = f"  via {row['via']}" if "via" in row else ""
+    if row.get("provider"):  # already signed in there: no password, the account shown
+        detail = f"  {row['provider']} as {row.get('account')}"
     hosts = row.get("hosts")
     if isinstance(
         hosts, list

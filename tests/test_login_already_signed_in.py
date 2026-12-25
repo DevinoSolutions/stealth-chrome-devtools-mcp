@@ -24,6 +24,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_discover,
     login_flow,
     login_form,
+    login_home,
     login_session,
     login_signout,
     page_natives,
@@ -93,9 +94,10 @@ async def test_a_login_url_with_no_form_asks_its_own_origin_not_https_on_the_hos
     monkeypatch,
 ):
     """The bed's ``reauth`` case: the entry's login URL is a signed-in home page with no
-    form, on an origin that is not ``https`` on the default port. The look at "the home
-    page" must go to THAT origin's root, or it opens a page the site never served, and
-    a signed-in profile reads as ``no_form``."""
+    form, on an origin that is not ``https`` on the default port. A real site's walk
+    starts from its ``https`` root (``login_home.walk_root``); the bed says its own root
+    through that one seam, and the look at "the home page" must then go to THAT root, or
+    it opens a page the site never served and a signed-in profile reads as ``no_form``."""
     monkeypatch.setenv("STEALTH_MCP_VAULT_ALLOW_HTTP_LOOPBACK", "1")
     asked = []
 
@@ -112,6 +114,7 @@ async def test_a_login_url_with_no_form_asks_its_own_origin_not_https_on_the_hos
         asked.append(home)
         return login_session.SIGNED_IN, ops
 
+    monkeypatch.setattr(login_home, "walk_root", login_home.root)
     monkeypatch.setattr(login_flow, "_navigate", navigate)
     monkeypatch.setattr(login_flow, "_wait_for", wait_for)
     monkeypatch.setattr(login_flow, "_no_form", no_form)

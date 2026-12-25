@@ -363,6 +363,9 @@ def _debug_port_guard_hygiene(request):
     login_seal._internal.clear()
     login_seal._webui.clear()
     login_seal._released.clear()
+    login_seal._keeping.clear()
+    login_seal._kept.clear()
+    login_seal._refused.clear()
     yield
     debug_port_guard.protect = original
     debug_port_guard.verify_clean = original_verify
@@ -372,6 +375,9 @@ def _debug_port_guard_hygiene(request):
     login_seal._internal.clear()
     login_seal._webui.clear()
     login_seal._released.clear()
+    login_seal._keeping.clear()
+    login_seal._kept.clear()
+    login_seal._refused.clear()
 
 
 @pytest.fixture(autouse=True)

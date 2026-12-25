@@ -686,7 +686,7 @@ def test_add_asks_for_everything_it_was_not_given(term):
     assert term.asked == [
         "site or sign-in page (amazon.ca or https://...): ",
         "site or sign-in page (amazon.ca or https://...): ",
-        "choice (1-4; Enter is 1): ",
+        "choice (1-5; Enter is 1): ",
         "username: ",
     ]
     assert not any("pass" in question for question in term.asked)
@@ -717,7 +717,7 @@ def test_what_the_flags_alone_decide_is_refused_before_any_question(term):
     init(term)
     code = term.run("add", "--login-url", URL, "--allow-consent")
     assert code == 2
-    assert "--allow-consent applies to a --via login" in term.err
+    assert "--allow-consent applies to a --via or --provider login" in term.err
     assert term.order == []
 
 
