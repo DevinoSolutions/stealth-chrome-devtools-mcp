@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### The agent's own config file is a denied location for the path tools (PC-3)
+
+- **Defect.** The secret-location deny-list named `~/.claude/` but not `~/.claude.json`, the file beside it that holds MCP server definitions and any token a person put inline in a server's `env` or headers. A page that steered the agent could have `upload_file` attach it to a form.
+- **Changed.** `~/.claude.json` and its `~/.claude.json.backup` copy join the roots `secret_location_rule` refuses, under the label `~/.claude.json (agent config with inline MCP tokens)`. Nothing else changes; the refusal names the rule, never the path.
+- **Pinned** in `tests/test_path_tool_confinement.py` (the parametrized secret-location table, one row per file).
+
 ## 2.1.80
 
 ### Two callers opening one fresh browser connection at once no longer freeze the backend (T-26669)
