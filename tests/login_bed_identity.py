@@ -190,7 +190,11 @@ class IdentitySite:
         (``whoami`` and ``grant`` are the bed's)."""
         if sub == "":
             if signed_in:
-                handler._send(200, '<a href="/home">Seller home</a>', title="Seller")
+                handler._send(
+                    200,
+                    '<a href="/home">Seller home</a> <a href="/signout">Sign out</a>',
+                    title="Seller",
+                )
             else:
                 handler._go("/login/signIn.as?returnURL=%2F")
         elif sub == "login/signIn.as":

@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import login_provider_web as w
 from stealth_chrome_devtools_mcp.embedded import (
+    login_cause,
+    login_providers,
+    login_trace,
+)
+from stealth_chrome_devtools_mcp.embedded import (
     login_provider_account as account,
 )
-from stealth_chrome_devtools_mcp.embedded import login_providers, login_trace
 
 GOOGLE = login_providers.PROVIDERS["google"]
 CHOOSER = (
@@ -51,7 +55,7 @@ def _site(rows, **extra):
     return pages, redirects
 
 
-async def _go(web, who=w.OWNER, **entry):
+async def _go(who=w.OWNER, **entry):
     token = login_trace.start("shop")
     try:
         answer = await account._go(
@@ -74,7 +78,7 @@ async def test_a_sign_in_link_that_lands_on_the_providers_chooser_is_not_read_or
     pages, redirects = _site([_row(w.OTHER), _row(w.OWNER)])
     web = w.install(monkeypatch, pages, redirects)
 
-    answer, trace = await _go(web)
+    answer, trace = await _go()
 
     assert web.clicks == [], "the walk pressed a control on a page of the provider"
     assert not [url for url in web.reads if url.startswith(w.GOOGLE)], (
@@ -92,7 +96,7 @@ async def test_a_chooser_that_lists_only_other_accounts_is_never_pressed_on(
     pages, redirects = _site([_row(w.OTHER)])
     web = w.install(monkeypatch, pages, redirects)
 
-    answer, trace = await _go(web)
+    answer, trace = await _go()
 
     assert web.clicks == [] and web.pressed == []
     assert answer[0] == "needs_user"
@@ -111,3 +115,53 @@ def test_the_gate_of_a_provider_walk_never_admits_a_page_of_the_provider():
     assert not gate(CHOOSER)
     assert gate.host is None
     assert gate(f"https://{w.SITE}/login")
+
+
+# ------------------------------------------------ the way back: what counts as signed in
+
+API = "https://api.shop.example"
+
+
+def _button_home(web):
+    """The site's home page: a "Continue with Google" button while signed out."""
+    if web.signed:
+        return w.signed_home(web)
+    return {"links": [w.link("Continue with Google", goes=web.lands, index=0)]}
+
+
+def _landing(monkeypatch, lands, **pages):
+    """A site whose only sign-in is the button, and the press lands on ``lands`` (a page
+    on a sub-domain of the site, where the provider never showed anything to answer)."""
+    web_pages = {
+        w.HOME: _button_home,
+        lands: {"links": []},
+        f"{API}/": {"links": [w.link("Docs", f"{API}/docs", index=0)]},
+        **pages,
+    }
+    site = w.install(monkeypatch, web_pages)
+    site.lands = lands
+    monkeypatch.setattr(account, "THROUGH_S", 1.0)
+    return site
+
+
+async def test_a_landing_page_that_carries_an_oauth_error_is_the_provider_refusing(
+    monkeypatch,
+):
+    """The press lands on ``https://api.shop.example/auth/google?error=access_denied``,
+    whose root has one docs link and no "sign in": the answer was ``logged_in``. An OAuth
+    error in the address is the provider refusing, and says so."""
+    _landing(monkeypatch, lands=f"{API}/auth/google?error=access_denied")
+    answer, _trace = await _go()
+    assert answer[0] == "needs_user", answer
+    assert login_cause.of(*answer) == "provider_refused"
+    assert "access_denied" in answer[1]
+
+
+async def test_a_landing_page_whose_root_shows_no_sign_in_is_no_session(monkeypatch):
+    """Where the press landed is no judge: the home page the walk found signed out is
+    asked again, and it still has a "Continue with Google" button and no sign-out."""
+    site = _landing(monkeypatch, lands=f"{API}/welcome")
+    answer, _trace = await _go()
+    assert answer[0] == "needs_user", answer
+    assert f"{API}/" not in site.visits, "the landing page's own root was judged"
+    assert site.visits.count(w.HOME) >= 2, "the home page was not asked again"

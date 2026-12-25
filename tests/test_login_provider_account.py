@@ -142,3 +142,36 @@ def test_a_provider_login_never_clicks_by_script():
     source = inspect.getsource(account)
     assert "synthetic_click" not in source
     assert "trusted_press.press" in source
+
+
+@pytest.mark.parametrize(
+    "url, code",
+    [
+        ("https://shop.example/auth/google?error=access_denied", "access_denied"),
+        (
+            "https://shop.example/cb?state=x&error=server_error&error_description=no",
+            "server_error",
+        ),
+        ("https://shop.example/cb#error=access_denied&state=x", "access_denied"),
+        ("https://shop.example/cb?error=Some%20words%20the%20page%20chose", ""),
+        ("https://shop.example/cb?error=" + "a" * 80, ""),
+        ("https://shop.example/cb?error=<script>", ""),
+    ],
+)
+def test_an_oauth_error_in_the_address_is_found_and_only_a_code_is_repeated(url, code):
+    assert login_providers.oauth_error(url) == code
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://shop.example/",
+        "https://shop.example/cb?code=1&state=x",
+        "https://shop.example/cb?error=",
+        "https://shop.example/errors?x=error",
+        "https://shop.example/#/route",
+        "not a url [",
+    ],
+)
+def test_an_address_with_no_oauth_error_has_none(url):
+    assert login_providers.oauth_error(url) is None

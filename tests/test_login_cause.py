@@ -247,6 +247,9 @@ def test_each_ending_of_a_provider_login_has_its_cause_and_its_fix():
             "not_confirmed",
             said.unconfirmed("the site's home page still offers to sign in"),
         ),
+        ("not_confirmed", said.unconfirmed(said.NO_SESSION)),
+        ("provider_refused", said.refused(google, "access_denied")),
+        ("provider_refused", said.refused(google, "")),
     ]
     for cause, sentence in endings:
         result = {"outcome": "needs_user", "detail": sentence}

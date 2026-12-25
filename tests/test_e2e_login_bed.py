@@ -445,6 +445,7 @@ class ProviderCase:
     auto: bool = False  #: with one account signed in the provider shows no chooser
     interstitial: bool = False  #: a page of the provider that is not recognised
     untraced: tuple[str, ...] = ()  #: words the login's trace must not hold
+    deny: bool = False  #: the provider sends the visitor back with an OAuth error
     shape: str = "provider_site"  #: the site; "single" has a password form only
     grant: bool = False  #: the profile is signed in at the SITE before the login
     start: str = "login"
@@ -609,6 +610,13 @@ PROVIDER_CASES = [
         untraced=(fakegle.OTHER, "Use another account"),
     ),
     ProviderCase(
+        "the_provider_sends_the_visitor_back_with_an_oauth_error",
+        "needs_user",
+        "provider_refused",
+        False,
+        deny=True,
+    ),
+    ProviderCase(
         "the_site_is_already_signed_in",
         "already_logged_in",
         "signed_in",
@@ -661,6 +669,7 @@ async def test_provider_account(case, bed_for, monkeypatch):
         signed_out=case.signed_out,
         auto=case.auto,
         interstitial=case.interstitial,
+        deny=case.deny,
     )
     monkeypatch.setitem(login_providers.PROVIDERS, "fakegle", _fakegle(bed))
     unlocked_vault({bed.shape: _provider_entry(bed, case)})

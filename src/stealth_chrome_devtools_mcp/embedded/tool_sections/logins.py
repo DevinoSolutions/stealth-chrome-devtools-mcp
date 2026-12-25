@@ -119,7 +119,10 @@ async def login(instance_id: str, label: str) -> dict[str, object]:
     provider window and moves the tab nowhere is provider_window_missing, and pages
     that were not read, a window of another page than the provider's (closed
     unread) or a page of the provider that is no chooser or consent screen are
-    provider_stuck. The button may be on an identity page of another domain
+    provider_stuck. A browser that comes back with an OAuth error in the address
+    (error=access_denied) is provider_refused; one that comes back to a home page
+    with no sign-out control is not_confirmed, never logged_in. The button may be
+    on an identity page of another domain
     that the site's own sign-in sends the tab to, and the provider may open in a
     pop-up window (kept open for the login and closed before it ends). Every press
     is a real click. Nothing is typed or frozen.

@@ -45,8 +45,12 @@ person would do on the site's sign-in page, and says plainly where it cannot:
      :attr:`login_providers.Provider.consent_page`): its button is pressed only when the
      entry says ``allow_consent``, else ``needs_user``; any other page of the provider
      that is none of these is never pressed (``provider_stuck``);
-4. back on the site's hosts the site's home page is asked again
-   (:func:`login_discover.signed_in`): ``logged_in`` only when it shows a session.
+4. back on the site's hosts, an OAuth error in the address (``?error=access_denied``,
+   :func:`login_providers.oauth_error`) is the provider refusing (``provider_refused``);
+   else the site's home page, THE ONE ``already()`` found signed out and not whichever
+   page the tab landed on, is judged again exactly as it was
+   (:func:`login_session.already`: a sign-out control, no form, no offer to sign in):
+   ``logged_in`` only when it shows a session, else ``not_confirmed``.
 
 **Nothing is ever typed**: not on the provider's pages and not on the site's. The only
 inputs are presses (a button, an account row, a consent button), each a real coordinate
@@ -133,6 +137,10 @@ UNREAD_S = 12.0
 FOREIGN_S = 2.0
 _TRIES = 3
 _ROWS_MAX = 50
+#: Why the home page is no session (``login_session.already`` answers yes or no).
+NO_SESSION = (
+    "the site's home page shows no sign-out control, or still offers to sign in"
+)
 
 #: What the provider's page shows, as the isolated world sees it (``why`` of
 #: ``login_form.LIB_JS`` is the one definition of a control a person could use):
@@ -292,6 +300,15 @@ def foreign_window(provider: login_providers.Provider) -> str:
 
 def unconfirmed(why: str) -> str:
     return f"the provider sent the browser back, but {why}; look at it"
+
+
+def refused(provider: login_providers.Provider, code: str) -> str:
+    said = f" ({code})" if code else ""
+    return (
+        f"{provider.name} or the site refused the sign-in: the browser came back with "
+        f"an error{said} in the address instead of a session, so nothing more was "
+        "pressed"
+    )
 
 
 # ----------------------------------------------------------------------- the login
@@ -506,7 +523,7 @@ async def _go(
     else:  # the site's own sign-in sent the tab to the provider: the button was pressed
         login_flow._at(f"the site sent the tab to {provider.name}")
     return await _Through(
-        tab, entry, provider, scope, instance_id, before, refused
+        tab, entry, provider, scope, instance_id, before, refused, home
     ).run()
 
 
@@ -542,6 +559,9 @@ class _Through:
     before: tuple[str, str]
     #: How many windows had been turned away (``login_seal.refused_popups``) before it.
     refused: int
+    #: The site's home page the login found signed out (:func:`login_session.already`),
+    #: the one page that is asked, as then, when the browser is back on the site.
+    home: str
     #: Whether the tab has been on a page of the provider, or a window of it was.
     seen: bool = False
     #: Whether anything answered the press: the tab moved, a window opened, a page of
@@ -767,22 +787,26 @@ class _Through:
         return await _press_element(tab, element, what)
 
     async def _back(self, url: str) -> tuple[str, str] | None:
-        """The browser is back on the site: ask its home page, as every login does.
-        ``None`` when the provider was never read and the home page does not show a
+        """The browser is back on the site (at ``url``): an OAuth error in its address
+        is the provider refusing; else the site's home page, the one the login found
+        signed out, is judged again as it was (:func:`login_session.already`: a sign-out
+        control, no form and no offer to sign in). Where the tab landed is no judge of a
+        session. ``None`` when the provider was never read and the home page shows no
         session (the tab may only have been somewhere else on the site)."""
+        if (code := login_providers.oauth_error(url)) is not None:
+            return "needs_user", refused(self.provider, code)
         login_flow._at("checking the site's home page for a signed-in session")
-        home = login_home.root(url)
-        ops = login_flow.ops(self.tab, self.scope, home, self.scope.site)
-        why = await login_discover.signed_in(ops, home)
-        if why is not None:
+        ops = login_flow.ops(self.tab, self.scope, self.home, self.scope.site)
+        signed, _walk = await login_session.already(ops, self.home)
+        if signed is None:
             if self.seen:
-                return "needs_user", unconfirmed(why)
+                return "needs_user", unconfirmed(NO_SESSION)
             self.asked = True
             return None
         return "logged_in", (
             f"signed in through {self.provider.name}, which this browser was already "
-            "signed in at (nothing was typed), and the site's home page offers no "
-            "sign-in"
+            "signed in at (nothing was typed), and the site's home page shows a "
+            "session (a sign-out control and no offer to sign in)"
         )
 
 

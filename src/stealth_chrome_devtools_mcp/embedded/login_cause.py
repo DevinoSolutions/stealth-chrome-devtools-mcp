@@ -74,6 +74,9 @@ CAUSES: dict[str, str] = {
     "the provider's own frame, which this login does not press, so nothing was pressed",
     "provider_stuck": "the browser did not get through the provider's pages, so it was "
     "stopped",
+    "provider_refused": "the browser came back from the provider with an OAuth error "
+    "(such as access_denied) in the address instead of a session, so the provider or "
+    "the site refused the sign-in and nothing more was pressed",
     "other": "the login stopped for a reason this list does not name",
 }
 
@@ -111,6 +114,7 @@ _FIX: dict[str, str] = {
     "browser (it asked for its password or another check), then run the login again",
     "provider_consent": "`stealthy login edit {label} --allow-consent`",
     "provider_stuck": _WATCH,
+    "provider_refused": _WATCH,
     "provider_window_missing": _WATCH,
     "provider_button_in_frame": "`stealthy login edit {label} --login-url https://...`",
 }
@@ -135,6 +139,7 @@ _RULES: tuple[tuple[str, str | None, str | None], ...] = (
     ("provider_button_missing", "needs_user", "button the flow can read"),
     ("provider_window_missing", "needs_user", "opened no window of"),
     ("provider_button_in_frame", "needs_user", "inside a frame that belongs to"),
+    ("provider_refused", "needs_user", "refused the sign-in"),
     ("provider_stuck", "needs_user", "which was closed unread"),
     ("provider_stuck", "needs_user", "did not reach the provider's"),
     ("provider_stuck", "needs_user", "was not a page this login reads"),

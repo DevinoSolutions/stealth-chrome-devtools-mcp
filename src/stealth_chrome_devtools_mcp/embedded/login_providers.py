@@ -37,6 +37,8 @@ from typing import NamedTuple
 _HTTPS, _HTTP = ("https", 443), ("http", 80)
 _ACCOUNT_MAX = 254
 _ACCOUNT_OK = re.compile(r"[^\s\x00-\x1f\x7f]+")
+#: The shape of an OAuth error code (RFC 6749 4.1.2.1: ``access_denied``).
+_ERROR_CODE = re.compile(r"[a-z][a-z_]{0,39}")
 
 
 class Provider(NamedTuple):
@@ -164,3 +166,19 @@ def owns(provider: Provider, url: str) -> bool:
     return origin is not None and origin in {
         origin_of(known) or known for known in provider.origins
     }
+
+
+def oauth_error(url: str) -> str | None:
+    """The OAuth error a page's address carries (``?error=access_denied``, in the query
+    or the fragment: where a provider or a site sends a refusal back), else ``None``.
+    The code when it is shaped like one, else ``""``: it is still an error, and words a
+    page's address chose are not repeated."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    for source in (parts.query, parts.fragment):
+        values = urllib.parse.parse_qs(source).get("error")
+        if values:
+            return values[0] if _ERROR_CODE.fullmatch(values[0]) else ""
+    return None

@@ -14,7 +14,8 @@ it by hand, with the facts a login reads and nothing else:
 * ``/chooser``      one ``div[role=link][data-identifier]`` per signed-in account, as
                     Google's account chooser has, and a "Use another account" row;
 * ``/pick``         an account was chosen: the consent page when ``consent`` is on, else
-                    back to the site with a one-time code;
+                    back to the site with a one-time code (``deny``: back to the site
+                    with ``error=access_denied`` and no code);
 * ``/consent``      "Continue" (a POST) sends the code back;
 * ``/challenge/pwd`` the provider asks for its password (a re-authentication).
 
@@ -56,7 +57,11 @@ class FakeProvider:
         signed_out: tuple[str, ...] = (),
         auto: bool = False,
         interstitial: bool = False,
+        deny: bool = False,
     ) -> None:
+        #: ``deny``: choosing an account sends the visitor back to the site with an OAuth
+        #: error, as a provider does that refuses the sign-in.
+        self.deny = deny
         #: ``auto``: with ONE account signed in, no chooser is shown (as Google does).
         self.auto = auto
         #: ``interstitial``: a page of the provider this login does not recognise, with a
@@ -162,6 +167,9 @@ class FakeProvider:
             if accounts is None or account not in accounts:
                 return handler._send(403, "not signed in as that account")
             target = urllib.parse.urlencode({"account": account, "back": back})
+            if self.deny:
+                joiner = "&" if "?" in back else "?"
+                return handler._go(f"{back}{joiner}error=access_denied")
             if self.interstitial:
                 return handler._go(f"/welcome?{target}")
             if self.consent:
