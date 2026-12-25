@@ -2,7 +2,7 @@
 
 A sign-in form is often an iframe (App Store Connect's ``idmsa.apple.com``, Newegg's
 ``secure.newegg.com``), and the page's own document holds none of its fields. A call
-that takes a ``frame`` argument (``type_text``, ``type_secret``, ``click_element``)
+that takes a ``frame`` argument (the typing, clicking, reading and form tools)
 asks :func:`reach` where its selector is. THE RULE, which keeps every call that
 names no frame safe:
 

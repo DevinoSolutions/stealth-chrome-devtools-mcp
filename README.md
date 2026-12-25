@@ -46,7 +46,7 @@ These three screenshots come from a live run through the MCP on 2.1.62, one clic
 
 It clicks checkboxes only. It never solves image puzzles or sliders, and while a puzzle is showing it does not click. Whether a click passes is up to the captcha provider; hCaptcha, as above, often answers with a puzzle, which is left to you.
 
-**A site's own checkbox, and your own rules.** A plain "I'm not a robot" box that is IN the page (no iframe, no provider: a site's home-made widget) is clicked the same way: a visible, enabled, unchecked checkbox (`<input type=checkbox>` or `role="checkbox"`) whose accessible name says it is a human check (English, French, Spanish and German phrases), in the page or a same-origin frame. "Remember me", "I agree to the terms" and the like are never touched, nor is anything hidden, disabled or already checked. `get_captcha_status` gives each click a `state`: `solved` (the box reads checked), `unsolved` (still unchecked after the wait, so it is clicked again, at most 5 times in all), `pending` (not read yet) or `unknown` (a provider's click until its response token appears, or a box that left the page); its `label` is the box's name. A widget this misses can be named in `~/.stealth-mcp/captcha-rules.json`, a JSON list that you write and the product never changes:
+**A site's own checkbox, and your own rules.** A plain "I'm not a robot" box that is IN the page (no iframe, no provider: a site's home-made widget) is clicked the same way: a visible, enabled, unchecked checkbox (`<input type=checkbox>` or `role="checkbox"`) whose accessible name says it is a human check (English, French, Spanish and German phrases), in the page or a same-origin frame. "Remember me", "I agree to the terms" and the like are never touched, nor is anything hidden, disabled or already checked. `get_captcha_status` gives each click a `state`: `solved` (the box reads checked), `unsolved` (still unchecked after the wait, so it is clicked again, at most 5 times in all), `pending` (not read yet), `unsafe` (a frame or control appeared where the press went, so that origin's boxes are not clicked again until the backend restarts) or `unknown` (the box or widget left the page); its `label` is the box's name. A widget this misses can be named in `~/.stealth-mcp/captcha-rules.json`, a JSON list that you write and the product never changes:
 
 ```json
 [
@@ -69,7 +69,7 @@ https://github.com/user-attachments/assets/f81fc0c2-9233-48cd-8a9d-2577b1d33d57
 ## Key Features
 
 - **Undetectable by anti-bot systems** — Cloudflare, DataDome, PerimeterX, etc.
-- **Captcha checkboxes clicked for you** — Turnstile, reCAPTCHA v2 and hCaptcha checkboxes are clicked automatically on every browser, with nothing to switch on; puzzles are never solved. See [the screenshots](#captcha-checkboxes-clicked-automatically)
+- **Captcha checkboxes clicked for you** — Turnstile, reCAPTCHA v2 and hCaptcha checkboxes, and a page's own "I'm not a robot" checkbox, are clicked automatically on every browser, with nothing to switch on; puzzles are never solved. See [the screenshots](#captcha-checkboxes-clicked-automatically)
 - **Named sessions** — a session keeps its cookies and logins; new ones are seeded from `default`
 - **Stealth arg filtering** — automatically strips 30+ detectable Chrome flags (Puppeteer/Playwright signatures, automation markers)
 - **Multi-instance support** — spawn and manage multiple browsers simultaneously
