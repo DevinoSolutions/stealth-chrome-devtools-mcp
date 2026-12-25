@@ -367,16 +367,22 @@ async def find(  # noqa: PLR0913  PERMANENT(locate's arguments and the noun)
 class Locator:
     """``element_resolution.act_on_current``'s ``locate``: finds the element as
     :func:`find` does, and remembers where (``url``, ``tab``) for the answer and for the
-    reads the caller makes through the tab the element is on."""
+    reads the caller makes through the tab the element is on.
+
+    Every call looks from the PAGE's tab (``_page``), never from the tab the last call
+    found the element on: an out-of-process frame has a tab of its own with no frames
+    below it, so a re-run after the element re-rendered, started from there, said "no
+    frame of this page has ..." (2026-12-25)."""
 
     def __init__(self, tab: Tab, selector: str, frame: str | None) -> None:
         self.tab = tab
         self.url: str | None = None
+        self._page = tab
         self._selector = selector
         self._frame = frame
 
     async def __call__(self, budget: float, resolve: Resolve, noun: str) -> Reached:
-        at = await find(self.tab, self._selector, self._frame, budget, resolve, noun)
+        at = await find(self._page, self._selector, self._frame, budget, resolve, noun)
         self.tab, self.url = at.tab, at.url
         return at
 

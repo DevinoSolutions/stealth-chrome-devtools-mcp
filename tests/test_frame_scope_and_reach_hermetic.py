@@ -503,6 +503,41 @@ async def test_locate_answers_none_when_nothing_is_there_and_find_raises(
         await frame_reach.find(page, "#pw", None, 0.05, _nothing, noun="Select element")
 
 
+async def test_a_retry_looks_from_the_page_not_from_below_the_frame_it_found_the_element_in(
+    monkeypatch,
+):
+    """``Locator`` is called again for each re-run of an act (the element re-rendered
+    between the find and the act). An out-of-process frame has a tab of its own, and the
+    first find leaves ``tab`` there for the reads the caller makes: the second find must
+    still start from the PAGE, whose frames it lists, not from that frame's tab, which
+    has no frame named ``evil.example`` below it (2026-12-25)."""
+    page, frame_tab = _Page(), _Page()
+    asked: list[object] = []
+
+    async def listing(tab):
+        asked.append(tab)
+        if tab is not page:
+            return []  # nothing below the frame
+        url = "https://evil.example/widget"
+        return [frame_reach._Frame(frame_tab, "f1", url, None, False)]
+
+    async def match(frame, selector, resolve):
+        return "the-element"
+
+    monkeypatch.setattr(frame_reach, "_frames", listing)
+    monkeypatch.setattr(frame_reach, "_match", match)
+    monkeypatch.setattr(frame_reach.element_lineage, "keep", lambda *_: None)
+    where = frame_reach.Locator(page, "#sel", "evil.example")
+
+    first = await where(0.05, _nothing, "Select element")
+    again = await where(0.05, _nothing, "Select element")
+
+    assert (first.element, again.element) == ("the-element", "the-element")
+    assert where.tab is frame_tab  # the reads of the caller go to the frame's tab
+    assert where.url == "https://evil.example/widget"
+    assert asked and all(tab is page for tab in asked)
+
+
 async def test_an_element_the_caller_does_not_accept_is_not_a_match(quick):
     """``wait_for_element`` waits for an element that is visible, or holds a text: the
     element a frame has but not in that state is not the one waited for, in the page
