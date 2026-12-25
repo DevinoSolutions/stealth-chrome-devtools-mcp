@@ -69,6 +69,8 @@ CAUSES: dict[str, str] = {
     "allow pressing it, so nothing was pressed",
     "provider_window_missing": "the provider's window did not open when the site's "
     "button was pressed, so nothing more was pressed",
+    "provider_button_in_frame": "the site's button for the provider is drawn inside "
+    "the provider's own frame, which this login does not press, so nothing was pressed",
     "provider_stuck": "the browser did not get through the provider's pages, so it was "
     "stopped",
     "other": "the login stopped for a reason this list does not name",
@@ -109,6 +111,7 @@ _FIX: dict[str, str] = {
     "provider_consent": "`stealthy login edit {label} --allow-consent`",
     "provider_stuck": _WATCH,
     "provider_window_missing": _WATCH,
+    "provider_button_in_frame": "`stealthy login edit {label} --login-url https://...`",
 }
 
 # Each rule: (cause, outcome or None, a phrase of the sentence or None). First wins.
@@ -129,6 +132,8 @@ _RULES: tuple[tuple[str, str | None, str | None], ...] = (
     ("provider_consent", "needs_user", "shows a consent screen"),
     ("provider_button_missing", "needs_user", "button for signing in with"),
     ("provider_window_missing", "needs_user", "opened no window of"),
+    ("provider_button_in_frame", "needs_user", "inside a frame that belongs to"),
+    ("provider_stuck", "needs_user", "which was closed unread"),
     ("provider_stuck", "needs_user", "did not reach the provider's"),
     ("provider_stuck", "needs_user", "was not a page this login reads"),
     ("provider_stuck", "needs_user", "did not change after a control"),

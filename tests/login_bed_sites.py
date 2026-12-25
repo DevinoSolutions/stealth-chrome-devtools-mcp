@@ -205,6 +205,9 @@ class Bed:
         assert shape in SHAPES, shape
         self.shape = shape
         self.gets: list[str] = []
+        #: The requests the PROVIDER's listener got (a path of the site's or the identity
+        #: host's that ends the same, as ``/authorize`` does, is not one of them).
+        self.provider_gets: list[str] = []
         self.posts: list[dict[str, str]] = []
         self.sessions: set[str] = set()
         self.provider = None  #: a ``login_bed_provider.FakeProvider`` on ``other``
@@ -225,6 +228,9 @@ class Bed:
 
     def fetched(self, suffix: str) -> bool:
         return any(path.split("?")[0].endswith(suffix) for path in self.gets)
+
+    def provider_fetched(self, suffix: str) -> bool:
+        return any(path.split("?")[0].endswith(suffix) for path in self.provider_gets)
 
     def start(self) -> None:
         handler = _handler(self)
@@ -288,6 +294,7 @@ def _handler(bed: Bed):
         def do_GET(self):
             bed.gets.append(self.path)
             if self._provider_request():
+                bed.provider_gets.append(self.path)
                 return bed.provider.get(self, bed)
             if self._identity_request():
                 return bed.idp.identity_get(self, bed)

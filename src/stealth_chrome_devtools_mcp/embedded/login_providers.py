@@ -19,7 +19,8 @@ and port, as the browser reports the page's URL) is exactly one of the provider'
 :attr:`Provider.origins`: ``https://accounts.google.com`` and nothing else, not a
 sibling host, not another port, not ``http``, not a longer name that merely starts or
 ends with it (:func:`owns`). Nothing is ever typed on a provider's page; the login only
-presses an account in its chooser and, when the entry allows it, a consent button. The
+presses an account in its chooser and, when the entry allows it, a consent button on a
+page whose path is the provider's consent screen (:attr:`Provider.consent_page`). The
 test suite registers a fixture provider by putting a row in :data:`PROVIDERS` for the
 length of one test (``monkeypatch.setitem``); no code here or anywhere adds one, so a
 vault cannot name a provider the running release does not carry.
@@ -56,7 +57,11 @@ class Provider(NamedTuple):
     identifier_selector: str
     #: A path here means the provider wants the person to prove themselves again.
     reauth_path: re.Pattern[str]
-    #: The words of a consent screen's button that lets the sign-in go on.
+    #: The PATH of the provider's own consent screen (the browser's URL, never page
+    #: text): a consent button is pressed only on a page of the provider's origin whose
+    #: path matches this, so a "Continue" on any other page of it is never pressed.
+    consent_page: re.Pattern[str]
+    #: The words of that screen's button that lets the sign-in go on.
     consent: re.Pattern[str]
     #: The words a chooser row says when its account is listed but no longer signed in.
     signed_out: re.Pattern[str]
@@ -81,6 +86,9 @@ PROVIDERS: dict[str, Provider] = {
             "input[type=email], input#identifierId, input[name=identifier]"
         ),
         reauth_path=re.compile(r"/(challenge|reauth)(/|$)"),
+        consent_page=re.compile(
+            r"^/signin/oauth/(id|consent|legacy/consent)(/|$)", re.IGNORECASE
+        ),
         consent=re.compile(
             r"^(continue|allow|accept|confirm|agree|yes)\b", re.IGNORECASE
         ),

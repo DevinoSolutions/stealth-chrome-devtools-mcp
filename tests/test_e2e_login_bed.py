@@ -586,6 +586,7 @@ def _fakegle(bed):
         name="Fakegle",
         origins=(bed.url("", other=True),),
         button=re.compile(r"\b(continue|sign in) with fakegle\b", re.IGNORECASE),
+        consent_page=re.compile(r"^/consent$"),
     )
 
 
@@ -672,6 +673,9 @@ class IdentityCase:
 #: The pages a login must never ask for: the site's and the identity host's sign-up
 #: links, and the reCAPTCHA frame's checkbox.
 UNTOUCHED = ("/signup", "/signup2", "/recaptcha/clicked")
+#: The paths of the PROVIDER's listener (the identity host has an ``/authorize`` of its
+#: own, so these are asked of the provider's requests alone).
+PROVIDER_PATHS = ("/authorize", "/chooser", "/pick")
 IDENTITY_CASES = [
     IdentityCase(
         "the_button_is_on_an_identity_host_and_the_tab_is_redirected",
@@ -789,13 +793,13 @@ async def test_provider_through_an_identity_host(case, bed_for, monkeypatch):
         wrong.append(f"accounts picked {bed.provider.picked}, wanted {case.picked}")
     if bed.posts:
         wrong.append(f"POSTs {[post['path'] for post in bed.posts]}, wanted none")
-    if case.popup and not bed.fetched("/authorize"):
+    if case.popup and not bed.provider_fetched("/authorize"):
         wrong.append("the provider was never asked: no window of it was opened")
     if len(after) > len(before):
         wrong.append(f"{len(after) - len(before)} page(s) the login opened are left")
     wrong.extend(
         f"{path} was requested, and must never be"
         for path in case.never
-        if bed.fetched(path)
+        if (bed.provider_fetched if path in PROVIDER_PATHS else bed.fetched)(path)
     )
     assert not wrong, "; ".join(wrong) + story
