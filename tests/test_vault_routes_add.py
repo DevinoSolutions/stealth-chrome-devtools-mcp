@@ -107,7 +107,12 @@ def test_an_added_login_opens_with_the_passphrase_and_the_others_are_kept(client
     unlocked()
     reply = add(client)
     assert reply.status_code == 200
-    assert reply.json() == {"added": True, "entries": 2}
+    assert reply.json() == {
+        "added": True,
+        "entries": 2,
+        "hosts": ["shop.example", "www.shop.example"],
+        "login_url_host": None,
+    }
     on_disk = entries_on_disk()  # derived from the PASSPHRASE, not the held key
     assert set(on_disk) == {"work", "shop"}
     assert on_disk["work"]["password"] == password_entry()["password"]

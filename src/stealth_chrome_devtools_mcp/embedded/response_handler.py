@@ -13,6 +13,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from stealth_chrome_devtools_mcp.embedded import secret_registry
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 from stealth_chrome_devtools_mcp.embedded.singleton import STATE_DIR
 from stealth_chrome_devtools_mcp.settings import get_settings
@@ -309,7 +310,10 @@ class ResponseHandler:
         """
         # One conversion at the boundary covers BOTH exits: nothing this
         # handler returns, inline or spilled, can carry a raw CDP object.
-        data = json_safe(data)
+        # A registered secret is masked HERE, before the size is judged and before a
+        # byte is written: a spill file the caller is handed the path of is an answer
+        # too, and ``tool_registry``'s masking of the return never sees its content.
+        data = secret_registry.redact_value(json_safe(data), keys=False)
         estimated_tokens = self.estimate_tokens(data)
 
         if estimated_tokens <= self.max_tokens:
@@ -328,7 +332,9 @@ class ResponseHandler:
         # spill file (F-823). Same helper, applied once to the one part that
         # had not seen it yet (and reused for the descriptor below), rather
         # than re-serializing the by-definition-oversized payload a second time.
-        safe_metadata = json_safe(metadata or {})
+        safe_metadata = secret_registry.redact_value(
+            json_safe(metadata or {}), keys=False
+        )
 
         # Prepare file content with metadata
         file_content = {

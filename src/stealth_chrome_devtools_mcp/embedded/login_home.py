@@ -54,6 +54,14 @@ def root(url: str) -> str:
     return f"{parts.scheme}://{parts.hostname}{port}/"
 
 
+def walk_root(login_url: str) -> str:
+    """The page a walk starts from when ``login_url`` shows no form: the ``https`` root
+    of its host. The one place that says so, so the login bed (whose site is
+    ``http://127.0.0.1:<port>``, and whose ``https`` root is another server) can say
+    where its own root is."""
+    return f"https://{urllib.parse.urlsplit(login_url).hostname}/"
+
+
 def clean(url: str) -> str:
     """``url`` as it may be said aloud: scheme, host, port and path; never a query, a
     fragment or credentials."""

@@ -12,7 +12,13 @@ import json
 import pytest
 
 from stealth_chrome_devtools_mcp import cli_login_why
-from stealth_chrome_devtools_mcp.embedded import login_cause, login_trace, vault_store
+from stealth_chrome_devtools_mcp.embedded import (
+    login_cause,
+    login_provider_account,
+    login_providers,
+    login_trace,
+    vault_store,
+)
 
 # (outcome, detail the flow says, the cause it must have)
 SENTENCES = [
@@ -203,13 +209,84 @@ def test_a_sentence_no_rule_matches_is_other_and_still_names_a_command():
     assert "`stealthy login why shop`" in result["detail"]
 
 
+#: Causes whose fix is a person's own action at the provider, not a ``stealthy`` command.
+HAND_FIXES = {"provider_signed_out", "provider_account_missing", "provider_reauth"}
+
+
 def test_every_cause_the_rules_can_give_is_named_and_has_a_fix():
     given = {cause for cause, _o, _p in login_cause._RULES} | {"other"}
     assert given <= set(login_cause.CAUSES)
-    for cause in given - {"signed_in"}:
+    for cause in given - {"signed_in"} - HAND_FIXES:
         assert login_cause.fix(cause, "shop").startswith("`stealthy "), cause
+    for cause in HAND_FIXES:  # a person signs in at the provider, by hand: no command
+        assert login_cause.fix(cause, "shop").startswith("sign in to "), cause
     assert login_cause.fix("signed_in", "shop") == ""
     assert not set(login_cause._FIX) - set(login_cause.CAUSES)
+
+
+def test_each_ending_of_a_provider_login_has_its_cause_and_its_fix():
+    """``login_provider_account`` says each ending in one sentence; the cause is read
+    from it by ``login_cause._RULES``, so a reworded sentence is caught here."""
+    google = login_providers.PROVIDERS["google"]
+    said = login_provider_account
+    endings = [
+        ("provider_button_missing", said.no_button(google, "no link was found")),
+        ("provider_signed_out", said.signed_out(google, "owner@example.com")),
+        ("provider_signed_out", said.row_signed_out(google, "owner@example.com")),
+        ("provider_account_missing", said.account_missing(google, 2)),
+        ("provider_account_missing", said.account_missing(google, 1)),
+        ("provider_account_missing", said.account_other(google, 2)),
+        ("provider_account_missing", said.consent_unnamed(google)),
+        ("provider_reauth", said.reauth(google)),
+        ("provider_consent", said.consent(google)),
+        ("provider_stuck", said.unreached(google)),
+        ("provider_stuck", said.unreadable(google)),
+        ("provider_stuck", said.unchanged(google)),
+        ("provider_window_missing", said.window_missing(google)),
+        ("provider_button_in_frame", said.in_frame(google)),
+        ("provider_stuck", said.foreign_window(google)),
+        (
+            "not_confirmed",
+            said.unconfirmed("the site's home page still offers to sign in"),
+        ),
+        ("not_confirmed", said.unconfirmed(said.NO_SESSION)),
+        ("provider_refused", said.refused(google, "access_denied")),
+        ("provider_refused", said.refused(google, "")),
+    ]
+    for cause, sentence in endings:
+        result = {"outcome": "needs_user", "detail": sentence}
+        login_cause.attach(result, "shop")
+        assert result["cause"] == cause, sentence
+        assert result["next"], sentence
+
+
+def test_a_walk_that_ends_on_an_identity_host_names_the_host_and_does_not_say_login_url():
+    """Its page shows no button the flow can read; the entry's sign-in URL is not what is
+    wrong there, so the next is to look at the page, and the host is named (and only it)."""
+    google = login_providers.PROVIDERS["google"]
+    token = login_trace.start("shop")
+    try:
+        watch = login_cause.command("stealthy login try shop --watch")
+        sentence = login_provider_account.not_readable_on(
+            google, "account.vendor.example", watch
+        )
+        result = {"outcome": "needs_user", "detail": sentence}
+        login_cause.attach(result, "shop")
+    finally:
+        login_trace.end(token)
+    assert result["cause"] == "provider_button_missing"
+    assert result["next"] == watch
+    assert result["detail"] == sentence  # it carries its own command: nothing added
+    assert "account.vendor.example" in sentence
+    assert "--login-url" not in sentence + str(result["next"])
+    assert login_cause.of("needs_user", sentence) == "provider_button_missing"
+
+
+def test_a_provider_login_that_signs_in_has_the_signed_in_cause():
+    for outcome in ("logged_in", "already_logged_in"):
+        result = {"outcome": outcome, "detail": "signed in through Google"}
+        login_cause.attach(result, "shop")
+        assert (result["cause"], result["next"]) == ("signed_in", "")
 
 
 # ----------------------------------------------------------------- the why verb

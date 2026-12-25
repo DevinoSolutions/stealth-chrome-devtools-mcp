@@ -15,6 +15,11 @@ writes the list back). It is called from ``clone_storage._copy_clone_from_source
 and nowhere else: the master, the seed, the ``default`` and ``fleet`` sessions and
 every other NAMED session are never touched, and the gate's refusal for those is
 its own message. Without a vault nothing is dropped.
+
+The gate itself lets three experiments through by exact name, the ones that only say
+whether a session cookie is bound to the device
+(``browser_trust.SESSION_BINDING_EXPERIMENTS``), so a ``default`` profile that holds
+only those is not refused. A clone still drops every experiment, those included.
 """
 
 from __future__ import annotations

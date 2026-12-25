@@ -32,13 +32,22 @@ async def enable_captcha_auto_click(
     finds Cloudflare Turnstile, Google reCAPTCHA v2, and hCaptcha checkboxes
     and clicks them automatically via a trusted coordinate click. Widgets are
     found by their frame's URL through CDP, so one inside a closed shadow root
-    is found too. It only clicks the checkbox: it does not solve image puzzles
-    or sliders, and the captcha provider decides whether the click passes. A
-    widget still unsolved is clicked again after a pause (1.5 s for Turnstile,
-    6 s for the others), at most 5 times; a reCAPTCHA or hCaptcha click its
-    checkbox never reacted to is retried once after 0.5 s instead. Nothing is
-    clicked while a puzzle is showing, while the checkbox is busy, or on a
-    widget something else covers (a banner, a sticky header).
+    is found too. A site's own "I'm not a robot" checkbox in the page (no
+    iframe, no provider) is clicked the same way: a visible, enabled, unchecked
+    checkbox (input or role=checkbox) whose label says it is a human check, in
+    English, French, Spanish or German, in the page or a same-origin frame;
+    "Remember me", "I agree" and the like are never touched. A widget the
+    detector misses can be named in ~/.stealth-mcp/captcha-rules.json, a JSON
+    list of {"host": "example.com", "selector": "css", "note": "..."} (a host
+    matches itself and its subdomains; the first visible element the selector
+    matches is clicked; the product never writes this file). It only clicks the
+    checkbox: it does not solve image puzzles or sliders, and the captcha
+    provider decides whether the click passes. A widget still unsolved is
+    clicked again after a pause (1.5 s for Turnstile, 6 s for the others), at
+    most 5 times; a reCAPTCHA or hCaptcha click its checkbox never reacted to
+    is retried once after 0.5 s instead. Nothing is clicked while a puzzle is
+    showing, while the checkbox is busy, or on a widget something else covers
+    (a banner, a sticky header).
     Enabling an instance that is already monitored restarts the monitor with
     the new interval.
 
@@ -92,15 +101,26 @@ async def get_captcha_status(instance_id: str) -> dict[str, object]:
     """
     Get captcha auto-click status and recent click history for an instance.
 
-    `active` is true on a browser nobody has disabled it on.
+    `active` is true on a browser nobody has disabled it on. Each click says
+    what became of it in `state`: "pending" (not read yet), "solved" (a box
+    reads checked, a provider's response token is filled, or its checkbox reads
+    aria-checked), "unsolved" (none of that after the wait, or the click was
+    dropped, so it is clicked again; held while a puzzle is on screen, which a
+    person may still solve), "unknown" (the widget left the page, so nothing says
+    it passed) or "unsafe" (another origin's frame, not a captcha provider's,
+    was where the press went: no box or rule of that page's ORIGIN is clicked again
+    until the backend restarts, however the page names or places it). Types: turnstile,
+    recaptcha-v2, hcaptcha, checkbox (a page's own "I'm not a robot" box) and
+    rule (an entry of the user's ~/.stealth-mcp/captcha-rules.json: a list of
+    {"host", "selector", "note"}).
 
     Args:
         instance_id (str): Browser instance ID.
 
     Returns:
         Dict[str, Any]: active, interval_seconds (None when not active), clicks
-        (a list of type, clicked_at {x, y}, src, attempt and timestamp) and
-        supported_types.
+        (a list of type, clicked_at {x, y}, src, attempt, timestamp, state and,
+        for a checkbox or rule, label) and supported_types.
     """
     await _require_browser(rt.browser_manager, instance_id)
     state = rt.captcha_clicker.monitor.status(instance_id)

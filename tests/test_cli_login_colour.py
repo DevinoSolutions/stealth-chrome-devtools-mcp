@@ -110,9 +110,10 @@ def test_add_is_green_with_a_bold_label_and_a_dim_site(term, monkeypatch):
     go_to_a_terminal(monkeypatch)
     init(term)
     assert add_work(term) == 0
-    assert (
-        term.out
-        == "\x1b[32madded\x1b[0m \x1b[1mwork\x1b[0m \x1b[2m(example.com)\x1b[0m\n"
+    assert term.out == (
+        "\x1b[32madded\x1b[0m \x1b[1mwork\x1b[0m \x1b[2m(example.com)\x1b[0m\n"
+        "\x1b[2m  it may be typed on https://accounts.example.com/ only; its sign-in "
+        "page is on https://accounts.example.com/\x1b[0m\n"
     )
 
 
@@ -122,7 +123,7 @@ def test_an_error_is_one_red_line_and_one_line_of_what_to_do(term, monkeypatch):
     code = term.run("add", "w", "--site", "s.example", stdin=FakeStdin(tty=False))
     assert code == 2
     assert term.err == (
-        "\x1b[31merror:\x1b[0m missing --user\n"
+        "\x1b[31merror:\x1b[0m missing --user, --password-stdin\n"
         "  there is no terminal to ask at: pass each on the command line\n"
     )
 

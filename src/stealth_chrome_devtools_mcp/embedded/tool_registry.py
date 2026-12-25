@@ -36,6 +36,7 @@ from fastmcp.tools import Tool
 from stealth_chrome_devtools_mcp.embedded import (
     debug_port_guard,
     login_seal,
+    secret_registry,
     tab_binding,
     vault_mode,
 )
@@ -79,6 +80,51 @@ def _surrogate_safe_returns(func):
     @functools.wraps(func)
     def sync_wrapper(*args: object, **kwargs: object) -> object:
         return surrogate_safe(func(*args, **kwargs))
+
+    return sync_wrapper
+
+
+def _masking_secrets(func):
+    """Mask every registered secret out of a tool's answer and its errors (T-25100).
+
+    The log, the debug ring and the error report already pass their text through
+    :mod:`secret_registry`. The fourth place a secret reaches a model is a tool's own
+    answer: a page the agent typed a password into hands it back to
+    ``execute_script("pw.value")``, ``get_page_content`` and the network record of the
+    form's POST, so a guarantee that stops at ``type_secret``'s own return is not one.
+    ``section_tool`` is where every return passes, so the masking is here and not in
+    the tools. Values only: a dict's KEYS are how the caller reads the answer (an
+    instance id, a field name), and a secret equal to one must not rename it. An
+    error's message is masked in place (``args``): the exception itself is
+    the one that was raised, with its cause chain, which error classification reads.
+    With nothing registered a call pays one truthiness check and gets its own object
+    back.
+    """
+
+    def mask_in_place(error: Exception) -> None:
+        error.args = tuple(secret_registry.redact_value(arg) for arg in error.args)
+
+    if inspect.iscoroutinefunction(func):
+
+        @functools.wraps(func)
+        async def async_wrapper(*args: object, **kwargs: object) -> object:
+            try:
+                return secret_registry.redact_value(
+                    await func(*args, **kwargs), keys=False
+                )
+            except Exception as error:
+                mask_in_place(error)
+                raise  # the same exception, its cause chain and traceback intact
+
+        return async_wrapper
+
+    @functools.wraps(func)
+    def sync_wrapper(*args: object, **kwargs: object) -> object:
+        try:
+            return secret_registry.redact_value(func(*args, **kwargs), keys=False)
+        except Exception as error:
+            mask_in_place(error)
+            raise
 
     return sync_wrapper
 
@@ -165,8 +211,14 @@ class ToolRegistry:
                 names.append(func.__name__)
             # F-962: a page tool also takes `tab_id`; every other tool is as-is.
             scoped = tab_binding.scoped(func)
+            # A secret may not equal a word the tools answer in (a tool or parameter)
+            secret_registry.note_protocol_words(
+                [func.__name__, *inspect.signature(scoped).parameters]
+            )
             guarded = _refusing_sealed_tabs(scoped)
-            wrapped = with_correlation_id(_surrogate_safe_returns(guarded))
+            wrapped = with_correlation_id(
+                _surrogate_safe_returns(_masking_secrets(guarded))
+            )
             # The WHOLE docstring is the description, as fastmcp 2 made it.
             # fastmcp 3 left alone keeps only its first paragraph, dropping
             # every ``Returns:`` section and any note after ``Args:`` (F-946).

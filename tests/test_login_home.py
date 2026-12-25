@@ -285,3 +285,20 @@ async def test_a_page_that_cannot_be_read_for_the_hint_costs_only_the_hint(monke
         await login_home.seen(object(), ["a.example.com"], "https://b.example.com/")
         == ""
     )
+
+
+# ------------------------------------------------- where a walk starts (2026-12-24)
+
+
+@pytest.mark.parametrize(
+    ("login_url", "root"),
+    [
+        ("https://partner.newegg.com/euf/sign-in?x=1", "https://partner.newegg.com/"),
+        ("https://secure.newegg.com:443/login", "https://secure.newegg.com/"),
+        # not https, or another port: the walk still starts from the https root
+        ("http://shop.example.com/login", "https://shop.example.com/"),
+        ("https://shop.example.com:8443/login", "https://shop.example.com/"),
+    ],
+)
+def test_a_walk_starts_from_the_https_root_of_the_login_urls_host(login_url, root):
+    assert login_home.walk_root(login_url) == root

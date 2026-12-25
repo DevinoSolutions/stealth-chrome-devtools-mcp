@@ -476,11 +476,13 @@ async def test_a_guard_that_ends_during_a_login_stops_it_before_the_password(
         with pytest.raises(ToolError) as caught:
             await _run(iid)
         trace = _refusal(caught, debug_port_guard.GUARD_DOWN)
-        # no step looked for, typed or read the password field; it stopped at the
-        # username step's Enter
+        # no step after the username's Enter looked for, typed or read the password
+        # field (the wait for one the page may still be drawing runs BEFORE the
+        # username is typed, so only what follows the Enter is checked)
         assert "pressing Enter after the username" in trace, trace
+        after = trace.split("pressing Enter after the username", 1)[1]
         for step in ("password field", "typing the password", "reading back the pass"):
-            assert step not in trace, trace
+            assert step not in after, trace
         assert not login_seal.sealing(iid)
     assert [p for p in site.posts if p.get("password")] == []
 

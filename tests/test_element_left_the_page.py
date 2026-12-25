@@ -1683,7 +1683,8 @@ async def test_wait_for_element_visible_is_not_satisfied_by_a_removed_node():
     )
 
     assert waited is False
-    assert removed.apply_calls == [element_resolution.VISIBLE_JS]
+    # the wait looks once more when its time is up (``element_resolution.poll``)
+    assert set(removed.apply_calls) == {element_resolution.VISIBLE_JS}
 
 
 async def test_wait_for_element_visible_returns_for_a_connected_node():

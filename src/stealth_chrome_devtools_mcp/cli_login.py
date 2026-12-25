@@ -25,10 +25,14 @@ the other); ``unlock`` and ``status`` run the same census; ``destroy`` locks eve
 backend the registry records and deletes the file, which turns the mode off.
 
 **Who may type the passphrase.** ``init`` and ``unlock`` refuse to run unless
-stdin is a terminal, so a script or an agent cannot feed them. ``add``, ``edit``
-and ``remove`` ask for the passphrase each time and rewrite the file themselves
-(the backend writes the vault in exactly one case, freezing a rejected login);
-``list`` asks because the labels are encrypted too.
+stdin is a terminal, so a script or an agent cannot feed them: the passphrase is a
+person's, typed once. After that the backend holds the vault open, and ``add``,
+``edit`` and ``list`` go through it with NO terminal and no passphrase (a password
+comes on stdin, ``--password-stdin``; nothing here ever prints one). With no backend
+holding it open a verb that needs the passphrase and has no terminal REFUSES at once
+(``secret_prompt`` never waits on a console no pipe can answer), saying a person must
+run ``unlock``. ``remove`` and the passphrase path (``--ask-passphrase``) ask for the
+passphrase each time and rewrite the file themselves.
 
 Module scope imports only the standard library; every ``embedded`` import is
 inside the function that needs it, so building the parser for any other verb
@@ -49,7 +53,9 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 from stealth_chrome_devtools_mcp import (
+    cli_login_account,
     cli_login_device,
+    cli_login_edit,
     cli_login_fleet,
     cli_login_pin,
     cli_login_site,
@@ -173,7 +179,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         help="a host the password may be typed on (repeat; default: the login "
         "URL's host)",
     )
-    add.add_argument("--home-url", help=cli_login_site.HOME_URL_HELP)
+    cli_login_site.add_flags(add)
     add.add_argument("--user", help="the username (asked for when omitted)")
     add.add_argument(
         "--show-username",
@@ -183,7 +189,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     add.add_argument(
         "--allow-consent",
         action="store_true",
-        help="(--via) let a later phase accept a consent screen",
+        help="(--via, --provider) let a provider login press its consent button",
     )
     add.add_argument(
         "--ask-passphrase",
@@ -194,8 +200,11 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
 
     listing = verb("list", "labels, kinds, sites and hosts; never a password")
     listing.add_argument(
-        "--usernames", action="store_true", help="also print each username"
+        "--usernames",
+        action="store_true",
+        help="also print each username (and the hosts): asks for the passphrase",
     )
+    cli_login_edit.add_flag(listing)
 
     edit = verb("edit", "change a login and clear its frozen state")
     edit.add_argument("label", nargs="?")
@@ -213,14 +222,14 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     )
     edit.add_argument("--user")
     edit.add_argument("--show-username", action=argparse.BooleanOptionalAction)
-    edit.add_argument("--via")
-    edit.add_argument("--allow-consent", action=argparse.BooleanOptionalAction)
+    cli_login_account.edit_flags(edit)  # --via, --provider, --account, --allow-consent
     edit.add_argument(
         "--password",
         action="store_true",
         help="ask for a new password (a flag, not a value)",
     )
     _secret_source(edit)
+    cli_login_edit.add_flag(edit)
 
     remove = verb("remove", "remove a login")
     remove.add_argument("label", nargs="?")
@@ -269,7 +278,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
 
 
 def _require_terminal(what: str) -> None:
-    if not sys.stdin.isatty():
+    if not secret_prompt.has_terminal():
         raise _RefusedError(
             f"`stealthy login {what}` asks for the passphrase at a terminal and "
             "will not take it from a pipe or a script",
@@ -279,8 +288,25 @@ def _require_terminal(what: str) -> None:
 
 def _hidden(prompt: str) -> str:
     """THE one prompt for a secret: ``*`` per character at a terminal (see
-    ``secret_prompt``), ``getpass`` without one."""
-    return secret_prompt.read_secret(prompt)
+    ``secret_prompt``). Without a terminal it is a refusal that says what to do, never
+    a wait: the passphrase is a person's, typed once at ``stealthy login unlock``; a
+    password is given with ``--password-stdin``."""
+    try:
+        return secret_prompt.read_secret(prompt)
+    except secret_prompt.NoTerminalError:
+        if "passphrase" in prompt:
+            raise _RefusedError(
+                "no terminal to type the vault passphrase at: a person must run "
+                "`stealthy login unlock` once at a terminal, then run this again "
+                "(while the backend holds the vault unlocked, `add`, `edit` and "
+                "`list` need no passphrase)",
+                code=2,
+            ) from None
+        raise _RefusedError(
+            "no terminal to type a password at",
+            code=2,
+            hint="give it on stdin: --password-stdin",
+        ) from None
 
 
 def _missing(flags: Iterable[str]) -> _RefusedError:
@@ -317,7 +343,7 @@ def _fill(
     would have asked for."""
     missing = {name: q for name, q in questions.items() if not getattr(args, name)}
     flags = [flag for flag, _question in missing.values()] + list(also)
-    if flags and not sys.stdin.isatty():
+    if flags and not secret_prompt.has_terminal():
         raise _missing(flags)
     for name, (flag, question) in missing.items():
         setattr(args, name, _ask(name, flag, question))
@@ -337,14 +363,30 @@ def _new_secret(what: str) -> str:
 
 
 def _password(args: argparse.Namespace) -> str:
+    """The new password, typed twice or read from stdin. The tools refuse an ordinary
+    one at the door; a person is let keep it and told once (naming no value)."""
     if args.password_stdin:
-        line = sys.stdin.readline().rstrip("\r\n")
-        if not line:
+        password = sys.stdin.readline().rstrip("\r\n")
+        if not password:
             raise _RefusedError(
                 "--password-stdin: stdin had no password on its first line"
             )
-        return line
-    return _new_secret(f"password for {args.label}")
+    else:
+        password = _new_secret(f"password for {args.label}")
+    from stealth_chrome_devtools_mcp.embedded import secret_registry
+
+    if secret_registry.protocol_word_refusal(password):
+        print(
+            cli_style.warn(
+                "warning: this password is an ordinary word, so it will be masked "
+                "wherever it appears in tool answers (URLs and page text that "
+                "contain it will read [vault-secret]); a longer one with a capital, "
+                "a digit or a symbol avoids that",
+                sys.stderr,
+            ),
+            file=sys.stderr,
+        )
+    return password
 
 
 # ----------------------------------------------------------------------- vault
@@ -745,70 +787,6 @@ def _cmd_destroy(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _row(label: str, entry: dict[str, object], usernames: bool) -> str:
-    kind = entry.get("kind")
-    if kind == "provider":
-        detail = f"via {entry.get('via')}"
-    else:
-        names = cli_login_site.hosts_shown(entry)
-        detail = f"hosts {','.join(names)}" if names else "no usable host"
-        if usernames:
-            detail += f"  user {entry.get('username')}"
-        detail += f"  home {entry['home_url']}" if entry.get("home_url") else ""
-    state = (
-        cli_style.warn(f"FROZEN {entry['frozen']}")
-        if entry.get("frozen")
-        else cli_style.ok("ok")
-    )
-    return f"{cli_style.bold(label)}  {kind}  {entry.get('site')}  {detail}  {state}"
-
-
-def _cmd_list(args: argparse.Namespace) -> int:
-    _header, _key, entries = _open()
-    if not entries:
-        print(cli_style.dim("the vault has no logins"))
-    for label in sorted(entries):
-        print(_row(label, entries[label], args.usernames))
-    return 0
-
-
-def _cmd_edit(args: argparse.Namespace) -> int:
-    _fill(args, {"label": _LABEL})
-    header, key, entries = _open()
-    entry = entries.get(args.label)
-    if entry is None:
-        raise _RefusedError(f"there is no login {args.label!r}")
-    provider = entry.get("kind") == "provider"
-    cli_login_site.refuse_stray_edit_flags(args, provider)
-    old_site = (
-        entry.get("site") if not provider and entry.get("login_url") is None else None
-    )
-    changes = {
-        "site": args.site,
-        "login_url": args.login_url,
-        "hosts": [h.lower() for h in args.host] if args.host else None,
-        "username": args.user,
-        "show_username": args.show_username,
-        "via": args.via,
-        "allow_consent": args.allow_consent,
-    }
-    entry.update(
-        {field: value for field, value in changes.items() if value is not None}
-    )
-    cli_login_site.apply_hosts(args, entry, old_site)
-    cli_login_site.apply_home_url(args, entry)
-    if args.password or args.password_stdin:
-        entry["password"] = _password(args)
-    if not provider:
-        entry["frozen"] = None
-    _write(header, key, entries)
-    cli_login_fleet.refresh(key)
-    print(f"{cli_style.ok('updated')} {cli_style.bold(args.label)}")
-    if (args.site or args.host) and not provider and entry.get("login_url") is None:
-        print(cli_style.dim(f"{args.label}: {cli_login_site.gate_line(entry)}"))
-    return 0
-
-
 def _cmd_remove(args: argparse.Namespace) -> int:
     _fill(args, {"label": _LABEL})
     header, key, entries = _open()
@@ -912,7 +890,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _outcome(word: str) -> str:
     """An audit row's outcome: green when it signed in, yellow otherwise."""
-    good = word in ("logged_in", "already_logged_in", "added")
+    good = word in ("logged_in", "already_logged_in", "added", "edited")
     return (cli_style.ok if good else cli_style.warn)(word)
 
 
@@ -956,8 +934,8 @@ def _label_of(line: str) -> object:
 _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "init": _cmd_init,
     "add": cli_login_site.cmd_add,
-    "list": _cmd_list,
-    "edit": _cmd_edit,
+    "list": cli_login_edit.cmd_list,
+    "edit": cli_login_edit.cmd_edit,
     "remove": _cmd_remove,
     "unlock": _cmd_unlock,
     "lock": _cmd_lock,

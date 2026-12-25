@@ -91,6 +91,14 @@ class ElementInfo(BaseModel):
     children_count: int = Field(default=0)
 
 
+class FramedElementInfo(ElementInfo):
+    """An element found in a frame: ``frame_url`` is that frame's URL, without its
+    query (``frame_reach``). An element of the page's own document is an
+    ``ElementInfo``, so its answer is what it always was."""
+
+    frame_url: str
+
+
 class PageState(BaseModel):
     """Complete state snapshot of a page."""
 

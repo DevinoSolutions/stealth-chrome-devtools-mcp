@@ -25,9 +25,11 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from nodriver.core.connection import ProtocolException
 
 from stealth_chrome_devtools_mcp.embedded import (
     debug_port_guard,
+    login_close,
     login_flow,
     login_seal,
     pid_alive,
@@ -522,7 +524,149 @@ async def test_a_tab_a_live_browser_still_lists_is_not_closed(monkeypatch):
     async def nothing(*args):
         return None
 
-    monkeypatch.setattr(login_flow, "_is_open", listed)
+    monkeypatch.setattr(login_close, "is_open", listed)
     monkeypatch.setattr(tab_open, "send", nothing)
     monkeypatch.setattr(login_flow, "_CLOSE_RETRY_S", 0)
+    monkeypatch.setattr(login_close, "WAIT_S", 0.05)
+    assert await login_flow._close_tab(_Manager(SimpleNamespace()), A, _TAB) is False
+
+
+# ----------------------- _close_tab: "already gone" is closed, and a slow tab is waited for
+#
+# A login that walked to an identity host of another origin ended with "closing the tab
+# failed (ProtocolException)" and a detail that said the login's tab could not be closed,
+# while the tab was in fact gone from the browser's targets a moment later. The answer
+# must be the browser's own: the target list, read after the close was asked.
+
+
+def _gone_error():
+    return ProtocolException(
+        {"message": "No target with given id found", "code": -32602}
+    )
+
+
+class _Listing:
+    """The browser's target list for one tab: listed until ``gone_after`` seconds after
+    the first read, or until ``close()`` is called, or for good (``None``)."""
+
+    def __init__(self, gone_after):
+        self.gone_after = gone_after
+        self.first = None
+        self.open = True
+
+    def close(self):
+        self.open = False
+
+    async def __call__(self, browser, target):
+        import time
+
+        self.first = self.first if self.first is not None else time.monotonic()
+        if self.gone_after is None:
+            return self.open
+        return self.open and time.monotonic() - self.first < self.gone_after
+
+
+class _Raising(_Manager):
+    """A manager whose ``close_tab`` raises after the tab went (its repoint after a
+    close can)."""
+
+    def __init__(self, browser, error, listing):
+        super().__init__(browser)
+        self.error, self.listing, self.asked = error, listing, 0
+
+    async def close_tab(self, instance_id, tab_id):
+        self.asked += 1
+        self.listing.close()
+        raise self.error
+
+
+async def test_a_tab_gone_after_a_close_that_raised_is_closed(monkeypatch):
+    """The close raised (``ProtocolException``) but the browser no longer lists the
+    tab: the tab is closed, and that is read from the browser, not from the call."""
+    listing = _Listing(gone_after=None)
+    monkeypatch.setattr(login_close, "is_open", listing)
+    monkeypatch.setattr(login_flow, "_CLOSE_RETRY_S", 0)
+    monkeypatch.setattr(login_close, "WAIT_S", 0.05)
+
+    async def send(browser, command, *args):
+        raise _gone_error()
+
+    monkeypatch.setattr(tab_open, "send", send)
+    manager = _Raising(SimpleNamespace(), _gone_error(), listing)
+    assert await login_flow._close_tab(manager, A, _TAB) is True
+    assert manager.asked == 1
+
+
+async def test_a_tab_the_browser_never_listed_is_closed_without_asking_to_close_it(
+    monkeypatch,
+):
+    sent = []
+
+    async def send(browser, command, *args):
+        sent.append(command)
+
+    monkeypatch.setattr(login_close, "is_open", _Listing(gone_after=0))
+    monkeypatch.setattr(tab_open, "send", send)
+    manager = _Raising(
+        SimpleNamespace(), RuntimeError("must not be asked"), _Listing(1)
+    )
+    assert await login_flow._close_tab(manager, A, _TAB) is True
+    assert manager.asked == 0 and sent == []
+
+
+async def test_a_tab_that_takes_a_while_to_go_after_chrome_was_told_to_close_it_is_waited_for(
+    monkeypatch,
+):
+    """A page that is slow to unload leaves its target listed for a moment after
+    ``Target.closeTarget``; a second ``closeTarget`` then answers "No target with
+    given id". Neither is a failure: the answer is the listing once it is empty."""
+    listing = _Listing(gone_after=1.5)
+    asked = []
+
+    async def close_tab(instance_id, tab_id):
+        asked.append(tab_id)
+        return True  # Chrome took the close
+
+    async def send(browser, command, *args):
+        raise _gone_error()
+
+    manager = _Manager(SimpleNamespace())
+    manager.close_tab = close_tab
+    monkeypatch.setattr(login_close, "is_open", listing)
+    monkeypatch.setattr(tab_open, "send", send)
+    assert await login_flow._close_tab(manager, A, _TAB) is True
+    assert asked == ["T-LOGIN"], "a tab Chrome took the close of is not closed again"
+
+
+async def test_a_tab_that_stays_listed_is_not_called_closed_and_the_wait_is_bounded(
+    monkeypatch,
+):
+    """A real failure is never hidden: a tab the browser still lists after every wait is
+    reported not closed, in a bounded time."""
+    import time
+
+    async def close_tab(instance_id, tab_id):
+        return True
+
+    manager = _Manager(SimpleNamespace())
+    manager.close_tab = close_tab
+    monkeypatch.setattr(login_close, "is_open", _Listing(gone_after=None))
+    monkeypatch.setattr(login_close, "WAIT_S", 0.3)
+    monkeypatch.setattr(login_flow, "_CLOSE_RETRY_S", 0.01)
+    started = time.monotonic()
+    assert await login_flow._close_tab(manager, A, _TAB) is False
+    assert time.monotonic() - started < 5
+
+
+async def test_a_listing_that_cannot_be_read_is_not_a_closed_tab(monkeypatch):
+    async def unreadable(browser, target):
+        raise ProtocolException({"message": "Target closed", "code": -32000})
+
+    async def nothing(*args):
+        return None
+
+    monkeypatch.setattr(login_close, "is_open", unreadable)
+    monkeypatch.setattr(tab_open, "send", nothing)
+    monkeypatch.setattr(login_flow, "_CLOSE_RETRY_S", 0)
+    monkeypatch.setattr(login_close, "WAIT_S", 0.05)
     assert await login_flow._close_tab(_Manager(SimpleNamespace()), A, _TAB) is False

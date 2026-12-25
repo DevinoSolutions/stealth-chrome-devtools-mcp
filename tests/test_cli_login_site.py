@@ -23,6 +23,10 @@ from vault_helpers import PASSPHRASE, reset
 
 USER = "someone@example.test"
 
+#: ``add``'s question about how the login signs in (``cli_login_method``); Enter, the
+#: first choice, is a login with its own username and password.
+HOW = "choice (1-5; Enter is 1): "
+
 
 @pytest.fixture(autouse=True)
 def vault(tmp_path, monkeypatch):
@@ -51,11 +55,11 @@ def add(term, *argv, typed=(), stdin=None):
 
 def test_a_site_asks_for_the_username_and_the_password_and_nothing_else(term):
     init(term)
-    assert add(term, "amazon.ca", typed=[USER]) == 0
-    assert term.out.startswith("added amazon (amazon.ca)")
-    # the passphrase first, then the username, then the password twice
-    assert term.order == ["hidden", "visible", "hidden", "hidden"]
-    assert term.asked == ["username: "]
+    assert add(term, "amazon.ca", typed=["", USER]) == 0
+    assert "\nadded amazon (amazon.ca)" in term.out
+    # how it signs in, the passphrase, then the username, then the password twice
+    assert term.order == ["visible", "hidden", "visible", "hidden", "hidden"]
+    assert term.asked == [HOW, "username: "]
     assert term.prompts == [
         "vault passphrase: ",
         "password for amazon: ",
@@ -174,7 +178,10 @@ def test_a_derived_label_that_is_taken_is_refused_and_names_label(term):
     init(term)
     assert add(term, "amazon.ca", "--user", USER) == 0
     before = vault_store.VAULT_PATH.read_bytes()
-    assert add(term, "www.amazon.ca", "--user", USER, stdin=FakeStdin(tty=False)) == 1
+    piped = FakeStdin(PASSWORD + "\n", tty=False)
+    assert (
+        add(term, "www.amazon.ca", "--user", USER, "--password-stdin", stdin=piped) == 1
+    )
     assert "--label" in term.err
     assert "'amazon' already exists" in term.err
     assert "amazon.ca" in term.err  # whose it is
@@ -311,12 +318,14 @@ def test_edit_site_says_where_a_site_only_login_may_now_be_typed(term):
     assert decrypted()["amazon"]["hosts"] == ["amazon.com", "www.amazon.com"]
 
 
-def test_edit_site_of_a_login_with_a_page_says_nothing_about_a_gate(term):
+def test_edit_site_of_a_login_with_a_page_says_where_it_is_typed(term):
     init(term)
     assert add(term, "amazon.ca", "--login-url", URL, "--user", USER) == 0
     code = term.run("edit", "amazon", "--site", "amazon.com", hidden=[PASSPHRASE])
     assert code == 0
-    assert "only" not in term.out  # its hosts are the page's, unchanged
+    # its hosts are the page's, unchanged, and an edit says them (review F3)
+    assert "typed on https://accounts.example.com/ only" in term.out
+    assert "sign-in page is on https://accounts.example.com/" in term.out
     assert decrypted()["amazon"]["hosts"] == ["accounts.example.com"]
 
 
@@ -346,10 +355,10 @@ def test_the_prompts_come_in_one_order_passphrase_username_password(term):
     """Pinned: a person never types a username or a password for a vault the
     passphrase does not open."""
     init(term)
-    assert add(term, "amazon.ca", typed=[USER]) == 0
+    assert add(term, "amazon.ca", typed=["", USER]) == 0
     assert term.prompts[0] == "vault passphrase: "
-    assert term.asked == ["username: "]
-    assert term.order[:2] == ["hidden", "visible"]
+    assert term.asked == [HOW, "username: "]
+    assert term.order[:3] == ["visible", "hidden", "visible"]
     assert term.prompts[1:] == [
         "password for amazon: ",
         "password for amazon (again): ",
@@ -363,20 +372,20 @@ def test_a_wrong_passphrase_stops_before_the_username_is_asked(term):
         "add",
         "amazon.ca",
         hidden=["not the passphrase", PASSWORD, PASSWORD],
-        typed=[USER],
+        typed=["", USER],
     )
     assert code == 1
-    assert term.asked == []  # the username was never asked
+    assert term.asked == [HOW]  # the username was never asked
     assert term.prompts == ["vault passphrase: "]  # nor the password
     assert vault_store.VAULT_PATH.read_bytes() == before
 
 
 def test_a_taken_label_stops_before_the_username_is_asked(term):
     init(term)
-    assert add(term, "amazon.ca", typed=[USER]) == 0
+    assert add(term, "amazon.ca", typed=["", USER]) == 0
     code = term.run(
-        "add", "amazon.ca", "--user", USER, hidden=[PASSPHRASE, PASSWORD, PASSWORD],
-        stdin=FakeStdin(tty=False),
+        "add", "amazon.ca", "--user", USER, "--password-stdin", hidden=[PASSPHRASE],
+        stdin=FakeStdin(PASSWORD + "\n", tty=False),
     )  # fmt: skip
     assert code == 1
     assert "--label" in term.err
@@ -393,7 +402,7 @@ def test_a_refusal_that_needs_no_secret_comes_before_the_passphrase(term):
 
 def test_edit_opens_the_vault_before_it_asks_for_the_new_password(term):
     init(term)
-    assert add(term, "amazon.ca", typed=[USER]) == 0
+    assert add(term, "amazon.ca", typed=["", USER]) == 0
     code = term.run("edit", "amazon", "--password", hidden=[PASSPHRASE, "n3w", "n3w"])
     assert code == 0, term.err
     assert term.prompts == [
@@ -412,9 +421,9 @@ def test_a_bare_add_asks_one_question_then_the_passphrase_then_the_username(term
     """Found live: a bare `add` asked label, site and a sign-in page, and an empty
     page led to "label of the login to sign in through". One question now."""
     init(term)
-    assert add(term, typed=["newegg.com", USER]) == 0
-    assert term.asked == [ASK, "username: "]
-    assert term.order == ["visible", "hidden", "visible", "hidden", "hidden"]
+    assert add(term, typed=["newegg.com", "", USER]) == 0
+    assert term.asked == [ASK, HOW, "username: "]
+    assert term.order == ["visible"] * 2 + ["hidden", "visible", "hidden", "hidden"]
     assert term.prompts[0] == "vault passphrase: "
     entry = decrypted()["newegg"]  # the label is made from the site, not asked for
     assert (entry["site"], entry["username"]) == ("newegg.com", USER)
@@ -431,36 +440,45 @@ def test_a_bare_add_takes_a_sign_in_page_as_the_answer(term):
 
 def test_a_bare_add_answered_with_a_label_asks_for_the_site_only(term):
     init(term)
-    assert add(term, typed=["newegg", "newegg.com", USER]) == 0
-    assert term.asked == [ASK, "site this login is for (example.com): ", "username: "]
+    assert add(term, typed=["newegg", "newegg.com", "", USER]) == 0
+    assert term.asked == [
+        ASK,
+        "site this login is for (example.com): ",
+        HOW,
+        "username: ",
+    ]
     assert not any("sign-in page," in question for question in term.asked)
     assert decrypted()["newegg"]["site"] == "newegg.com"
 
 
 def test_a_bare_add_asks_again_for_an_answer_that_cannot_be_stored(term):
     init(term)
-    assert add(term, typed=["co.uk", "newegg.com", USER]) == 0
-    assert term.asked == [ASK, ASK, "username: "]
+    assert add(term, typed=["co.uk", "newegg.com", "", USER]) == 0
+    assert term.asked == [ASK, ASK, HOW, "username: "]
     assert "public suffix" in term.out
-    assert term.order.index("hidden") == 2  # still before the passphrase
+    assert term.order.index("hidden") == 3  # still before the passphrase
 
 
 def test_a_bare_add_without_a_terminal_names_what_it_needs(term):
     init(term)
     assert term.run("add", stdin=FakeStdin(tty=False)) == 2
-    assert "error: missing SITE (amazon.ca or https://...), --user\n" in term.err
+    assert (
+        "error: missing SITE (amazon.ca or https://...), --user, --password-stdin\n"
+        in term.err
+    )
     assert term.order == []
 
 
 def test_a_taken_label_is_asked_for_again_at_a_terminal_after_the_passphrase(term):
     init(term)
     assert add(term, "amazon.ca", "--user", USER) == 0
-    assert add(term, "www.amazon.ca", typed=["amazon-uk", USER]) == 0
+    assert add(term, "www.amazon.ca", typed=["", "amazon-uk", USER]) == 0
     assert term.asked == [
+        HOW,
         "label for this one (a-z, 0-9 and '-'): ",
         "username: ",
     ]
-    assert term.order[0] == "hidden"  # the passphrase came first
+    assert term.order[:2] == ["visible", "hidden"]  # the passphrase before the label
     assert "a login named 'amazon' already exists (for amazon.ca)" in term.out
     assert set(decrypted()) == {"amazon", "amazon-uk"}
 

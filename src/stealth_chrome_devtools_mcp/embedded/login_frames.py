@@ -767,6 +767,16 @@ async def no_field(
             "a dialog is open over the page and covers its login form: close it "
             "(a cookie or consent banner?), then run the login again"
         )
+    elif any(one["frame"] == "page" and one.get("usable") for one in facts):
+        # The page was already the login URL and held an input a person could use, so
+        # another URL is not what helps: a person watching it is.
+        sentence += (
+            "; the page has an input a person could use but none this login can tell "
+            "for a sign-in form, so a person can watch it with "
+            + login_cause.command(
+                f"stealthy login try {login_trace.label() or 'LABEL'} --watch"
+            )
+        )
     return f"{sentence} (looked at: {'; '.join(_describe(one) for one in facts)})"
 
 

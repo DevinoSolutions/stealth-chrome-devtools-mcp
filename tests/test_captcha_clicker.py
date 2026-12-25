@@ -63,6 +63,10 @@ SRC = {
 
 MAIN = "MAINFRAME000000000000000000000000"
 VIEWPORT = (1280, 800)
+#: The execution context the double hands out for the page's own main frame (the
+#: frames of ``CaptchaTab.frames`` get 700 + their index): where the clicker looks
+#: for a checkbox IN the page (``captcha_checkbox``).
+PAGE_WORLD = 600
 
 
 def frame(
@@ -126,6 +130,20 @@ def _frame_json(frame_id, url, parent=None):
     return out
 
 
+def _chrome_node(name: str, backend_id: int, children=(), **extra) -> dict[str, Any]:
+    """A ``DOM.Node`` as ``DOM.describeNode(pierce=True)`` answers it."""
+    return {
+        "nodeId": 0,
+        "backendNodeId": backend_id,
+        "nodeType": 1,
+        "nodeName": name,
+        "localName": name.lower(),
+        "nodeValue": "",
+        "children": list(children),
+        **extra,
+    }
+
+
 class CaptchaTab(FakeTab):
     """A page holding provider iframes, answering the CDP a scan sends.
 
@@ -144,6 +162,26 @@ class CaptchaTab(FakeTab):
         #: Seconds each method takes to answer; ``sent_at``: when each arrived.
         self.delays: dict[str, float] = {}
         self.sent_at: list[tuple[str, float]] = []
+        #: What the page-side finder answers (``captcha_checkbox``): the boxes of
+        #: its page as the script returns them, those of a rules-file entry, the
+        #: selectors the page refused, the host, and whether a press lands.
+        self.page_boxes: list[dict[str, Any]] = []
+        self.page_rules: list[dict[str, Any]] = []
+        self.page_errors: list[dict[str, Any]] = []
+        self.page_host = "site.test"
+        self.page_origin = "https://site.test"
+        #: Whether a press lands, or, for the look right AFTER the press, what the page
+        #: script says of the frame it could not enter: ``{"frame": url, "origin": ...}``.
+        self.lands: bool | dict[str, str] = True
+        #: The frame of the node Chrome finds under the press (None: the main frame),
+        #: and what ``DOM.describeNode`` says of that node when it is not the box's.
+        self.hit_frame: str | None = None
+        self.hit_node: dict[str, Any] | None = None
+        #: What Chrome (not the page) says of a box in the page: the node under the
+        #: press, and the candidate's whole subtree as ``DOM.describeNode`` pierces it
+        #: (``None``: the box and one inert child, the node under the press the child).
+        self.page_hit: int | None = 78
+        self.page_tree: dict[str, Any] | None = None
         #: The tabs of this browser: ``Target.getTargets`` lists the targets of
         #: the WHOLE browser, so each answers with every tab's out-of-process
         #: frames, each under its own tab's main frame. ``manager_with`` fills it.
@@ -266,6 +304,22 @@ class CaptchaTab(FakeTab):
                     "objectId": f"obj-{int(params['backendNodeId'])}",
                 }
             }
+        if method == "DOM.describeNode" and "objectId" not in params:
+            return {
+                "node": self.hit_node
+                or _chrome_node("DIV", int(params["backendNodeId"]))
+            }
+        if method == "DOM.describeNode":
+            assert params["pierce"] is True and params["depth"] == -1
+            return {
+                "node": self.page_tree
+                or _chrome_node("DIV", 77, [_chrome_node("SPAN", 78)])
+            }
+        if method == "DOM.getNodeForLocation" and self.page_boxes and self.page_hit:
+            return {
+                "backendNodeId": self.page_hit,
+                "frameId": self.hit_frame or self.main,
+            }
         if method == "DOM.getNodeForLocation":
             # DOCUMENT coordinates, as Chrome takes them (measured).
             x, y = params["x"] - self.scroll[0], params["y"] - self.scroll[1]
@@ -281,6 +335,8 @@ class CaptchaTab(FakeTab):
                 {"code": -32000, "message": "No node found at given location"}
             )
         if method == "Page.createIsolatedWorld":
+            if params["frameId"] not in {f["id"] for f in self.frames}:
+                return {"executionContextId": PAGE_WORLD}  # the page's main frame
             f = self._by_id(params["frameId"])
             if self.session is None and not f["in_process"]:
                 # measured: an out-of-process frame is not a frame of the page
@@ -292,6 +348,12 @@ class CaptchaTab(FakeTab):
             assert params["flatten"] is True
             self._by_id(params["targetId"])
             return {"sessionId": f"S-{params['targetId']}"}
+        if method == "Runtime.evaluate" and "stealth-captcha:candidate" in str(
+            params["expression"]
+        ):
+            return {"result": {"type": "object", "subtype": "node", "objectId": "cand"}}
+        if method == "Runtime.evaluate" and params["contextId"] == PAGE_WORLD:
+            return {"result": {"type": "object", "value": self._page_answer(params)}}
         if method == "Runtime.evaluate":
             f = self.frames[params["contextId"] - 700]
             if f["checkbox"] is None:
@@ -309,6 +371,24 @@ class CaptchaTab(FakeTab):
             f = self.frames[int(params["objectId"].removeprefix("obj-")) - 1000]
             return {"result": {"type": "boolean", "value": f["solved"]}}
         return {}
+
+    def _page_answer(self, params: dict[str, Any]) -> Any:
+        """What ``captcha_checkbox``' scripts answer: ``lands`` for the hit test,
+        else the finder's record (the rules phase asks with a rule list)."""
+        source = params["expression"]
+        if "stealth-captcha:lands" in source:
+            return self.lands
+        rules_phase = '"rules": []' not in source
+        return {
+            "token": "tk1",
+            "host": self.page_host,
+            "origin": self.page_origin,
+            "vw": VIEWPORT[0],
+            "vh": VIEWPORT[1],
+            "boxes": [] if rules_phase else self.page_boxes,
+            "rules": self.page_rules if rules_phase else [],
+            "errors": self.page_errors if rules_phase else [],
+        }
 
     async def send(self, cdp_obj: Any, *args: Any, **kwargs: Any) -> Any:
         if not isinstance(cdp_obj, GeneratorType):
@@ -329,6 +409,16 @@ class CaptchaTab(FakeTab):
         except StopIteration as done:
             return done.value
         raise AssertionError(f"{request['method']} did not finish on its reply")
+
+
+def frame_reads(tab):
+    """The state reads of a provider's frame (``Runtime.evaluate`` of its checkbox),
+    not the look at the page itself (``captcha_checkbox``'s, in ``PAGE_WORLD``)."""
+    return [
+        f
+        for f in tab.cdp_frames
+        if f["method"] == "Runtime.evaluate" and f["params"]["contextId"] != PAGE_WORLD
+    ]
 
 
 def mouse_events(tab):
@@ -441,8 +531,13 @@ class TestClassify:
         assert classify(url) is None
 
     def test_every_type_has_its_numbers(self):
-        for table in (CHECKBOX_OFFSETS, FIRST_CLICK_AGE, RETRY_AFTER):
+        """Every type has its timers; a PROVIDER's also has where its checkbox sits
+        in its iframe, which a box found in the page (``captcha_checkbox``) lacks:
+        its box is measured where it is."""
+        in_page = set(captcha_clicker.captcha_checkbox.TYPES)
+        for table in (FIRST_CLICK_AGE, RETRY_AFTER):
             assert set(table) == set(captcha_clicker.SUPPORTED_TYPES)
+        assert set(CHECKBOX_OFFSETS) == set(captcha_clicker.SUPPORTED_TYPES) - in_page
 
 
 class TestScan:
@@ -477,11 +572,17 @@ class TestScan:
         hits = (await scan(tab)).hits
         assert [hit.type for hit in hits] == ["recaptcha-v2"]
 
-    async def test_a_page_without_a_captcha_has_no_hits_and_costs_two_calls(self):
+    async def test_a_page_without_a_captcha_has_no_hits_and_costs_four_calls(self):
+        """Two to list the frames, two to look at the page for a box IN it."""
         tab = CaptchaTab(frame(url="https://ads.test/frame.html"))
         result = await scan(tab)
         assert result.hits == [] and result.challenge_showing is False
-        assert tab.methods() == ["Page.getFrameTree", "Target.getTargets"]
+        assert tab.methods() == [
+            "Page.getFrameTree",
+            "Target.getTargets",
+            "Page.createIsolatedWorld",
+            "Runtime.evaluate",
+        ]
 
     async def test_a_fake_widget_is_never_located(self):
         """An attacker's iframe in a ``cf-turnstile`` div is still not on a provider."""
@@ -564,7 +665,12 @@ class TestScan:
         ]
         assert groups == {captcha_clicker._OBJECT_GROUP}
         assert released == [captcha_clicker._OBJECT_GROUP]
-        assert tab.methods()[-1] == "Runtime.releaseObjectGroup"
+        # the release ends the provider scan; the look at the page follows it
+        assert tab.methods()[-3:] == [
+            "Runtime.releaseObjectGroup",
+            "Page.createIsolatedWorld",
+            "Runtime.evaluate",
+        ]
 
     async def test_releases_even_when_the_scan_fails_midway(self, monkeypatch):
         class Breaks(CaptchaTab):
@@ -1403,7 +1509,7 @@ class TestCheckboxState:
         tab = CaptchaTab(frame("turnstile", checkbox="busy"))
         monitor.start("i1", manager_with(tab))
         await until(lambda: presses(tab))
-        assert "Runtime.evaluate" not in tab.methods()
+        assert frame_reads(tab) == []
 
     async def test_an_out_of_process_frame_is_read_through_its_own_session(
         self, monitor
@@ -1412,7 +1518,7 @@ class TestCheckboxState:
         monitor.start("i1", manager_with(tab))
         await until(lambda: presses(tab))
         await scans(tab, 2)
-        reads = [f for f in tab.cdp_frames if f["method"] == "Runtime.evaluate"]
+        reads = frame_reads(tab)
         assert reads and all(f["sessionId"] == "S-F-hcaptcha" for f in reads)
         assert tab.methods().count("Target.attachToTarget") == 1
         assert "#checkbox" in reads[0]["params"]["expression"]
@@ -1422,7 +1528,7 @@ class TestCheckboxState:
         monitor.start("i1", manager_with(tab))
         await until(lambda: presses(tab))
         await scans(tab, 2)
-        reads = [f for f in tab.cdp_frames if f["method"] == "Runtime.evaluate"]
+        reads = frame_reads(tab)
         assert reads and all("sessionId" not in f for f in reads)
         assert "Target.attachToTarget" not in tab.methods()
         assert "#recaptcha-anchor" in reads[0]["params"]["expression"]
@@ -1443,7 +1549,7 @@ class TestCheckboxState:
             for f in tab.cdp_frames
             if f["method"] == "Page.createIsolatedWorld" and "sessionId" in f
         ]
-        reads = [f for f in tab.cdp_frames if f["method"] == "Runtime.evaluate"]
+        reads = frame_reads(tab)
         assert len(worlds) == len(reads) >= 4
         assert {f["params"]["worldName"] for f in worlds} == {page_natives.WORLD_NAME}
         assert tab.methods().count("Target.attachToTarget") == 1
@@ -1522,9 +1628,9 @@ class TestCheckboxState:
         tab = CaptchaTab(frame("hcaptcha", checkbox="idle"))
         monitor.start("i1", manager_with(tab))
         await until(lambda: presses(tab))
-        before = tab.methods().count("Runtime.evaluate")
+        before = len(frame_reads(tab))
         await scans(tab, 5)
-        assert tab.methods().count("Runtime.evaluate") == before
+        assert len(frame_reads(tab)) == before
 
     async def test_the_loop_wakes_for_the_dropped_click_check(self, monkeypatch):
         """At a 30 s interval the quick retry still comes: the loop is woken
@@ -1593,7 +1699,13 @@ class TestTools:
         status = await call_tool(server, "get_captcha_status", instance_id="i1")
         assert status["active"] is True
         assert status["interval_seconds"] == 0.5
-        assert status["supported_types"] == ["turnstile", "recaptcha-v2", "hcaptcha"]
+        assert status["supported_types"] == [
+            "turnstile",
+            "recaptcha-v2",
+            "hcaptcha",
+            "checkbox",
+            "rule",
+        ]
 
         disabled = await call_tool(
             server, "disable_captcha_auto_click", instance_id="i1"
@@ -1617,7 +1729,15 @@ class TestTools:
         status = await call_tool(server, "get_captcha_status", instance_id="i1")
         (click,) = status["clicks"]
         assert click["type"] == "turnstile"
-        assert set(click) == {"type", "clicked_at", "src", "attempt", "timestamp"}
+        assert set(click) == {
+            "type",
+            "clicked_at",
+            "src",
+            "attempt",
+            "timestamp",
+            "state",
+        }
+        assert click["state"] == "pending"  # until a token (or a retry) says
 
     @pytest.mark.parametrize("seconds", [0.09, 30.01, 0, -1, math.nan])
     async def test_an_interval_out_of_range_is_refused(self, wired, call_tool, seconds):

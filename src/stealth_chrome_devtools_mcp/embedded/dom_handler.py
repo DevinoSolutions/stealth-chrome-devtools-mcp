@@ -1,7 +1,6 @@
 """DOM manipulation and element interaction utilities."""
 
 import asyncio
-import time
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +9,9 @@ from nodriver import Tab
 from stealth_chrome_devtools_mcp.embedded import (
     click_target,
     control_state,
+    element_wait,
+    frame_reach,
+    frame_scope,
     page_natives,
     script_evaluation,
     scroll_position,
@@ -29,7 +31,7 @@ from stealth_chrome_devtools_mcp.embedded.element_resolution import (
     resolve_elements,
     retry_detached,
 )
-from stealth_chrome_devtools_mcp.embedded.models import ElementInfo
+from stealth_chrome_devtools_mcp.embedded.models import ElementInfo, FramedElementInfo
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 
@@ -37,12 +39,13 @@ class DOMHandler:
     """Handles DOM queries and element interactions."""
 
     @staticmethod
-    async def query_elements(  # noqa: C901,PLR0912,PLR0915  PERMANENT(stable-but-complex per stage0/metrics)
+    async def query_elements(  # noqa: C901,PLR0912,PLR0913,PLR0915  PERMANENT(stable-but-complex per stage0/metrics)
         tab: Tab,
         selector: str,
         text_filter: str | None = None,
         visible_only: bool = True,
         limit: Any | None = None,
+        frame: str | None = None,
     ) -> list[ElementInfo]:
         """
         Query elements with advanced filtering.
@@ -53,9 +56,11 @@ class DOMHandler:
             text_filter (Optional[str]): Filter elements by text content.
             visible_only (bool): Only include visible elements.
             limit (Optional[Any]): Limit the number of results.
+            frame (Optional[str]): Host or path of the URL of the frame to query.
 
         Returns:
-            List[ElementInfo]: List of element information objects.
+            List[ElementInfo]: List of element information objects, each with
+                ``frame_url`` when they are in a frame (``frame_reach``).
         """
         processed_limit = None
         if limit is not None:
@@ -99,7 +104,13 @@ class DOMHandler:
             # branch on ``selector.startswith("//")`` and call ``tab.xpath``
             # directly -- a second, unprotected way to resolve a selector that
             # only this one tool had.
-            elements = await resolve_elements(tab, selector)
+            listing = await frame_reach.locate_all(
+                tab, selector, frame, None, resolve_elements
+            )
+            if listing is None:
+                return []
+            where, elements = listing
+            tab = where.tab
             debug_logger.log_info(
                 "DOMHandler",
                 "query_elements",
@@ -176,7 +187,9 @@ class DOMHandler:
                     except (AttributeError, TypeError):
                         pass  # children property not iterable or element detached
 
-                    element_info = ElementInfo(
+                    element_info = (
+                        ElementInfo if where.url is None else FramedElementInfo
+                    )(
                         selector=selector,
                         tag_name=tag_name,
                         text=text_content[:500] if text_content else None,
@@ -185,6 +198,7 @@ class DOMHandler:
                         is_clickable=is_clickable,
                         bounding_box=bbox,
                         children_count=children_count,
+                        **({} if where.url is None else {"frame_url": where.url}),
                     )
 
                     results.append(element_info)
@@ -245,9 +259,16 @@ class DOMHandler:
         selector: str,
         text_match: str | None = None,
         timeout: int = 10000,  # noqa: ASYNC109  plan_M7
+        frame: str | None = None,
     ) -> dict[str, Any]:
         """
-        Click an element with smart retry logic.
+        Click an element with smart retry logic, in the page or in a frame.
+
+        The selector is searched in the page's own document for the whole wait, then
+        once in the frames of the page's origin (``frame_reach``); ``frame`` (a host
+        or a path of a frame's URL) acts in that frame at once, whatever its origin,
+        and the answer of a click in a frame carries ``frame_url``.
+        ``text_match`` is matched in the page itself, never in a frame.
 
         Where the click WENT belongs to ``click_target``; what lives here is the
         ORDER (F-876). The aim is read once, AFTER ``scroll_into_view`` and
@@ -278,6 +299,7 @@ class DOMHandler:
             text_match (Optional[str]): Match element by text content.
             timeout (int): Timeout in milliseconds, for the whole resolution
                 across re-runs (the text path spends it too).
+            frame (Optional[str]): Host or path of the URL of the frame to click in.
 
         Returns:
             Dict[str, Any]: where the click went — see ``click_target.record``.
@@ -289,24 +311,35 @@ class DOMHandler:
                 failed after input may have reached the page (at once).
         """
         try:
+            if text_match and frame_reach.given(frame):
+                raise ToolError("text_match cannot be used with frame")
 
-            async def attempt(budget: float) -> tuple[dict[str, object], str]:
+            async def attempt(
+                budget: float,
+            ) -> tuple[dict[str, object], str, str | None]:
                 if text_match:
-                    element = await resolve_by_text(
+                    found = await resolve_by_text(
                         tab, text_match, best_match=True, timeout=budget
                     )
+                    if not found:
+                        raise ToolError(f"Element not found: {selector}")
+                    at = frame_reach.Reached(tab, None, None, found)
                 else:
-                    element = await resolve_element(tab, selector, timeout=budget)
-                if not element:
-                    raise ToolError(f"Element not found: {selector}")
-                await element.scroll_into_view()
-                await asyncio.sleep(0.5)
-                aim = await DOMHandler._aim(element, selector)
-                dispatch = await DOMHandler._dispatch_click(tab, element, selector, aim)
-                return aim, dispatch
+                    at = await frame_reach.find(
+                        tab, selector, frame, budget, resolve_element
+                    )
+                element = at.element
+                with frame_scope.within(at.tab, at.scope):
+                    await element.scroll_into_view()
+                    await asyncio.sleep(0.5)
+                    aim = await DOMHandler._aim(element, selector)
+                    dispatch = await DOMHandler._dispatch_click(
+                        at.tab, element, selector, aim
+                    )
+                return aim, dispatch, at.url
 
             try:
-                aim, dispatch = await retry_detached(
+                aim, dispatch, url = await retry_detached(
                     f"click {selector!r}", attempt, timeout / 1000
                 )
             except Exception as exc:
@@ -328,7 +361,8 @@ class DOMHandler:
                     ) from exc
                 raise
 
-            return click_target.record(selector, aim, dispatch)
+            record = click_target.record(selector, aim, dispatch)
+            return record if url is None else {**record, "frame_url": url}
 
         except Exception as e:
             raise ToolError(f"Failed to click element: {e!s}")
@@ -426,6 +460,7 @@ class DOMHandler:
         selector: str,
         file_paths: list[str],
         timeout: int = 10000,  # noqa: ASYNC109  plan_M7
+        frame: str | None = None,
     ) -> dict[str, Any]:
         """
         Attach local file(s) to a file input via CDP (DOM.setFileInputFiles).
@@ -442,10 +477,11 @@ class DOMHandler:
             selector (str): CSS selector or XPath for the <input type="file">.
             file_paths (List[str]): Absolute paths of the file(s) to attach.
             timeout (int): Element lookup timeout in milliseconds.
+            frame (Optional[str]): Host or path of the URL of the frame it is in.
 
         Returns:
             Dict[str, Any]: what the input holds — see
-                ``control_state.upload_record``.
+                ``control_state.upload_record`` (plus ``frame_url`` in a frame).
 
         Raises:
             ToolError: a path does not exist, the selector resolved to something
@@ -474,6 +510,7 @@ class DOMHandler:
             async def attach(element: Any) -> dict[str, object]:
                 return await control_state.attach_files(element, selector, resolved)
 
+            where = frame_reach.Locator(tab, selector, frame)
             facts = await act_on_current(
                 tab,
                 selector,
@@ -481,10 +518,12 @@ class DOMHandler:
                 noun="File input",
                 verb="attached",
                 timeout=timeout / 1000,
+                locate=where,
             )
             control_state.verify_attached(selector, len(resolved), facts)
 
-            return control_state.upload_record(selector, len(resolved), facts)
+            record = control_state.upload_record(selector, len(resolved), facts)
+            return frame_reach.tagged(record, where.url)
 
         except Exception as e:
             raise ToolError(f"Failed to upload file: {e!s}")
@@ -498,7 +537,8 @@ class DOMHandler:
         delay_ms: int = 50,
         parse_newlines: bool = False,
         shift_enter: bool = False,
-    ) -> bool:
+        frame: str | None = None,
+    ) -> bool | dict[str, Any]:
         """
         Type text with human-like delays and optional newline parsing.
 
@@ -517,9 +557,12 @@ class DOMHandler:
             parse_newlines (bool): If True, parse \n as Enter key presses.
             shift_enter (bool): If True, use Shift+Enter instead of Enter
                 (for chat apps).
+            frame: A host or a path of the URL of the frame the field is in
+                (``frame_reach``); blank means none.
 
         Returns:
-            bool: True \u2014 the characters were typed AND the page took them.
+            bool: True \u2014 the characters were typed AND the page took them; for a
+                field in a frame, ``{"typed": True, "frame_url": ...}`` instead.
 
         Raises:
             ToolError: the selector resolved to nothing, the element could not
@@ -527,30 +570,33 @@ class DOMHandler:
                 element's text did not move.
         """
         try:
-            element = await resolve_element(tab, selector)
-            if not element:
-                raise ToolError(f"Element not found: {selector}")
+            async with frame_reach.reach(
+                tab, selector, frame, resolve=resolve_element
+            ) as at:
+                await text_entry.type_lines(
+                    at.tab,
+                    at.element,
+                    selector,
+                    text,
+                    clear_first=clear_first,
+                    delay=delay_ms / 1000,
+                    parse_newlines=parse_newlines,
+                    shift_enter=shift_enter,
+                )
 
-            await text_entry.type_lines(
-                tab,
-                element,
-                selector,
-                text,
-                clear_first=clear_first,
-                delay=delay_ms / 1000,
-                parse_newlines=parse_newlines,
-                shift_enter=shift_enter,
-            )
-
-            return True
+            return True if at.url is None else {"typed": True, "frame_url": at.url}
 
         except Exception as e:
             raise ToolError(f"Failed to type text: {e!s}")
 
     @staticmethod
     async def paste_text(
-        tab: Tab, selector: str, text: str, clear_first: bool = True
-    ) -> bool:
+        tab: Tab,
+        selector: str,
+        text: str,
+        clear_first: bool = True,
+        frame: str | None = None,
+    ) -> bool | dict[str, Any]:
         """
         Paste text instantly using nodriver's insert_text method.
         This is much faster than typing character by character.
@@ -567,9 +613,11 @@ class DOMHandler:
             selector (str): CSS selector for the input element.
             text (str): Text to paste.
             clear_first (bool): Clear input before pasting.
+            frame (Optional[str]): Host or path of the URL of the frame it is in.
 
         Returns:
-            bool: True — the text was pasted AND the page took it.
+            bool: True — the text was pasted AND the page took it; for a field in
+                a frame, ``{"pasted": True, "frame_url": ...}`` instead.
 
         Raises:
             ToolError: the selector resolved to nothing, the element could not
@@ -577,26 +625,26 @@ class DOMHandler:
                 did not move.
         """
         try:
-            element = await resolve_element(tab, selector)
-            if not element:
-                raise ToolError(f"Element not found: {selector}")
+            async with frame_reach.reach(
+                tab, selector, frame, resolve=resolve_element
+            ) as at:
+                await text_entry.paste(
+                    at.tab, at.element, selector, text, clear_first=clear_first
+                )
 
-            await text_entry.paste(
-                tab, element, selector, text, clear_first=clear_first
-            )
-
-            return True
+            return True if at.url is None else {"pasted": True, "frame_url": at.url}
 
         except Exception as e:
             raise ToolError(f"Failed to paste text: {e!s}")
 
     @staticmethod
-    async def select_option(
+    async def select_option(  # noqa: PLR0913  PERMANENT(function interface)
         tab: Tab,
         selector: str,
         value: str | None = None,
         text: str | None = None,
         index: int | None = None,
+        frame: str | None = None,
     ) -> dict[str, Any]:
         """
         Select an option from a dropdown, and report what the control now holds.
@@ -613,10 +661,11 @@ class DOMHandler:
             value (Optional[str]): Option value to select.
             text (Optional[str]): Option text (or label) to select.
             index (Optional[int]): Option index to select.
+            frame (Optional[str]): Host or path of the URL of the frame it is in.
 
         Returns:
             Dict[str, Any]: what the control holds — see
-                ``control_state.select_record``.
+                ``control_state.select_record`` (plus ``frame_url`` in a frame).
 
         Raises:
             ToolError: the selector resolved to nothing or to a non-``<select>``,
@@ -654,27 +703,39 @@ class DOMHandler:
             return control_state.select_record(selector, by, before, after)
 
         try:
-            return await act_on_current(
-                tab, selector, select, noun="Select element", verb="selected"
+            where = frame_reach.Locator(tab, selector, frame)
+            record = await act_on_current(
+                tab,
+                selector,
+                select,
+                noun="Select element",
+                verb="selected",
+                locate=where,
             )
+            return frame_reach.tagged(record, where.url)
         except Exception as e:
             raise ToolError(f"Failed to select option: {e!s}")
 
     @staticmethod
-    async def get_element_state(tab: Tab, selector: str) -> dict[str, Any]:
+    async def get_element_state(
+        tab: Tab, selector: str, frame: str | None = None
+    ) -> dict[str, Any]:
         """
         Get complete state of an element.
 
         Args:
             tab (Tab): The browser tab object.
             selector (str): CSS selector for the element.
+            frame (Optional[str]): Host or path of the URL of the frame it is in.
 
         Returns:
-            Dict[str, Any]: Dictionary of element state properties.
+            Dict[str, Any]: Dictionary of element state properties (plus
+                ``frame_url`` for an element in a frame).
         """
+        where = frame_reach.Locator(tab, selector, frame)
 
         async def read(element: Any) -> dict[str, Any]:
-            if not await refresh_element(tab, element):
+            if not await refresh_element(where.tab, element):
                 raise ElementDisconnected(f"'{selector}' is gone from its document")
             try:
                 return await DOMHandler._state_of(element)
@@ -686,9 +747,10 @@ class DOMHandler:
                 return await DOMHandler._state_of(element)
 
         try:
-            return await act_on_current(
-                tab, selector, read, noun="Element", verb="read"
+            state = await act_on_current(
+                tab, selector, read, noun="Element", verb="read", locate=where
             )
+            return frame_reach.tagged(state, where.url)
         except Exception as e:
             raise ToolError(f"Failed to get element state: {e!s}")
 
@@ -719,15 +781,16 @@ class DOMHandler:
         }
 
     @staticmethod
-    async def wait_for_element(
+    async def wait_for_element(  # noqa: PLR0913  PERMANENT(function interface)
         tab: Tab,
         selector: str,
         timeout: int = 30000,  # noqa: ASYNC109  plan_M7
         visible: bool = True,
         text_content: str | None = None,
-    ) -> bool:
+        frame: str | None = None,
+    ) -> bool | dict[str, Any]:
         """
-        Wait for element to appear and match conditions.
+        Wait for element to appear and match conditions (``element_wait``).
 
         Args:
             tab (Tab): The browser tab object.
@@ -735,41 +798,15 @@ class DOMHandler:
             timeout (int): Timeout in milliseconds.
             visible (bool): Wait for element to be visible.
             text_content (Optional[str]): Wait for element to contain text.
+            frame (Optional[str]): Host or path of the URL of the frame to look in.
 
         Returns:
-            bool: True if element matches conditions, False otherwise.
+            bool: True if element matches conditions, False otherwise; for an
+                element in a frame, ``{"found": True, "frame_url": ...}``.
         """
-        start_time = time.time()
-        timeout_seconds = timeout / 1000
-
-        while time.time() - start_time < timeout_seconds:
-            try:
-                # timeout=0: THIS loop is the wait (F-884, see that module).
-                element = await resolve_element(tab, selector, timeout=0)
-
-                if element:
-                    if visible and not await node_is_visible(element, f"'{selector}'"):
-                        # Not visible, or gone since it was resolved
-                        # (``node_is_visible`` classifies a navigation between
-                        # the commands of the read as gone): wait on. A read
-                        # that FAILED raises, it never satisfies the wait.
-                        await asyncio.sleep(0.5)
-                        continue
-
-                    if text_content:
-                        text = element.text_all
-                        if text_content not in text:
-                            await asyncio.sleep(0.5)
-                            continue
-
-                    return True
-
-            except (AttributeError, RuntimeError, ConnectionError):
-                pass  # element not found or detached during wait loop
-
-            await asyncio.sleep(0.5)
-
-        return False
+        return await element_wait.wait(
+            tab, selector, timeout, visible, text_content, frame
+        )
 
     @staticmethod
     async def execute_script(

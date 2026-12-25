@@ -12,15 +12,15 @@ OUTCOME, never a credential: ``logged_in``, ``already_logged_in``, ``needs_totp`
    (``background=True``), marked internal and sealed. It is never adopted by
    ``tab_binding``, so the network interceptor and dynamic hooks never arm it;
 3. navigate to the entry's ``login_url`` and wait up to :data:`FIELD_WAIT_S` for a
-   field (:mod:`login_form`); an entry with no ``login_url`` (T-22231) opens its
-   site's home page and finds the form itself (:mod:`login_discover`), and so does
-   one whose ``login_url`` shows no form, from that URL's own host, for less time;
+   field (:mod:`login_form`); an entry with no ``login_url`` (T-22231) opens its site's
+   home page and, unless that is a session (:mod:`login_session`), finds the form itself
+   (:mod:`login_discover`), as does one that shows none;
 4. before EACH field, re-read that frame's URL from the browser (not from page
    script) and require :func:`origin_allowed`; a page that fails it gets nothing
    typed and the call raises;
 5. type with :func:`login_frames.type_checked` (real key events, the field checked
-   before each), :func:`login_frames.before_enter` (focus the field again, re-read where
-   the form sends: after the username too), Enter, wait up to :data:`OUTCOME_WAIT_S`;
+   before each; :func:`login_live.wait` first), :func:`login_frames.before_enter`
+   (field focused again, form target re-read), Enter, wait :data:`OUTCOME_WAIT_S`;
 6. in ``finally``, always: clear every password field, close the tab, drop the
    seal. A call cancelled mid-login still runs the cleanup to its end.
 
@@ -34,7 +34,8 @@ presses. It is in no exception message, log call, return value or audit line, an
 document with the form again, or the same document with the field emptied) is a
 rejected password: the entry is frozen (:func:`vault_store.freeze`) so no caller
 retries it into an account lockout, until a person runs ``stealthy login edit``.
-A username step that does not advance is ``needs_user``, never a freeze.
+A username step that does not advance, or a password input alone on ANOTHER page with
+no new error (:mod:`login_step`, which also holds the label), is ``needs_user``.
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ import contextvars
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from nodriver import cdp
 
@@ -53,6 +54,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     browser_trust,
     debug_port_guard,
     login_cause,
+    login_close,
     login_discover,
     login_evidence,
     login_form,
@@ -60,8 +62,11 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_freeze,
     login_home,
     login_launch,
+    login_live,
     login_seal,
+    login_session,
     login_settle,
+    login_step,
     login_trace,
     secret_registry,
     tab_open,
@@ -89,10 +94,11 @@ FORBIDDEN_FLAGS = browser_trust.FORBIDDEN_FLAGS
 FIELD_WAIT_S = 15.0
 OUTCOME_WAIT_S = 15.0
 RELOAD_WAIT_S = 8.0
-#: The longest a whole login may take; a two-step login with every wait spent is about
-#: 70 s, which leaves about 50 s to FIND the form. A site-only entry's walk is bounded
-#: by ``login_discover.SITE_BUDGET_S`` (45 s); a login URL's wait, its second visit
-#: (:data:`FIELD_WAIT_S`, :data:`RELOAD_WAIT_S`) and ``FALLBACK_BUDGET_S`` (25 s): 48 s.
+#: The longest a whole login may take: finding the form (at most 50 s: a login URL's
+#: waits and re-reads, 15 + 8 + 2 s, and the walk with ``login_session.already``'s look
+#: inside it, ``FALLBACK_BUDGET_S`` 25 s or a site-only entry's ``SITE_BUDGET_S`` 45 s),
+#: then typing it (a two-step login with every wait spent is about 70 s). 50 + 70 =
+#: 120 s. A provider login (``login_provider_account``) types nothing: about 100 s.
 LOGIN_BUDGET_S = 120.0
 #: The longest the caller waits for the cleanup (clear, close, verify). The cleanup
 #: itself is not cancelled: it ends the seal when it finishes.
@@ -101,6 +107,9 @@ CLEANUP_BUDGET_S = 30.0
 #: stays sealed until Chrome says it's gone: a hung browser hides a tab, never shows it.
 CLEAR_BUDGET_S = 10.0
 CLOSE_BUDGET_S = 15.0
+#: The pop-ups a provider login kept, closed before its tab (``login_close.popups``).
+#: The three steps stay within :data:`CLEANUP_BUDGET_S`.
+POPUP_BUDGET_S = 4.0
 POLL_S = 0.4
 #: The delay between key presses; a person's, so a page's key handlers behave.
 KEY_DELAY_S = 0.03
@@ -133,7 +142,9 @@ def launch_refusal(options: object, cmdline: list[str]) -> str | None:
 _T = TypeVar("_T")
 
 #: What ``run`` answers: outcome, label, detail, ``closed_devtools_windows`` (DevTools
-#: windows the login closed) and its ``trace`` (:mod:`login_trace`, never a secret).
+#: windows the login closed) and its ``trace`` (:mod:`login_trace`, never a secret); a
+#: provider login that signed in adds ``account_confirmed`` (whether the entry's own
+#: account was seen on a page of the provider).
 LoginResult = dict[str, object]
 
 
@@ -215,8 +226,8 @@ async def run(
 
 def _explain(error: ToolError, outcome: str) -> dict[str, str]:
     """End a refusal's message with its fix and the trace as one line (when a step was
-    taken); the cause, fix and sentence the audit line keeps. Once per error: a
-    provider's login runs another through :func:`run`."""
+    taken); the cause, fix and sentence the audit line keeps. Once per error (a
+    provider's login runs another through :func:`run`)."""
     if done := vars(error).get("login_facts"):
         return done
     login_trace.finish(outcome)
@@ -253,9 +264,12 @@ async def _run(
     if entry.get("frozen"):
         command = login_cause.command(f"stealthy login edit {label}")
         raise ToolError(FROZEN_REFUSAL.format(command=command))
+    if held := login_step.cooling(label):  # a step after the password awaits a person
+        return _answer(label, "needs_user", held, 0)
     answer, windows, closed = await sealed(
         browser_manager, instance_id, lambda tab: _sealed_login(tab, entry)
     )
+    login_step.note(label, *answer)
     result = _answer(label, answer[0], answer[1], windows)
     if not closed:
         result["detail"] = f"{result['detail']}{UNCLOSED_NOTE}"
@@ -285,15 +299,13 @@ async def sealed(
     windows = 0
     closed_before = debug_port_guard.closed_windows(browser)
     try:
-        # If the guard ends mid-login (its connection dropped, the browser lives)
-        # the login is cancelled, its cleanup clears what it typed, and the caller
-        # is told why.
+        # A guard that ends mid-login (its connection dropped, the browser lives)
+        # cancels it, its cleanup clears what it typed, and the caller is told why.
         async with debug_port_guard.watch(browser):
-            # Every page wait inside has its own bound, but a CDP call has none:
-            # one Chrome never answers (a key event that opened a popup, a tab that
-            # closed under a command) would hold the login, its seal and the
-            # caller for ever. The whole login is bounded, and the cleanup below
-            # still runs when it is.
+            # A page wait has its own bound but a CDP call has none: one Chrome never
+            # answers (a key event that opened a popup, a tab closed under a command)
+            # would hold the login and its seal for ever. The whole login is bounded,
+            # and the cleanup below still runs when it is.
             budget = asyncio.timeout(LOGIN_BUDGET_S)
             try:
                 async with budget:
@@ -321,19 +333,30 @@ async def sealed(
     return cast("_T", answer), windows, closed
 
 
-def _answer(label: str, outcome: str, detail: str, windows: int) -> LoginResult:
+def _answer(
+    label: str,
+    outcome: str,
+    detail: str,
+    windows: int,
+    account_confirmed: bool | None = None,
+) -> LoginResult:
     """The result of a login that ended with ``outcome``: the detail gains where the
-    form was found, the freeze of a rejection, or where to read the steps."""
+    form was found, the freeze of a rejection, or where to read the steps.
+    ``account_confirmed`` is a provider login's: whether the entry's own account was
+    seen on a page of the provider before it signed in (``None``: not said)."""
     if _FORM_HOST.get():
         detail += f" (the sign-in form was found on {_FORM_HOST.get()})"
     if outcome == "rejected":
         detail += login_freeze.note(label)
-    return {
+    result: LoginResult = {
         "outcome": outcome,
         "label": label,
         "detail": detail,
         "closed_devtools_windows": windows,
     }
+    if account_confirmed is not None:
+        result["account_confirmed"] = account_confirmed
+    return result
 
 
 async def _open_sealed_tab(browser: Browser, instance_id: str) -> Tab:
@@ -355,8 +378,8 @@ async def _open_sealed_tab(browser: Browser, instance_id: str) -> Tab:
         login_seal.seal_tab(instance_id, str(tab.target.target_id))
         # Headed, a tab opened BEHIND the current one reads hidden and drops keys
         # (Chrome 158, measured): focus emulation (F-1011) fixes that. Never adopted
-        # (``tab_binding``), so armed here, before the first navigation, and kept
-        # clear of the site's own service worker, whose cache an agent can write.
+        # (``tab_binding``), so armed here, before its first navigation, and kept
+        # clear of the site's service worker (its cache is writable by an agent).
         await window_sizing.enable_focus_emulation(tab)
         await tab_open.bypass_service_workers(tab)
     except BaseException:
@@ -393,7 +416,7 @@ async def _discard_strays(
                 await asyncio.sleep(_CLOSE_RETRY_S)
         for target in stray:
             with contextlib.suppress(Exception):
-                if await _is_open(browser, target):
+                if await login_close.is_open(browser, target):
                     login_seal.keep(instance_id, target)
     finally:
         login_seal.release_new(instance_id, hold)
@@ -406,6 +429,10 @@ async def _provider(
     caller: str,
     entry: dict[str, object],
 ) -> LoginResult:
+    if "via" not in entry:  # signed in at the provider by hand: no password to type
+        from stealth_chrome_devtools_mcp.embedded import login_provider_account as acct
+
+        return await acct.run(browser_manager, instance_id, label, entry)
     via = str(entry["via"])
     login_trace.note(via=via)
     try:
@@ -470,6 +497,9 @@ async def _cleanup(
     try:
         if tab is not None:
             closed = False  # until the close is read back from the browser
+            await login_close.popups(
+                browser_manager, instance_id, str(target), POPUP_BUDGET_S
+            )
             try:
                 async with asyncio.timeout(CLEAR_BUDGET_S):
                     await login_form.clear_passwords(tab)
@@ -490,37 +520,15 @@ async def _cleanup(
 async def _close_tab(
     browser_manager: BrowserManager, instance_id: str, tab: Tab
 ) -> bool:
-    """Close ``tab`` and check it is gone, retrying: ``close_tab`` answers
-    ``False`` both for "already gone" and for "Chrome refused", so the answer is
-    read from the browser's own target list."""
-    browser = await browser_manager.get_browser(instance_id)
-    if browser is not None and tab_open.is_closed(browser):
-        return True  # T-25399: this backend closed it, and its tab with it
-    target = tab.target.target_id
-    for attempt in range(_CLOSE_ATTEMPTS):
-        try:
-            await browser_manager.close_tab(instance_id, str(target))
-            if browser is not None and not await _is_open(browser, str(target)):
-                return True
-            if browser is not None:
-                await tab_open.send(browser, cdp.target.close_target, target)
-                if not await _is_open(browser, str(target)):
-                    return True
-        except Exception as error:  # noqa: BLE001  PERMANENT(a failed close is retried, then reported by the caller)
-            _warn("_close_tab", f"closing the tab failed ({type(error).__name__})")
-        if attempt < _CLOSE_ATTEMPTS - 1:
-            await asyncio.sleep(_CLOSE_RETRY_S)
-    return False
+    """Close ``tab`` and check it is gone, retrying (:mod:`login_close`): the answer is
+    the browser's own target list, never what a close call said."""
+    return await login_close.close(
+        browser_manager, instance_id, tab, _CLOSE_ATTEMPTS, _CLOSE_RETRY_S
+    )
 
 
 def _warn(where: str, what: str) -> None:
     debug_logger.log_warning("login_flow", where, what)
-
-
-async def _is_open(browser: Browser, target: str) -> bool:
-    """Whether Chrome still lists ``target`` (read fresh, not from a cache)."""
-    await tab_open.update_targets(browser)
-    return tab_open.find(browser, target) is not None
 
 
 # ---------------------------------------------------------------- page reads
@@ -615,14 +623,6 @@ def _edit(flags: str) -> str:
     return login_cause.command(f"stealthy login edit {_LABEL.get() or 'LABEL'} {flags}")
 
 
-def _no_form_found(site: str, why: str) -> tuple[str, str]:
-    return (
-        "needs_user",
-        f"no sign-in form was found on {site} ({why}); a person can give the "
-        f"sign-in page with {_edit('--login-url https://...')}",
-    )
-
-
 async def _find_form(
     tab: Tab, entry: dict[str, object], hosts: list[str]
 ) -> login_discover.Found | tuple[str, str]:
@@ -652,7 +652,7 @@ async def _find_form(
         _at("waiting for the login form")
         began = time.monotonic()
         state, url = await _wait_for(
-            tab, FIELD_WAIT_S, _has_form, early=login_settle.empty
+            tab, FIELD_WAIT_S, login_form.strong_form, early=login_settle.empty
         )
         waited = time.monotonic() - began
         if not (_has_form(state, url) or _moved_on(url, hosts, str(login_url))):
@@ -663,11 +663,11 @@ async def _find_form(
                 login_trace.note(reload=login_settle.said(waited))
             if not await _navigate(tab, str(login_url)):
                 more = max(RELOAD_WAIT_S, FIELD_WAIT_S - waited)
-                state, url = await _wait_for(tab, more, _has_form)
+                state, url = await _wait_for(tab, more, login_form.strong_form)
         if _has_form(state, url):
             return login_discover.Found(state, url, str(login_url))
         stopped = await _no_form(tab, hosts, str(login_url), url)
-        home = f"https://{urllib.parse.urlsplit(str(login_url)).hostname}/"
+        home = login_home.walk_root(str(login_url))
         if stopped[0] != "needs_user" or not origin_allowed(home, hosts):
             return stopped
         budget = login_discover.FALLBACK_BUDGET_S
@@ -676,9 +676,12 @@ async def _find_form(
     trusted = login_discover.trusted_hosts(site)  # + the hosts a person recorded
     if login_url is None:
         trusted |= frozenset(hosts)
-    found = await login_discover.discover(
-        ops(tab, hosts, site=site), home, trusted, budget
-    )
+    began = time.monotonic()
+    signed, walk = await login_session.already(ops(tab, hosts, site=site), home)
+    if signed:
+        return "already_logged_in", signed  # a session: no sign-in link is followed
+    budget = login_session.remaining(budget, began)  # the look is part of the walk
+    found = await login_discover.discover(walk, home, trusted, budget)
     if isinstance(found, login_discover.Found):
         _FORM_HOST.set(urllib.parse.urlsplit(found.url).hostname or "")
         return found
@@ -692,7 +695,11 @@ def _unfound(
     the site this login does not allow), else why there was none."""
     if isinstance(found, login_discover.Blocked):
         return login_frames.not_allowed(_LABEL.get(), hosts, found.host, _SITE.get())
-    return _no_form_found(site, found)
+    return (
+        "needs_user",
+        f"no sign-in form was found on {site} ({found}); a person can give the "
+        f"sign-in page with {_edit('--login-url https://...')}",
+    )
 
 
 async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
@@ -711,6 +718,7 @@ async def _sealed_login(tab: Tab, entry: dict[str, object]) -> tuple[str, str]:
     if refusal := await _framed_elsewhere(tab, hosts, state):
         return refusal
     if state["username"]:
+        state = await login_settle.late_password(tab, state, hosts, _wait_for, _at)
         field = await _type_into(tab, "username", entry["username"], hosts)
         if field is None:
             return "needs_user", "the username field did not take all of the typed text"
@@ -776,16 +784,7 @@ async def _after_username(
     return "needs_user", "the page did not ask for a password after the username"
 
 
-class _Baseline(NamedTuple):
-    """What the page looked like just before Enter on the password."""
-
-    urls: list[str]
-    marks: frozenset[login_evidence.Mark]
-    login_url: str
-    error: bool
-    #: Where the walk to the form started, or ``None`` for an entry's own login URL:
-    #: it decides which page a later visit asks whether the sign-in took.
-    home: str | None = None
+_Baseline = login_step.Baseline
 
 
 async def _password_step(
@@ -803,7 +802,7 @@ async def _password_step(
     url, before = await _main(tab)
     urls = login_evidence.urls_for(hosts, url)
     marks = await login_evidence.session_marks(tab, urls)
-    baseline = _Baseline(urls, marks, form_url, bool(typed.get("error")), home)
+    baseline = _Baseline(urls, marks, form_url, bool(typed.get("error")), home, url)
     _at("checking where the form sends the password, again")
     await login_frames.before_enter(tab, _gate(hosts), field, "password")
     _at("pressing Enter after the password")
@@ -871,7 +870,7 @@ async def _type_into(
         raise ToolError(why)
     value = text.reveal() if isinstance(text, secret_registry.Secret) else str(text)
     _at(f"waiting for the {kind} field's frame")
-    await login_form.wait_for_frame(tab, frame_id)
+    await login_live.wait(tab, frame_id)
     _at(f"typing the {kind}")
     if kind == "username":
         login_trace.typed_username(value)
@@ -905,36 +904,32 @@ async def _outcome(
     :data:`_REJECT_SETTLE_S`; an emptied field alone is ``needs_user`` at the end."""
     deadline = time.monotonic() + OUTCOME_WAIT_S
     settled = 0
-    rejection = login_evidence.Rejection(_REJECT_POLLS, _REJECT_SETTLE_S)
+    watch = login_step.Watch(_REJECT_POLLS, _REJECT_SETTLE_S)
+    typed_at = baseline.at or baseline.login_url
     while True:
         state, url, loader = await _snapshot(tab, hosts)
         land(hosts, url)
         if loader is None:
             settled = 0
-            rejection.reset()
+            watch.reset()
         else:
             reloaded = loader != before
             if state["otp"] and not state["password"]:
                 return "needs_totp", "a one-time code is being asked for"
             if state["password"]:
                 settled = 0
-                new_error = bool(state.get("error")) and not baseline.error
-                if rejection.confirmed(reloaded or new_error):
-                    return (
-                        "rejected",
-                        "the login form came back after the attempt"
-                        + ("" if reloaded else " with an error showing"),
-                    )
+                if said := watch.read(typed_at, url, state, baseline.error, reloaded):
+                    return said  # a step is never a freeze (:mod:`login_step`)
             elif state["username"] and reloaded:
                 return "needs_user", "the page went back to its first step"
             elif _left(url, hosts) or reloaded:
-                rejection.reset()
+                watch.reset()
                 settled += 1
                 if settled >= _STABLE_POLLS:
                     return await _verdict(tab, hosts, url, baseline)
             else:
                 settled = 0
-                rejection.reset()
+                watch.reset()
         if time.monotonic() >= deadline:
             return "needs_user", "the page gave no clear answer within the time limit"
         await asyncio.sleep(POLL_S)

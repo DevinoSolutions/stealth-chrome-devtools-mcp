@@ -71,7 +71,19 @@ async def test_list_logins_when_unlocked_has_the_documented_shape(server_mod):
         "frozen": None,
     }
     assert work["username"] == "someone@example.com"
-    assert set(work) == {"label", "kind", "site", "frozen", "username"}
+    assert set(work) == {
+        "label",
+        "kind",
+        "site",
+        "hosts",
+        "login_url_host",
+        "subdomains",
+        "note",
+        "frozen",
+        "username",
+    }
+    assert work["hosts"] == ["accounts.example.com"]
+    assert work["login_url_host"] == "accounts.example.com"
 
 
 def _keys(value):
@@ -176,7 +188,12 @@ async def test_no_secret_is_in_any_error_these_tools_raise(server_mod):
     assert secret_registry.redact(PASSWORD) != PASSWORD
 
 
-def test_the_logins_section_is_registered_with_both_tools():
+def test_the_logins_section_is_registered_with_its_four_tools():
     from stealth_chrome_devtools_mcp.embedded import server
 
-    assert server.SECTION_TOOLS["logins"] == ["list_logins", "login"]
+    assert server.SECTION_TOOLS["logins"] == [
+        "list_logins",
+        "login",
+        "add_login",
+        "edit_login",
+    ]

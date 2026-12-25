@@ -56,7 +56,12 @@ from nodriver import cdp
 from nodriver.core import element as nodriver_element
 from nodriver.core.connection import ProtocolException
 
-from stealth_chrome_devtools_mcp.embedded import login_signout, page_natives
+from stealth_chrome_devtools_mcp.embedded import (
+    login_identifier,
+    login_join,
+    login_signout,
+    page_natives,
+)
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 
 if TYPE_CHECKING:
@@ -79,6 +84,7 @@ PROBE_KEYS = (
     "password_new",
     "password_multi",
     "username_hinted",
+    "username_strong",
 )
 
 #: The longest :func:`wait_for_frame` waits for the page to produce a frame.
@@ -244,10 +250,13 @@ const errors = () => Array.from(document.querySelectorAll(
 )).filter((el) => visible(el) && (
     attrOf.call(el, 'aria-invalid') === 'true' || textIn(el).trim() !== ''
 ));
+"""
+    + login_identifier.JS
+    + """
 const usernames = () => {
-    const direct = inputs.filter((el) => !isOtp(el) && textual(el) && named(el));
+    const direct = hintedUsernames();
     if (direct.length) return direct;
-    if (!passwords.length) return [];
+    if (!passwords.length) return identifierFirst();
     const password = passwords[0];
     const siblings = inputs.filter(
         (el) => el.form === password.form && !isOtp(el) && textual(el)
@@ -261,10 +270,10 @@ const usernames = () => {
 )
 
 #: Answers ``{"username", "password", "otp", "password_has_value", "error",
-#: "password_new", "password_multi", "username_hinted"}``, all booleans. The last
-#: three tell a sign-in form from a sign-up form and from a newsletter box: a password
-#: field the page calls ``new-password``, two or more password fields (a confirmation),
-#: and a field that says ``autocomplete=username``.
+#: "password_new", "password_multi", "username_hinted", "username_strong"}``, all
+#: booleans. The last four tell a sign-in form from a sign-up form and from a newsletter
+#: box: a ``new-password`` field, two or more password fields (a confirmation),
+#: ``autocomplete=username``, and a username more than ``login_identifier``'s guess.
 PROBE_JS = (
     "(() => {"
     + LIB_JS
@@ -280,6 +289,7 @@ PROBE_JS = (
         username_hinted: inputs.some(
             (el) => !isOtp(el) && textual(el) && says(el, 'username')
         ),
+        username_strong: usernames().length > 0 && !identifierOnly(),
     };
 })()"""
 )
@@ -701,6 +711,9 @@ async def error_text(tab: Tab) -> str:
     return " | ".join(found)
 
 
+strong_form = login_identifier.strong_form  # the ready test of a wait for a form
+
+
 def score(record: dict[str, object]) -> int:
     """How much a control looks like a way to a sign-in form (:func:`rank_links`)."""
     return _score(record)
@@ -791,12 +804,6 @@ _NOT_A_WAY_IN = re.compile(
     r"(avec|con|mit) (google|apple|facebook|microsoft|github)",
     re.IGNORECASE,
 )
-#: A way to join, not to enter: it lowers a score, it does not cancel a "sign in".
-_JOIN = re.compile(
-    r"sign[\s-]?up|register|create (an )?account|subscribe|newsletter|forgot|"
-    r"inscri|cr[ée]er un compte|registrar|crear cuenta|registrieren",
-    re.IGNORECASE,
-)
 _HREF_SIGN_IN = re.compile(
     r"sign[-_]?in|log[-_]?in|logon|connexion|/session/new", re.IGNORECASE
 )
@@ -831,8 +838,14 @@ def _score(record: dict[str, object]) -> int:
         score += _SCORES["href"]
     elif _HREF_ACCOUNT.search(href):
         score += _SCORES["account"] // 2
-    if score and _JOIN.search(everything):
-        score += _SCORES["join"]
+    registers = login_join.leads_to_join(href)
+    if score and (registers or login_join.says_join(everything)):
+        # A way to join, not to enter (``login_join``): lowered when "sign in" is said
+        # too (its words, or a sign-in page that is not a join one), else no way at all.
+        enters = _SIGN_IN.search(f"{text} {hint}") or (
+            _HREF_SIGN_IN.search(login_join.path_of(href)) and not registers
+        )
+        score = score + _SCORES["join"] if enters else 0
     return score
 
 

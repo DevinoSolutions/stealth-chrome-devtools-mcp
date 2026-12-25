@@ -47,11 +47,36 @@ CAUSES: dict[str, str] = {
     "typing_failed": "a field did not take the typed text, so nothing was submitted",
     "no_password_step": "the page did not ask for a password after the username",
     "code_needed": "the site asked for a one-time code",
+    "second_step": "the site may have taken the password and now asks for another step "
+    "(a security question or another check), so nothing was frozen and the label is "
+    "not tried again for a while",
     "password_rejected": "the site refused the password (the login is frozen)",
     "not_confirmed": "the password was submitted but the page gave no clear sign of a "
     "signed-in session",
     "timed_out": "the login ran out of its time and was stopped",
     "browser_not_ready": "the browser could not be used safely for a vault login",
+    # a provider login that stores no password (``login_provider_account``): the
+    # browser's own session at the provider is used, and nothing is ever typed there
+    "provider_button_missing": "the site shows no button for signing in with the "
+    "provider (or the page its sign-in sent the browser to shows none the flow can "
+    "read), so nothing was pressed",
+    "provider_signed_out": "the browser is not signed in at the provider, so nothing "
+    "was pressed or typed there",
+    "provider_account_missing": "the provider does not offer the account this login "
+    "names, so no account was picked",
+    "provider_reauth": "the provider asks for its password or another check, so "
+    "nothing was typed there",
+    "provider_consent": "the provider shows a consent screen and this login does not "
+    "allow pressing it, so nothing was pressed",
+    "provider_window_missing": "the provider's window did not open when the site's "
+    "button was pressed, so nothing more was pressed",
+    "provider_button_in_frame": "the site's button for the provider is drawn inside "
+    "the provider's own frame, which this login does not press, so nothing was pressed",
+    "provider_stuck": "the browser did not get through the provider's pages, so it was "
+    "stopped",
+    "provider_refused": "the browser came back from the provider with an OAuth error "
+    "(such as access_denied) in the address instead of a session, so the provider or "
+    "the site refused the sign-in and nothing more was pressed",
     "other": "the login stopped for a reason this list does not name",
 }
 
@@ -71,11 +96,27 @@ _FIX: dict[str, str] = {
     "typing_failed": _WATCH,
     "no_password_step": _WATCH,
     "code_needed": _WATCH,
+    # never a command that submits the password again: read what happened instead
+    "second_step": _WHY,
     "password_rejected": "`stealthy login edit {label}`",
     "not_confirmed": _WATCH,
     "timed_out": _WATCH,
     "browser_not_ready": _WHY,
     "other": _WHY,
+    "provider_button_missing": "`stealthy login edit {label} --login-url https://...`",
+    "provider_signed_out": "sign in to the provider by hand, as the account this "
+    "login names, once, in the default browser (a headed spawn_browser(session="
+    '"default")), then run the login again',
+    "provider_account_missing": "sign in to the provider as the account this login "
+    "names, by hand, in the default browser, or name the right one with "
+    "`stealthy login edit {label} --account EMAIL`",
+    "provider_reauth": "sign in to the provider again by hand, in the default "
+    "browser (it asked for its password or another check), then run the login again",
+    "provider_consent": "`stealthy login edit {label} --allow-consent`",
+    "provider_stuck": _WATCH,
+    "provider_refused": _WATCH,
+    "provider_window_missing": _WATCH,
+    "provider_button_in_frame": "`stealthy login edit {label} --login-url https://...`",
 }
 
 # Each rule: (cause, outcome or None, a phrase of the sentence or None). First wins.
@@ -85,10 +126,25 @@ _RULES: tuple[tuple[str, str | None, str | None], ...] = (
     ("signed_in", "use_provider", None),
     ("password_rejected", "rejected", None),
     ("code_needed", "needs_totp", None),
+    ("second_step", "needs_user", "now showing another step"),
     ("timed_out", "timed_out", None),
     ("vault_locked", "locked", None),
     ("unknown_login", None, "no stored login named"),
     ("frozen", None, "is frozen so it is not retried"),
+    ("provider_signed_out", "needs_user", "is not signed in in this browser"),
+    ("provider_account_missing", "needs_user", "none is the one this login names"),
+    ("provider_reauth", "needs_user", "asks for its password or another check"),
+    ("provider_consent", "needs_user", "shows a consent screen"),
+    ("provider_button_missing", "needs_user", "button for signing in with"),
+    ("provider_button_missing", "needs_user", "button the flow can read"),
+    ("provider_window_missing", "needs_user", "opened no window of"),
+    ("provider_button_in_frame", "needs_user", "inside a frame that belongs to"),
+    ("provider_refused", "needs_user", "refused the sign-in"),
+    ("provider_stuck", "needs_user", "which was closed unread"),
+    ("provider_stuck", "needs_user", "did not reach the provider's"),
+    ("provider_stuck", "needs_user", "was not a page this login reads"),
+    ("provider_stuck", "needs_user", "did not change after a control"),
+    ("not_confirmed", "needs_user", "the provider sent the browser back, but"),
     ("covered_by_dialog", None, "a dialog is open over the page"),
     ("form_unreadable", None, "could not be read to check where it sends"),
     ("host_not_allowed", None, "does not allow"),

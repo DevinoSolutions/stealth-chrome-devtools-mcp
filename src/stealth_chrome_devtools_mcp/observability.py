@@ -12,13 +12,10 @@ no environment variable and writes no ``.env`` still gets a working server that
 reports its own crashes. Opting out is one namespaced flag:
 ``STEALTH_MCP_NO_ERROR_REPORTING=true``.
 
-There is deliberately no ``SENTRY_DSN`` knob (issue #55). The backend is a
-shared singleton that MCP clients launch with the host project's cwd, so a
-DSN read from the environment meant it silently adopted whatever ``SENTRY_DSN``
-that project's own ``.env`` happened to hold and shipped this tool's errors to
-someone else's app project. A Sentry DSN is public by design (it is an ingest
-address, not a credential), so hardcoding ours costs nothing and removes the
-collision entirely.
+There is deliberately no ``SENTRY_DSN`` knob (issue #55): the backend is a shared
+singleton launched with the host project's cwd, so a DSN read from the environment
+adopted that project's own ``.env`` and shipped our errors to someone else's
+project. A DSN is public by design (an ingest address), so ours is hardcoded.
 
 Every outgoing event goes through :func:`_scrub_event` first. Reporting is on by
 default for people who never chose it, so the events must not identify them —
@@ -78,11 +75,8 @@ _log = logging.getLogger(__name__)
 
 # What "ours" means for ``_is_our_frame``, read off this module so a rename or a
 # vendored copy cannot leave the rule naming a package that no longer exists. The
-# name is the FULL parent package (``vendor.pkg`` when vendored), so a sibling
-# top-level name is never claimed. It derives from the normal or ``-m`` import;
-# loaded by path ``__package__`` is None (``runpy.run_path``: ``""``) and the name
-# is empty, which matches nothing -- the ``abs_path`` rule alone then decides,
-# and it is still right for our frames.
+# name is the FULL parent package, so a sibling top-level name is never claimed. Loaded
+# by path (``runpy.run_path``) it is empty and matches nothing: ``abs_path`` decides.
 _IMPORT_NAME = __package__ or __name__.rpartition(".")[0]
 _PACKAGE_DIR = Path(__file__).parent
 
@@ -96,15 +90,11 @@ _PACKAGE_DIR = Path(__file__).parent
 #: ``https://host/Users/x`` from matching a home directory it merely spells
 #: like.
 #:
-#: Every separator run is **possessive** (``++``, Python 3.11+, and this package
-#: requires 3.11). Greedy runs made the match quadratic: on a long run of
-#: separators each start position re-scanned the whole run looking for a root
-#: that was not there, so 8000 contiguous slashes cost about a second and 20000
-#: about six — inside ``before_send``, in a process that is already crashing,
-#: on a string that can come from arbitrary page content quoted into an error.
-#: The SDK would not have saved us: sentry 2.64.0 leaves ``max_value_length``
-#: unset. Possessive runs never give characters back, which removes the
-#: backtracking without changing what matches.
+#: Every separator run is **possessive** (``++``, Python 3.11+). Greedy runs made the
+#: match quadratic: 8000 contiguous slashes cost about a second and 20000 about six,
+#: inside ``before_send``, in a process that is already crashing, on a string that can
+#: be arbitrary page content (sentry 2.64.0 leaves ``max_value_length`` unset).
+#: Possessive runs never give characters back, so there is no backtracking.
 _HOME_ROOTS = (
     r"[A-Za-z]:[\\/]++Users[\\/]++"  # C:\Users\ , C:/Users/ , C:\\Users\\
     r"|\\{2,4}+[^\\/\s]++[\\/]++Users[\\/]++"  # \\fileserver\Users\
@@ -865,15 +855,17 @@ def capture_lifecycle(
     through :func:`_scrub_event` like everything else. Returns ``True`` only
     when the event was handed to the SDK.
 
-    Never raises and never blocks. Reporting turned off, an SDK that is not
-    importable, one that was never initialized, or one that fails mid-capture
-    are all a quiet ``False`` — a proxy must not lose a backend because its
-    telemetry had a bad day. Sentry's own ``capture_message`` is a no-op on an
-    uninitialized client, so an early transition is dropped rather than queued.
+    Never raises and never blocks: reporting turned off, an SDK that is not
+    importable or one that fails mid-capture is a quiet ``False``. Sentry's own
+    ``capture_message`` is a no-op on an uninitialized client, so an early transition
+    is dropped, except under ``sentry_init(lazy=True)``, where this call runs the init.
     """
     try:
         if get_settings().no_error_reporting:
             return False
+        if _lazy:  # armed by a short CLI verb: this event is what starts the SDK
+            _disarm_lazy()
+            sentry_init()
         import sentry_sdk
 
         with sentry_sdk.new_scope() as scope:
@@ -887,10 +879,68 @@ def capture_lifecycle(
     return True
 
 
+_lazy: "dict[str, object]" = {}  # what _arm_lazy installed, for a real init to remove
+
+
+def _disarm_lazy() -> None:
+    if armed := _lazy.pop("armed", None):
+        previous, handler = cast("tuple[object, logging.Handler]", armed)
+        if sys.excepthook is _lazy.pop("hook", None):
+            sys.excepthook = previous  # ty: ignore[invalid-assignment]
+        logging.getLogger().removeHandler(handler)
+
+
+class _LazyErrorHandler(logging.Handler):  # first ERROR: real init, then the record
+    """Any root handler disables ``logging.lastResort``; this one forwards to it."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            if not _handled_elsewhere(self, record):
+                logging.lastResort.handle(record)
+            if record.levelno >= logging.ERROR:
+                _disarm_lazy()
+                if sentry_init():
+                    from sentry_sdk.integrations.logging import EventHandler
+
+                    EventHandler(level=logging.ERROR).handle(record)
+        except Exception:  # noqa: BLE001  PERMANENT(never-raises contract, #55)
+            _log.debug("Sentry lazy log capture failed", exc_info=True)
+
+
+def _handled_elsewhere(me: logging.Handler, record: logging.LogRecord) -> bool:
+    """Whether a handler other than ``me`` is on the path of ``record`` (the stdlib
+    falls back to ``lastResort`` only when there is none, whatever their levels)."""
+    logger: logging.Logger | None = logging.getLogger(record.name)
+    while logger is not None:
+        if any(handler is not me for handler in logger.handlers):
+            return True
+        logger = logger.parent if logger.propagate else None
+    return False
+
+
+def _arm_lazy() -> None:
+    previous = sys.excepthook
+
+    def hook(exc_type, exc, tb) -> None:  # noqa: ANN001  PERMANENT(excepthook signature)
+        _disarm_lazy()  # the SDK's hook wraps what is installed: never ours
+        sentry_init()  # never raises
+        sys.excepthook(exc_type, exc, tb)
+
+    handler = _LazyErrorHandler(logging.WARNING)
+    _lazy.update(armed=(previous, handler), hook=hook)
+    sys.excepthook = hook
+    logging.getLogger().addHandler(handler)
+
+
 def sentry_init(
-    *, auto_enabling_integrations: bool = True, warm_fingerprints: bool = False
+    *,
+    auto_enabling_integrations: bool = True,
+    warm_fingerprints: bool = False,
+    lazy: bool = False,
 ) -> bool:
     """Initialize Sentry error shipping unless the operator opted out.
+
+    ``lazy=True`` (short CLI verbs) arms hooks that run this init at the first error.
 
     ``auto_enabling_integrations=False`` is the stdio proxy's (F-949): the SDK's
     auto-enabled set imports ``mcp`` and ``fastmcp`` to instrument a server, and
@@ -907,16 +957,15 @@ def sentry_init(
     — either ``STEALTH_MCP_NO_ERROR_REPORTING`` is set, or ``sentry_sdk`` could
     not be imported.
 
-    Never raises. The previous contract raised ``RuntimeError`` when a DSN was
-    set without the optional ``sentry`` extra installed, on the rationale that
-    "opting into error reporting and then getting silence is worse than a loud,
-    actionable startup error". That rationale is now obsolete: reporting is on
-    by default with a bundled SDK, so there is no per-user opt-in left to
-    betray — only a server that would refuse to boot over its own telemetry.
-    A missing SDK degrades to a warning and unreported errors.
+    Never raises: reporting is on by default with a bundled SDK, so there is no
+    per-user opt-in to betray and a missing SDK is a warning, not a failed boot.
     """
     if get_settings().no_error_reporting:
         return False
+    if lazy:
+        _arm_lazy()
+        return True
+    _disarm_lazy()
 
     try:
         import sentry_sdk
@@ -939,13 +988,10 @@ def sentry_init(
         release=_release(),
         environment=_environment(),
         before_send=_scrub_event,
-        # The SDK captures every frame's local variables by default. In THIS
-        # product those locals hold proxy credentials (`proxy_utils`,
-        # `proxy_forwarder`), Authorization and Cookie headers
-        # (`network_interceptor`), and user script bodies — the exact classes
-        # the canary suite treats as release blockers on every other surface.
-        # Path scrubbing does not help there: the secret is the value itself.
-        # We now know third parties run this, so the locals are theirs.
+        # The SDK captures every frame's locals by default. Here they hold proxy
+        # credentials, Authorization/Cookie headers and user script bodies (the
+        # canary suite's release blockers elsewhere), and path scrubbing cannot help:
+        # the secret is the value itself. Third parties run this, so they are theirs.
         include_local_variables=False,
         auto_enabling_integrations=auto_enabling_integrations,
     )

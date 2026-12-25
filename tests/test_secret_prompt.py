@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import getpass
 import sys
 import types
 
@@ -130,16 +131,39 @@ class Tty:
         raise AssertionError("a secret is read from the descriptor, not sys.stdin")
 
 
-def test_without_a_terminal_it_is_getpass_exactly(monkeypatch):
-    seen = []
+def test_without_a_terminal_it_refuses_and_reads_nothing(monkeypatch, capsys):
+    """The standard library's hidden prompt reads the console, not the pipe, so with no
+    terminal it blocked forever. The prompt now refuses, before anything is read."""
     monkeypatch.setattr(sys, "stdin", Tty(tty=False))
     monkeypatch.setattr(
-        secret_prompt.getpass,
+        getpass,
         "getpass",
-        lambda prompt: seen.append(prompt) or "from-a-pipe",
+        lambda *_a, **_k: pytest.fail("a hidden prompt was opened with no terminal"),
     )
-    assert secret_prompt.read_secret("pw: ") == "from-a-pipe"
-    assert seen == ["pw: "]
+    with pytest.raises(secret_prompt.NoTerminalError):
+        secret_prompt.read_secret("pw: ")
+    assert capsys.readouterr() == ("", "")  # not even the prompt was written
+
+
+def test_the_clis_passphrase_prompt_without_a_terminal_names_what_a_person_does(
+    monkeypatch,
+):
+    """`stealthy login add` with a pipe for stdin used to wait for ever on a console
+    no pipe can answer. The prompt now ends the command, and says who types what."""
+    monkeypatch.setattr(sys, "stdin", Tty(tty=False))
+    with pytest.raises(cli_login._RefusedError) as raised:
+        cli_login._hidden("vault passphrase: ")
+    assert raised.value.code == 2
+    assert "stealthy login unlock" in str(raised.value)
+    assert "no terminal" in str(raised.value)
+
+
+def test_the_clis_password_prompt_without_a_terminal_names_the_stdin_flag(monkeypatch):
+    monkeypatch.setattr(sys, "stdin", Tty(tty=False))
+    with pytest.raises(cli_login._RefusedError) as raised:
+        cli_login._hidden("password for shop: ")
+    assert raised.value.code == 2
+    assert raised.value.hint == "give it on stdin: --password-stdin"
 
 
 def test_on_windows_the_keys_come_from_getwch_and_go_to_stderr(monkeypatch, capsys):
@@ -292,16 +316,18 @@ def test_the_clis_hidden_prompt_is_this_prompt(monkeypatch):
     assert cli_login._hidden("x: ") == "<x: >"
 
 
-def test_no_other_code_reads_a_secret_with_getpass():
+def test_no_code_reads_a_secret_with_getpass():
+    """``getpass`` blocks on a console no pipe can answer (the hang this refusal ends),
+    so nothing may open one: every secret goes through ``read_secret``."""
     import pathlib
 
     src = pathlib.Path(secret_prompt.__file__).parent
     users = [
         str(p.relative_to(src))
         for p in src.rglob("*.py")
-        if "getpass.getpass" in p.read_text(encoding="utf-8")
+        if "import getpass" in p.read_text(encoding="utf-8")
     ]
-    assert users == ["secret_prompt.py"]
+    assert users == []
 
 
 # ------------------------------------------------- a Windows console (T-22231, N5)

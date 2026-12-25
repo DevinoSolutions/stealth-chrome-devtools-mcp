@@ -1,5 +1,5 @@
 """The login vault's HTTP routes (T-19366): unlock, lock, status, caller-python,
-(T-22231) add and (T-23723) discover.
+(T-22231) add, (T-23723) discover and edit and list.
 
 Custom routes of the backend's own app, NOT MCP tools: a model cannot call a
 route. They sit behind the backend's bearer-token middleware like every other
@@ -14,21 +14,48 @@ holds the passphrase.
   file (and changes nothing), ``400`` for a malformed request.
 * ``POST /_stealth/vault/lock``: drops the key. ``{"locked": true}``.
 * ``GET /_stealth/vault/status``: ``{"exists", "unlocked", "expires_in"}``.
-* ``POST /_stealth/vault/add`` body ``{"label", "entry"}``: a NEW password login,
-  added by the backend that holds the unlocked vault, so a person at a terminal need
-  not type the passphrase again (``stealthy vault add``). **Add only.** The entry is
-  the plain password login the CLI builds (``kind``, ``site``, ``username``,
-  ``password``, ``show_username`` and, for a sign-in page, ``login_url`` and ``hosts``):
-  any other field (``frozen``, ``via``, ``allow_consent``...), a provider, a label the
-  vault already has, an invalid entry or a key in the body is refused, so nothing
-  existing can be overwritten, edited, unfrozen or removed this way, and a login that
-  moves where an existing password is typed is never created. It needs the key the
+* ``POST /_stealth/vault/add`` body ``{"label", "entry"}``: a NEW login, added by the
+  backend that holds the unlocked vault, so a person at a terminal need not type the
+  passphrase again (``stealthy vault add``). **Add only.** The entry is the plain
+  password login the CLI builds (``kind``, ``site``, ``username``, ``password``,
+  ``show_username`` and, for a sign-in page, ``login_url`` and ``hosts``), or a provider
+  login that holds no secret and names the account the browser is signed in as at the
+  provider (``kind`` ``"provider"``, ``site``, ``provider``, ``account``, optionally
+  ``allow_consent`` and ``login_url``): any other field (``frozen``, ``via``...), a
+  provider login that signs in through another login, a label the vault already has, an
+  invalid entry or a key in the body is refused, so nothing existing can be overwritten,
+  edited, unfrozen or removed this way, and a login that moves where an existing
+  password is typed is never created. Every host the entry
+  names (with a sign-in page or without) and its sign-in page's host must be the site
+  or a subdomain of it: a login for a page or a host on another site is a person's, with
+  the passphrase (``stealthy login add``). It needs the key the
   backend already holds (a locked, expired or tainted backend refuses, and a vault
   that no longer opens with that key is locked, not written). The write is
   ``vault_store.add_entry``, the backend's one write path. Answers
-  ``{"added": true, "entries": n}`` or ``409`` ``{"error", "reason"}`` with a reason of
+  ``{"added": true, "entries": n, "hosts": [...], "login_url_host": host|null}`` or
+  ``409`` ``{"error", "reason"}`` with a reason of
   ``locked``, ``tainted``, ``exists``, ``full`` or ``changed``, ``400`` for a request it
   will not take. The reply holds no entry content and no error text echoes the body.
+* ``POST /_stealth/vault/edit`` body ``{"label", "changes"}``: change an EXISTING
+  login in the backend that holds the unlocked vault, so a person or an agent with no
+  terminal can set one up (``stealthy login edit``, the ``edit_login`` tool).
+  ``changes`` holds only what :data:`vault_edit.BACKEND_FIELDS` names (``password``,
+  ``username``, ``login_url``, ``home_url``, ``hosts``, ``via``, ``provider``,
+  ``account``, ``allow_consent`` and ``unfreeze``); never ``site`` or
+  ``show_username``, and a change that would let the login be typed on a host it did
+  not allow before is refused, whether or not the same change replaces the password
+  (``vault_store.edit_entry`` is the one write and the one judge). Answers
+  ``{"edited": true, "fields": [names], "hosts": [...], "login_url_host":
+  host|null}`` (where the password may now be typed) or ``409``
+  ``{"error", "reason"}`` with a reason of ``locked``, ``tainted``, ``missing``,
+  ``widens``, ``invalid`` or ``changed``, ``400`` for a request it will not take. The
+  error names fields and rules, never a value, and the new password is masked by
+  ``secret_registry`` while the edit is judged and kept only if the vault kept it. A
+  password of fewer than 4 or more than 1024 characters is a ``400`` (``add`` too).
+* ``GET /_stealth/vault/list``: ``{"logins": [...]}``, exactly what the ``list_logins``
+  tool shows a model (``vault_store.public_entries``: no password, the hosts a password
+  may be typed on, no username unless its owner chose to show it), or ``409``
+  ``{"error", "reason": "locked"}``.
 * ``POST /_stealth/vault/discover`` body ``{"instance_id", "site"}``: walk the
   browser ``instance_id`` (one the CLI spawned) from ``https://site/`` to the site's
   sign-in form and answer which hosts of the site the sign-in used, for the person
@@ -43,8 +70,9 @@ holds the passphrase.
   backend the registry knows before it creates a vault, and again before an
   unlock (``vault_mode``): the answer names a tool, never what its code was.
 
-**No route returns an entry, a username, a password or a key**, and no error text
-echoes what was posted.
+**No route returns an entry, a password or a key**, and no error text echoes what was
+posted. (``list`` returns what ``list_logins`` already shows a model: labels, kinds and
+sites, and a username only for a login whose owner set ``show_username``.)
 """
 
 from __future__ import annotations
@@ -59,6 +87,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_trace,
     secret_registry,
     vault_crypto,
+    vault_edit,
     vault_mode,
     vault_site,
     vault_store,
@@ -75,8 +104,14 @@ STATUS_PATH = "/_stealth/vault/status"
 CALLER_PYTHON_PATH = "/_stealth/vault/caller-python"
 TRACE_PATH = "/_stealth/vault/trace"
 ADD_PATH = "/_stealth/vault/add"
+EDIT_PATH = "/_stealth/vault/edit"
+LIST_PATH = "/_stealth/vault/list"
 DISCOVER_PATH = "/_stealth/vault/discover"
 
+#: The fields of a provider login that holds no secret: nothing else is accepted.
+_ACCOUNT_FIELDS = frozenset(
+    ("kind", "site", "login_url", "provider", "account", "allow_consent")
+)
 #: The fields of a plain password login the CLI builds: nothing else is accepted.
 _ADD_FIELDS = frozenset(
     (
@@ -147,34 +182,26 @@ def _parse_add(body: object) -> tuple[str, dict[str, object]] | str:
     label, entry = body["label"], body["entry"]
     if not isinstance(label, str) or not isinstance(entry, dict):
         return "'label' must be a string and 'entry' an object"
-    if not set(entry) <= _ADD_FIELDS or entry.get("kind") != "password":
-        return "only a plain password login is added this way"
+    account = entry.get("kind") == "provider"
+    if entry.get("kind") not in ("password", "provider") or not set(entry) <= (
+        _ACCOUNT_FIELDS if account else _ADD_FIELDS
+    ):
+        return (
+            "only a plain password login or a provider account login is added this way"
+        )
+    if account and not {"provider", "account"} <= set(entry):
+        return "a provider login needs a provider and an account"
     new = {**entry, "frozen": None}
+    if account:
+        del new["frozen"]  # a provider login is never frozen
     try:
         vault_store.validate({label: new})
     except ValueError:
         return "the entry is not valid"
-    if why := _site_problem(new):
-        return why
-    return label, new
-
-
-def _site_problem(entry: dict[str, object]) -> str | None:
-    """Why the entry's site cannot hold what it says (a sign-in page on another site,
-    a recorded host of another site), else ``None``."""
-    site = str(entry["site"]).removeprefix("www.")
-    if host := vault_store.login_url_host(entry.get("login_url")):
-        if vault_site.site_problem(entry["site"]) or not vault_site.host_in_site(
-            host, site
-        ):
-            return "the site must be the sign-in page's host, or a parent of it you own"
-    else:
-        named = entry.get("hosts")
-        if isinstance(named, list) and not all(
-            vault_site.host_in_site(str(h), site) for h in named
-        ):
-            return "a login that names only its site records only hosts of that site"
-    return None
+    problem = (
+        None if account else vault_store.password_problem(new["password"])
+    ) or vault_store.entry_site_problem(new)
+    return problem or (label, new)
 
 
 def _add_refusal(refusal: Exception) -> tuple[str, str]:
@@ -203,7 +230,10 @@ async def _add(request: Request) -> Response:
         return _bad_request(parsed)
     label, entry = parsed
     try:
-        count = vault_store.add_entry(label, entry)
+        with secret_registry.scoped(
+            entry.get("password")
+        ):  # a login that is kept keeps it
+            count = vault_store.add_entry(label, entry)
     except ValueError:  # not reached for what _parse_add let through; never a 500
         return _bad_request("the entry is not valid")
     except (
@@ -215,8 +245,95 @@ async def _add(request: Request) -> Response:
     ) as refusal:
         reason, why = _add_refusal(refusal)
         return JSONResponse({"error": why, "reason": reason}, status_code=409)
-    secret_registry.register(str(entry["password"]))  # only a login that was kept
-    return JSONResponse({"added": True, "entries": count})
+    return JSONResponse({"added": True, "entries": count, **vault_store.shown(entry)})
+
+
+def _parse_edit(body: object) -> tuple[str, dict[str, object]] | str:
+    """``(label, changes)`` of an edit, or the sentence saying why not. Never echoes
+    what was sent."""
+    if not isinstance(body, dict) or set(body) != {"label", "changes"}:
+        return "the body must be an object with exactly a 'label' and 'changes'"
+    label, changes = body["label"], body["changes"]
+    if not isinstance(label, str) or not isinstance(changes, dict) or not changes:
+        return "'label' must be a string and 'changes' a non-empty object"
+    if not set(changes) <= vault_edit.BACKEND_FIELDS:
+        return "that is not something an edit changes without the passphrase"
+    flags = {"allow_consent", vault_edit.UNFREEZE}
+    for field, value in changes.items():
+        if field == "hosts":
+            fits = isinstance(value, list) and all(isinstance(h, str) for h in value)
+        elif field in flags:
+            fits = isinstance(value, bool)
+        else:
+            fits = isinstance(value, str)
+        if not fits:
+            return "a change has a value of the wrong type"
+    if "password" in changes and (
+        why := vault_store.password_problem(changes["password"])
+    ):
+        return why
+    return label, changes
+
+
+def _edit_refusal(refusal: Exception) -> tuple[str, str]:
+    """``(reason, sentence)`` for why the vault took no edit; echoes nothing sent."""
+    if isinstance(refusal, vault_mode.CallerError):
+        return "tainted", str(refusal)
+    if isinstance(refusal, vault_store.VaultLocked):
+        return "locked", "the vault is locked in this backend"
+    if isinstance(refusal, vault_store.LabelMissingError):
+        return "missing", "there is no login with that label"
+    if isinstance(refusal, vault_store.HostsWidenedError):
+        return (
+            "widens",
+            "that would let the login be typed on a host it does not allow now (a new "
+            "password in the same edit does not change that); a person with the "
+            "passphrase makes that change",
+        )
+    if isinstance(refusal, ValueError):
+        return "invalid", secret_registry.redact(str(refusal))
+    return "changed", "the vault file kept changing"
+
+
+async def _edit(request: Request) -> Response:
+    raw = await request.body()
+    if len(raw) > _MAX_BODY_BYTES:
+        return _bad_request("the request is too large")
+    try:
+        parsed = _parse_edit(await request.json())
+    except ValueError:
+        return _bad_request("the body must be JSON")
+    if isinstance(parsed, str):
+        return _bad_request(parsed)
+    label, changes = parsed
+    try:
+        # the password is masked while this is judged, and is kept only if the vault
+        # kept it (its write registers what it stored)
+        with secret_registry.scoped(changes.get("password")):
+            fields = vault_store.edit_entry(label, changes)
+            where = vault_store.where_typed_now(label)
+    except (
+        vault_mode.CallerError,
+        vault_store.VaultLocked,
+        vault_store.LabelMissingError,
+        vault_store.HostsWidenedError,
+        vault_crypto.VaultError,
+        ValueError,
+    ) as refusal:
+        reason, why = _edit_refusal(refusal)
+        return JSONResponse({"error": why, "reason": reason}, status_code=409)
+    return JSONResponse({"edited": True, "fields": fields, **where})
+
+
+async def _list(_request: Request) -> Response:
+    try:
+        logins = vault_store.public_entries()
+    except vault_store.VaultLocked:
+        return JSONResponse(
+            {"error": "the vault is locked in this backend", "reason": "locked"},
+            status_code=409,
+        )
+    return JSONResponse({"logins": logins})
 
 
 def _parse_discover(body: object) -> tuple[str, str] | str:
@@ -285,6 +402,8 @@ def install(server: FastMCP) -> None:
         _caller_python
     )
     server.custom_route(ADD_PATH, methods=["POST"], include_in_schema=False)(_add)
+    server.custom_route(EDIT_PATH, methods=["POST"], include_in_schema=False)(_edit)
+    server.custom_route(LIST_PATH, methods=["GET"], include_in_schema=False)(_list)
     server.custom_route(DISCOVER_PATH, methods=["POST"], include_in_schema=False)(
         _discover
     )

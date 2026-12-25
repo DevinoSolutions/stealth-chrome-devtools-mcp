@@ -382,7 +382,11 @@ async def arm_popups(
         # the moment before the close lands.
         if str(info.opener_id) in state.internal:
             state.internal.add(str(info.target_id))
-            login_seal.seal_popup(str(info.opener_id), str(info.target_id))
+            login_seal.seal_popup(
+                str(info.opener_id), str(info.target_id), str(info.url or "")
+            )
+            if login_seal.popup_kept(str(info.target_id)):
+                return  # a provider login reads it, then closes it (below)
             popup = _close_popup(browser, info.target_id)
         else:
             popup = _arm_popup(browser, info.target_id, arm, args)

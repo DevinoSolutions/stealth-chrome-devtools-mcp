@@ -397,6 +397,16 @@ def verify_received(selector: str, entered: str, before: str, after: str) -> Non
 _SETTLE_S = 0.1
 
 
+#: How many times a field is focused before it is said not to take the focus: a page
+#: that hands the focus to a decoy from the field's own ``focusin`` usually does it once
+#: (Amazon's autofill hint), and the focus that follows stays. A focus Chrome REFUSES is
+#: never repeated: nothing a second ``DOM.focus`` does changes that answer.
+FOCUS_ATTEMPTS = 3
+
+#: The pause before the field is focused again, in seconds.
+_REFOCUS_S = 0.05
+
+
 class NotHeldError(ToolError):
     """The field is in its document and does not hold the focus: another element does,
     or Chrome would not focus it. ``why`` is the cause, without the page's strings."""
@@ -415,17 +425,26 @@ async def take_focus(element: Element) -> None:
     the focus. A focus Chrome refuses (``Element is not focusable``) is excused when
     the node holds the focus anyway (a child of the focused editing host).
     """
-    refusal: ProtocolException | None = None
-    try:
-        await element_focus.focus(element)
-    except ProtocolException as exc:
-        if detached_element(exc) is not None:
-            raise
-        refusal = exc
-    if await element_focus.holds(element):
-        return
+    for attempt in range(FOCUS_ATTEMPTS):
+        refusal: ProtocolException | None = None
+        try:
+            await element_focus.focus(element)
+        except ProtocolException as exc:
+            if detached_element(exc) is not None:
+                raise
+            refusal = exc
+        if await element_focus.holds(element):
+            return
+        if refusal is not None:
+            break
+        if attempt + 1 < FOCUS_ATTEMPTS:
+            await asyncio.sleep(_REFOCUS_S)
     if refusal is None:
-        raise NotHeldError("another element holds the page's focus")
+        held_by = await element_focus.holder(element)
+        raise NotHeldError(
+            "another element holds the page's focus"
+            + (f": {held_by}" if held_by else "")
+        )
     if await element_focus.editable(element):
         raise NotHeldError("the caret is in another part of the editor")
     raise NotHeldError(

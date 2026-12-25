@@ -64,7 +64,11 @@ def focus_frames(tab: FakeTab) -> list[dict[str, Any]]:
 
 
 def created(
-    target_id: str, *, type_: str = "page", opener: str | None = "T-opener"
+    target_id: str,
+    *,
+    type_: str = "page",
+    opener: str | None = "T-opener",
+    url: str = "about:blank",
 ) -> cdp.target.TargetCreated:
     """Chrome's ``Target.targetCreated`` for a target with, or without, an opener."""
     return cdp.target.TargetCreated(
@@ -72,7 +76,7 @@ def created(
             target_id=cdp.target.TargetID(target_id),
             type_=type_,
             title="",
-            url="about:blank",
+            url=url,
             attached=False,
             can_access_opener=opener is not None,
             opener_id=None if opener is None else cdp.target.TargetID(opener),

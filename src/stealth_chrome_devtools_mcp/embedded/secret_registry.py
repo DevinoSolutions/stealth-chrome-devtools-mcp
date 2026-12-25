@@ -16,6 +16,15 @@ Longest first, so a secret that contains another is masked whole.
 lines) is not recognised; the login code never logs one, which is the first line
 of defence, and this is the second.
 
+**Ordinary secrets.** A value that is a piece of this server's own vocabulary
+(``https``, ``json``, a parameter name) or only 4-7 lowercase letters would, masked as
+a substring, rewrite every URL and answer that carries the fragment. That is dealt with
+at the DOOR and nowhere else: a tool refuses such a NEW value
+(:func:`protocol_word_refusal`) and :func:`register_for` ignores one, so it is never
+held. A value that IS held (a vault entry stored before the rule, a ``type_secret``
+value) is masked as a substring everywhere, whatever it is: a leaked password is worse
+than a garbled answer, so there is no weaker form for it.
+
 **Cost when idle.** With nothing registered :func:`redact` returns the SAME
 string object after one truthiness check, so the logging factory and the debug
 ring pay nothing on every installation that never unlocks a vault.
@@ -26,14 +35,17 @@ can all import it without a cycle.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
+import time
 import traceback
 import urllib.parse
 from typing import TYPE_CHECKING, NoReturn
 
 if TYPE_CHECKING:
     import logging
+    from collections.abc import Iterable, Iterator
 
 MASK = "[vault-secret]"
 #: Shorter values would mask ordinary words and prove nothing: a 3-character
@@ -45,6 +57,93 @@ _lock = threading.Lock()
 #: another thread sees the old tuple or the new one, never a half-built one.
 _needles: tuple[str, ...] = ()
 _registered: frozenset[str] = frozenset()
+#: Values masked only while a :func:`scoped` block runs, with how many blocks hold each
+#: (a value a caller handed over and that nothing has kept yet).
+_scoped: dict[str, int] = {}
+#: Values masked until a deadline (:func:`register_for`): ``{value: time.monotonic()
+#: deadline}``. A secret a tool typed into a page and nothing has kept.
+_timed: dict[str, float] = {}
+
+#: Words and fragments this server's own answers are made of. A secret that is, or is
+#: a piece of, one would turn every answer that carries it into ``[vault-secret]`` (a
+#: URL reads ``[vault-secret]://a.com``), so none is registered for substring masking
+#: and the tool that was handed one refuses (:func:`protocol_word_refusal`). Lower
+#: case; compared so.
+#: ``tool_registry.section_tool`` adds the name of every tool's parameter
+#: (:func:`note_protocol_words`), so the set follows the tool surface and is not a list
+#: somebody keeps.
+_protocol_words: set[str] = {
+    # the answers' own words
+    "true",
+    "false",
+    "null",
+    "none",
+    "success",
+    "error",
+    "errors",
+    "result",
+    "results",
+    "status",
+    "message",
+    "data",
+    "type",
+    "name",
+    "value",
+    "values",
+    "title",
+    "typed",
+    "frame_url",
+    "file_path",
+    # URL and content-type boilerplate every answer and export carries
+    "http",
+    "https",
+    "www",
+    "html",
+    "json",
+    "text",
+    "xml",
+    "css",
+    "plain",
+    "javascript",
+    "ecmascript",
+    "application",
+    "image",
+    "png",
+    "jpeg",
+    "gif",
+    "svg+xml",
+    "webp",
+    "charset",
+    "utf-8",
+    "localhost",
+    "about:blank",
+    "javascript:",
+    "content-type",
+    "content-length",
+    "user-agent",
+    "accept-language",
+    "cache-control",
+    "application/json",
+    "text/html",
+    "text/plain",
+    "text/css",
+    "multipart/form-data",
+    "application/x-www-form-urlencoded",
+    "resource_type",
+    "request_id",
+    "instance_id",
+    "tab_id",
+    "document",
+    "stylesheet",
+    "script",
+    "fetch",
+    "xhr",
+    "websocket",
+    "preflight",
+}
+
+#: A value of this many letters or more is not "a short word".
+SHORT_WORD_MAX = 8
 
 
 class Secret:
@@ -73,60 +172,188 @@ class Secret:
         raise TypeError("a Secret cannot be pickled or copied")
 
 
+def _is_ordinary(value: str) -> bool:
+    """Whether ``value`` is, or is a piece of, a word this server's own answers are made
+    of, or is only 4 to :data:`SHORT_WORD_MAX` - 1 lowercase ASCII letters."""
+    lowered = value.lower()
+    if any(lowered in word for word in tuple(_protocol_words)):
+        return True
+    return (
+        value.isascii()
+        and value.isalpha()
+        and value.islower()
+        and (len(value) < SHORT_WORD_MAX)
+    )
+
+
+def _rebuild() -> None:
+    """Set :data:`_needles` from what is registered and what a block holds. Called with
+    ``_lock`` held."""
+    global _needles  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
+    held = _registered | _scoped.keys() | _timed.keys()
+    forms = {form for original in held for form in _forms(original)}
+    _needles = tuple(sorted(forms, key=lambda form: (-len(form), form)))
+
+
 def register(value: str) -> None:
     """Start redacting ``value`` and its encoded forms. Values shorter than
     :data:`MIN_LENGTH` are ignored."""
-    global _needles, _registered  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
+    global _registered  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
     if not isinstance(value, str) or len(value) < MIN_LENGTH:
         return
     with _lock:
-        registered = _registered | {value}
-        forms = {form for original in registered for form in _forms(original)}
-        _registered = frozenset(registered)
-        _needles = tuple(sorted(forms, key=lambda form: (-len(form), form)))
+        _registered = _registered | {value}
+        _rebuild()
 
 
-def clear() -> None:
-    """Forget every registered value (the vault was locked)."""
-    global _needles, _registered  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
+def register_for(value: object, seconds: float) -> None:
+    """Mask ``value`` and its encoded forms for ``seconds`` and not after.
+
+    For a secret a tool TYPED into a page (``type_secret``) that no vault holds: it
+    must not stay registered for the life of the backend (any four-character string a
+    file held would be masked in every later answer), and it is masked while a script
+    can still read it back or a network record still holds the form's body. A value
+    that is not a string, is too short to mask, or is ordinary
+    (:func:`protocol_word_refusal`) is ignored. A vault lock (:func:`clear`) leaves it
+    masked until its own deadline: it is in the page, not in the vault.
+    ``clear(timed=True)`` forgets it."""
+    if not isinstance(value, str) or len(value) < MIN_LENGTH or _is_ordinary(value):
+        return
+    deadline = time.monotonic() + seconds
+    with _lock:
+        _timed[value] = max(_timed.get(value, 0.0), deadline)
+        _rebuild()
+    timer = threading.Timer(seconds + 0.05, _expire)
+    timer.daemon = True
+    timer.start()
+
+
+def _expire() -> None:
+    now = time.monotonic()
+    with _lock:
+        for value in [v for v, deadline in _timed.items() if deadline <= now]:
+            del _timed[value]
+        _rebuild()
+
+
+def note_protocol_words(words: Iterable[str]) -> None:
+    """Add words (a tool's parameter names) to the set no secret may equal."""
+    _protocol_words.update(word.lower() for word in words)
+
+
+def protocol_word_refusal(value: object, what: str = "a secret") -> str | None:
+    """The sentence a tool says when ``value`` is too ordinary to mask (it would rewrite
+    this server's own answers), or ``None``. The rule: ``value`` is refused when it is
+    4 to 7 lowercase ASCII letters, or is a word or a piece of a word this server uses
+    in its own answers (a tool's parameter name, a URL or content-type word). A value
+    shorter than :data:`MIN_LENGTH` is never masked, so it is never refused. Call it
+    BEFORE registering or storing ``value``: ``type_secret`` does, and ``add_login`` /
+    ``edit_login`` call it through ``vault_store.password_problem`` with
+    ``what="that password"``. Names no value."""
+    if isinstance(value, str) and len(value) >= MIN_LENGTH and _is_ordinary(value):
+        return (
+            f"{what} is too ordinary to mask safely: it is only {MIN_LENGTH} to "
+            f"{SHORT_WORD_MAX - 1} lowercase letters, or a word this server uses in "
+            "its own answers (or a piece of one: a tool or parameter name, a URL or "
+            "content-type word), so masking it would rewrite those answers; choose a "
+            "longer one with a capital, a digit or a symbol"
+        )
+    return None
+
+
+@contextlib.contextmanager
+def scoped(value: object) -> Iterator[None]:
+    """Mask ``value`` for the length of a ``with`` block and not after it.
+
+    For a secret a caller GAVE and nothing has kept: a password handed to a write that
+    may be refused. Registering it for good first (what ``register`` does) lets a
+    caller who is refused turn the registry into an oracle and a nuisance: any string
+    of four characters sent as a "password" would be masked in every later answer,
+    ``instance_id`` included, for as long as the backend lives. Here it is forgotten on
+    EVERY way out of the block (a return, a refusal, any exception); one that the vault
+    went on to hold is registered by the vault's own write (``vault_store``), which
+    this does not undo, and one registered already stays so. A lock inside the block
+    forgets the registered values, not this one, until the block ends. A value that is
+    not a string, or is too short to mask, is a no-op."""
+    if not isinstance(value, str) or len(value) < MIN_LENGTH:
+        yield
+        return
+    with _lock:
+        _scoped[value] = _scoped.get(value, 0) + 1
+        _rebuild()
+    try:
+        yield
+    finally:
+        with _lock:
+            if _scoped[value] <= 1:
+                del _scoped[value]
+            else:
+                _scoped[value] -= 1
+            _rebuild()
+
+
+def clear(*, timed: bool = False) -> None:
+    """Forget every value the VAULT registered (it was locked). A value a :func:`scoped`
+    block holds is masked until that block ends, and one :func:`register_for` holds
+    until its own deadline: a lock does not take a file secret out of the page it was
+    typed into. ``timed=True`` forgets those too (a test's reset)."""
+    global _registered  # noqa: PLW0603  PERMANENT(one process-wide registry, replaced atomically)
     with _lock:
         _registered = frozenset()
-        _needles = ()
+        if timed:
+            _timed.clear()
+        _rebuild()
 
 
 def redact(text: str) -> str:
     """``text`` with every registered value (and encoded form) replaced by
     :data:`MASK`. The same object when nothing is registered."""
-    needles = _needles
-    if not needles:
-        return text
-    for needle in needles:
+    for needle in _needles:
         if needle in text:
             text = text.replace(needle, MASK)
     return text
 
 
-def redact_value(value: object) -> object:
+def redact_bytes(data: bytes) -> bytes:
+    """``data`` with every registered value masked, as bytes: the SAME object when
+    nothing matched. For a body that is about to be encoded (base64, a file): a mask
+    applied to the encoded form finds nothing. Bytes that are not UTF-8 survive
+    unmatched stretches exactly (``surrogateescape``)."""
+    if not _needles or not data:
+        return data
+    text = data.decode("utf-8", errors="surrogateescape")
+    masked = redact(text)
+    return data if masked == text else masked.encode("utf-8", errors="surrogateescape")
+
+
+def redact_value(value: object, *, keys: bool = True) -> object:
     """:func:`redact` through the containers a log or ring entry holds.
 
-    Strings are redacted; ``dict`` values and keys, ``list`` and ``tuple`` items
-    are walked; anything else is returned as it is. The same object comes back
-    when nothing in it matched, so a caller can keep an identity check, and the
-    input is never mutated.
+    Strings are redacted; ``dict`` values and (with ``keys``) keys, ``list`` and
+    ``tuple`` items are walked; anything else is returned as it is. The same object
+    comes back when nothing in it matched, so a caller can keep an identity check, and
+    the input is never mutated. A tool's ANSWER is masked with ``keys=False``: its keys
+    are the protocol the caller reads it by, and a secret that equalled one would rename
+    it in every answer.
     """
     if not _needles:
         return value
     if isinstance(value, str):
         return redact(value)
+    if isinstance(value, bytes):
+        return redact_bytes(value)
     if isinstance(value, dict):
-        return _redact_mapping(value)
+        return _redact_mapping(value, keys)
     if isinstance(value, (list, tuple)):
-        return _redact_sequence(value)
+        return _redact_sequence(value, keys)
     return value
 
 
-def _redact_mapping(value: dict[object, object]) -> dict[object, object]:
-    items = [(redact_value(k), redact_value(v)) for k, v in value.items()]
+def _redact_mapping(value: dict[object, object], keys: bool) -> dict[object, object]:
+    items = [
+        (redact_value(k) if keys else k, redact_value(v, keys=keys))
+        for k, v in value.items()
+    ]
     unchanged = all(
         new_k is old_k and new_v is old_v
         for (new_k, new_v), (old_k, old_v) in zip(items, value.items(), strict=True)
@@ -134,8 +361,8 @@ def _redact_mapping(value: dict[object, object]) -> dict[object, object]:
     return value if unchanged else dict(items)
 
 
-def _redact_sequence(value: list[object] | tuple[object, ...]) -> object:
-    walked = [redact_value(item) for item in value]
+def _redact_sequence(value: list[object] | tuple[object, ...], keys: bool) -> object:
+    walked = [redact_value(item, keys=keys) for item in value]
     if all(new is old for new, old in zip(walked, value, strict=True)):
         return value
     return walked if isinstance(value, list) else tuple(walked)

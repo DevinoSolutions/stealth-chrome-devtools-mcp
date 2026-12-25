@@ -83,7 +83,7 @@ def spawn_before_the_vault():
 
 def reset():
     vault_store.lock()
-    secret_registry.clear()
+    secret_registry.clear(timed=True)
     login_seal._depth.clear()
     login_seal._ports.clear()
     login_seal._tabs.clear()
@@ -94,6 +94,10 @@ def reset():
     login_seal._internal.clear()
     login_seal._webui.clear()
     login_seal._released.clear()
+    login_seal._keeping.clear()
+    login_seal._kept.clear()
+    login_seal._refused.clear()
+    login_seal._root.clear()
 
 
 def sealed_state():
@@ -108,6 +112,8 @@ def sealed_state():
         "_internal",
         "_webui",
         "_released",
+        "_kept",
+        "_refused",
     )
     return {
         name: getattr(login_seal, name) for name in names if getattr(login_seal, name)
