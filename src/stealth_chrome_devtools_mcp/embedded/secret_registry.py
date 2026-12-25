@@ -279,8 +279,7 @@ def protocol_word_refusal(value: object, what: str = "a secret") -> str | None:
     4 to 7 lowercase ASCII letters, or is a word or a piece of a word this server uses
     in its own answers (a tool's parameter name, a URL or content-type word). A value
     shorter than :data:`MIN_LENGTH` is never masked, so it is never refused. Call it
-    BEFORE
-    registering or storing ``value``: ``type_secret`` does, and ``add_login`` /
+    BEFORE registering or storing ``value``: ``type_secret`` does, and ``add_login`` /
     ``edit_login`` call it through ``vault_store.password_problem`` with
     ``what="that password"``. Names no value."""
     if (
@@ -290,10 +289,10 @@ def protocol_word_refusal(value: object, what: str = "a secret") -> str | None:
     ):
         return (
             f"{what} is too ordinary to mask safely: it is only {MIN_LENGTH} to "
-            f"{SHORT_WORD_MAX - 1} lowercase letters, or a piece of what this server "
-            "uses in its own answers (a tool or parameter name, a URL or content-type "
-            "word), so masking it would rewrite those answers; choose a longer one "
-            "with a capital, a digit or a symbol"
+            f"{SHORT_WORD_MAX - 1} lowercase letters, or a word this server uses in "
+            "its own answers (or a piece of one: a tool or parameter name, a URL or "
+            "content-type word), so masking it would rewrite those answers; choose a "
+            "longer one with a capital, a digit or a symbol"
         )
     return None
 

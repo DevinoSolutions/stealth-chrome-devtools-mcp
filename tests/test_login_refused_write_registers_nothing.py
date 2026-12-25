@@ -191,7 +191,7 @@ async def test_a_password_too_short_or_too_long_is_refused_by_length(
 
 async def test_the_longest_and_shortest_password_the_vault_takes_are_taken(server_mod):
     unlocked_vault({})
-    for label, password in (("short", "abcd"), ("long", "p" * 1024)):
+    for label, password in (("short", "Ab1!"), ("long", "p" * 1024)):
         await call_tool(
             server_mod,
             "add_login",
@@ -199,7 +199,7 @@ async def test_the_longest_and_shortest_password_the_vault_takes_are_taken(serve
             username=USER,
             password=password,
         )
-    assert stored()["short"]["password"] == "abcd"
+    assert stored()["short"]["password"] == "Ab1!"
 
 
 # ------------------------------------------------------------------- the routes
