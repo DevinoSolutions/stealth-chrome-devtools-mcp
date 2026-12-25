@@ -520,7 +520,7 @@ async def press(tab: Tab, cx: float, cy: float, hit: CaptchaHit | None = None) -
     runs again once the mouse has moved (the 50 ms before the press is time for a
     scroll or a layout shift, and a page that reacts to the move shows it) and
     ``PageMoved`` is raised, nothing pressed, when the point no longer reaches it.
-    A box in the page is looked at again right after the press: False when a frame
+    A box in the page is looked at again right after the press: True when a frame
     or a control is where it went (``landed_safely``)."""
     await _send(
         tab,
@@ -564,8 +564,8 @@ async def press(tab: Tab, cx: float, cy: float, hit: CaptchaHit | None = None) -
             ),
         )
     if hit is None or hit.type not in captcha_checkbox.TYPES:
-        return True
-    return await captcha_checkbox.landed_safely(tab, hit, (cx, cy), _send)
+        return False
+    return not await captcha_checkbox.landed_safely(tab, hit, (cx, cy), _send)
 
 
 def _entry(hit: CaptchaHit, cx: float, cy: float) -> dict[str, object]:
@@ -824,7 +824,7 @@ class CaptchaMonitor:
         widget.last_click = time.monotonic()
         widget.took = False
         try:
-            safe = await press(tab, *point, hit)
+            swapped = await press(tab, *point, hit)
         except PageMoved:
             widget.clicks, widget.last_click, widget.took = before
             widget.moved += 1
@@ -840,7 +840,7 @@ class CaptchaMonitor:
         entry["attempt"] = widget.clicks
         entry["timestamp"] = datetime.now(UTC).isoformat()
         widget.entry = entry
-        if not safe:
+        if swapped:
             widget.clicks = MAX_ATTEMPTS  # never again, whatever the timers say
             captcha_checkbox.disown(entry, hit)
         log = self._click_log.setdefault(instance_id, [])
