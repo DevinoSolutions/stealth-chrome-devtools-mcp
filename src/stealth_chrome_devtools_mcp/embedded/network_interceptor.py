@@ -720,9 +720,10 @@ class NetworkInterceptor:
             )
             if result:
                 body, base64_encoded = result  # Result is a tuple (body, base64Encoded)
-                if base64_encoded:
-                    return base64.b64decode(body)
-                return body.encode("utf-8")
+                raw = base64.b64decode(body) if base64_encoded else body.encode("utf-8")
+                # The caller may base64 a body that is not UTF-8, and a mask applied to
+                # THAT finds nothing: a typed secret a site echoes is masked here.
+                return secret_registry.redact_bytes(raw)
         except (ConnectionError, RuntimeError) as e:
             debug_logger.log_warning(
                 "network_interceptor",
