@@ -887,10 +887,52 @@ def capture_lifecycle(
     return True
 
 
+_lazy: "dict[str, object]" = {}  # what _arm_lazy installed, for a real init to remove
+
+
+def _disarm_lazy() -> None:
+    if armed := _lazy.pop("armed", None):
+        previous, handler = cast("tuple[object, logging.Handler]", armed)
+        if sys.excepthook is _lazy.pop("hook", None):
+            sys.excepthook = previous  # ty: ignore[invalid-assignment]
+        logging.getLogger().removeHandler(handler)
+
+
+class _LazyErrorHandler(logging.Handler):  # first ERROR: real init, then the record
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            _disarm_lazy()
+            if sentry_init():
+                from sentry_sdk.integrations.logging import EventHandler
+
+                EventHandler(level=logging.ERROR).handle(record)
+        except Exception:  # noqa: BLE001  PERMANENT(never-raises contract, #55)
+            _log.debug("Sentry lazy log capture failed", exc_info=True)
+
+
+def _arm_lazy() -> None:
+    previous = sys.excepthook
+
+    def hook(exc_type, exc, tb) -> None:  # noqa: ANN001  PERMANENT(excepthook signature)
+        _disarm_lazy()  # the SDK's hook wraps what is installed: never ours
+        sentry_init()  # never raises
+        sys.excepthook(exc_type, exc, tb)
+
+    handler = _LazyErrorHandler(logging.ERROR)
+    _lazy.update(armed=(previous, handler), hook=hook)
+    sys.excepthook = hook
+    logging.getLogger().addHandler(handler)
+
+
 def sentry_init(
-    *, auto_enabling_integrations: bool = True, warm_fingerprints: bool = False
+    *,
+    auto_enabling_integrations: bool = True,
+    warm_fingerprints: bool = False,
+    lazy: bool = False,
 ) -> bool:
     """Initialize Sentry error shipping unless the operator opted out.
+
+    ``lazy=True`` (short CLI verbs) arms hooks that run this init at the first error.
 
     ``auto_enabling_integrations=False`` is the stdio proxy's (F-949): the SDK's
     auto-enabled set imports ``mcp`` and ``fastmcp`` to instrument a server, and
@@ -917,6 +959,10 @@ def sentry_init(
     """
     if get_settings().no_error_reporting:
         return False
+    if lazy:
+        _arm_lazy()
+        return True
+    _disarm_lazy()
 
     try:
         import sentry_sdk
