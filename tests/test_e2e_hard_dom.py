@@ -143,8 +143,10 @@ async def test_iframe_characterization(fixture_app_server):
     """iframes (child-document, srcdoc, sandboxed opaque-origin) under the tools.
 
     Pins:
-      * query_elements on the top document cannot see into any child frame, so a
-        child selector returns [].
+      * query_elements asks the top document first; a selector only a frame of
+        the page's OWN origin holds is answered from that frame, and the record
+        says so with ``frame_url`` (frame_reach's rule, 2.1.81; it returned []
+        before).
       * get_page_content returns the TOP document only (dom_handler.py:708-709):
         ``body.innerText`` excludes every frame's text, and the serialized html
         carries the inline srcdoc attribute (so srcdoc text is present) but not
@@ -166,8 +168,12 @@ async def test_iframe_characterization(fixture_app_server):
     try:
         await navigate_and_settle(iid, f"{base}/hard_dom.html")
 
-        # Top-document query cannot cross the frame boundary.
-        assert await query(instance_id=iid, selector="#child-sentinel") == []
+        # The top document has no match, so the same-origin child frame answers,
+        # and the record names the frame it came from.
+        found = await query(instance_id=iid, selector="#child-sentinel")
+        assert [(e["text"], e["frame_url"]) for e in found] == [
+            ("CHILD-SENTINEL-TEXT", f"{base}/iframe_child.html")
+        ]
 
         # Same-origin child-doc frame: wait for load, then read its text through
         # contentDocument (guarded so a pre-load access returns a value).
