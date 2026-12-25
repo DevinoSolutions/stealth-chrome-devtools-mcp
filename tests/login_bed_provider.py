@@ -54,7 +54,14 @@ class FakeProvider:
         consent: bool = False,
         reauth: bool = False,
         signed_out: tuple[str, ...] = (),
+        auto: bool = False,
+        interstitial: bool = False,
     ) -> None:
+        #: ``auto``: with ONE account signed in, no chooser is shown (as Google does).
+        self.auto = auto
+        #: ``interstitial``: a page of the provider this login does not recognise, with a
+        #: "Continue" button, comes between the pick and the way back.
+        self.interstitial = interstitial
         self.accounts = accounts
         self.signed_out = signed_out  #: listed in the chooser, marked "Signed out"
         self.consent = consent
@@ -85,7 +92,8 @@ class FakeProvider:
             mark = "<div>Signed out</div>" if account in self.signed_out else ""
             rows.append(
                 f'<li><div role=link tabindex=0 data-identifier="{account}" '
-                f'onclick="location.href=\'{html.escape(target)}\'" style="cursor:pointer;'
+                f'onclick="if (!event.isTrusted) return; '
+                f"location.href='{html.escape(target)}'\" style=\"cursor:pointer;"
                 f'padding:8px"><div>Account</div><div>{account}</div>{mark}</div></li>'
             )
         rows.append(
@@ -101,7 +109,8 @@ class FakeProvider:
             '<form method=post action="/consent">'
             f'<input type=hidden name=account value="{html.escape(account)}">'
             f'<input type=hidden name=back value="{html.escape(back)}">'
-            "<button type=submit>Continue</button> "
+            '<button type=submit onclick="if (!event.isTrusted) event.preventDefault()">'
+            "Continue</button> "
             '<button type=button onclick="history.back()">Cancel</button></form>'
         )
 
@@ -129,6 +138,10 @@ class FakeProvider:
                 target = "/identifier"
             elif self.reauth:
                 target = "/challenge/pwd"
+            elif self.auto and len(accounts) == 1:
+                # one account: no chooser, straight to what comes after the pick
+                pick = urllib.parse.urlencode({"account": accounts[0], "back": back})
+                return handler._go(f"/pick?{pick}")
             else:
                 target = "/chooser"
             return handler._go(f"{target}?{urllib.parse.urlencode({'back': back})}")
@@ -148,10 +161,24 @@ class FakeProvider:
             account = query.get("account", "")
             if accounts is None or account not in accounts:
                 return handler._send(403, "not signed in as that account")
+            target = urllib.parse.urlencode({"account": account, "back": back})
+            if self.interstitial:
+                return handler._go(f"/welcome?{target}")
             if self.consent:
-                target = urllib.parse.urlencode({"account": account, "back": back})
                 return handler._go(f"/consent?{target}")
             return self._grant(handler, account, back)
+        if path == "/welcome":
+            form = (
+                '<h1>Welcome back</h1><form method=post action="/welcome">'
+                f'<input type=hidden name=account value="{html.escape(query.get("account", ""))}">'
+                f'<input type=hidden name=back value="{html.escape(back)}">'
+                "<button type=submit>Continue</button></form>"
+            )
+            return handler._send(200, form, title="Welcome - Fakegle")
+        if path == "/gsi/button":
+            return handler._send(
+                200, "<div>Sign in with Fakegle</div>", title="Fakegle"
+            )
         if path == "/consent":
             return handler._send(
                 200,

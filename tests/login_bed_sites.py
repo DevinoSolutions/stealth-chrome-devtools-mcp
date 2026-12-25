@@ -192,6 +192,7 @@ LOGIN_PAGES = {
     "newegg_both": ONE_FORM,
     "newegg_register_only": ONE_FORM,
     "provider_site": FAKEGLE_LOGIN,
+    "provider_frame": '<iframe src="__OTHER__/gsi/button" width=300 height=60></iframe>',
     "identity_site": ONE_FORM,  # never shown: ``login_bed_identity`` serves its pages
 }
 SHAPES = (*LOGIN_PAGES, "reauth")

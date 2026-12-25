@@ -15,7 +15,9 @@ other listener). The chain, as a person sees it:
 3. the button takes the visitor to the provider (``mode="redirect"``: the same tab), or
    opens it in a pop-up window and continues when the pop-up reports back through
    ``postMessage`` (``mode="popup"``), or does nothing at all (``mode="blocked"``: a
-   pop-up the browser did not allow);
+   pop-up the browser did not allow), or opens a window of a page that is NOT the
+   provider's (``"foreign"``, and ``"blank_foreign"`` for a blank window sent there
+   afterwards), which must be closed unread. The button acts only for a TRUSTED click;
 4. the identity host turns the provider's one-time code into a ticket and sends the
    visitor back to the site's ``/login/ssoLogin.as?ticket=..``, which signs in only for a
    ticket it issued.
@@ -38,13 +40,27 @@ POPUP = (
     "'popup,width=480,height=640')"
 )
 BLOCKED = "document.getElementById('hint').textContent = 'the pop-up was blocked'"
+#: A pop-up of a page that is NOT the provider's (the identity host's own third page).
+FOREIGN = "window.open('__IDP__/popup/foreign', 'gwin', 'popup,width=480,height=640')"
+#: A blank pop-up that is sent to a page that is not the provider's afterwards.
+BLANK_FOREIGN = (
+    "var w = window.open('about:blank', 'gwin', 'popup,width=480,height=640'); "
+    "w.location.href = '__IDP__/popup/foreign'"
+)
+#: The provider button acts ONLY for a click a person could have made: a script's
+#: ``el.click()`` is not trusted, and a pop-up needs the user activation a real click
+#: gives.
+TRUSTED = (
+    "if (!event.isTrusted) { "
+    "document.getElementById('hint').textContent = 'untrusted click'; return; } "
+)
 
 IDENTITY = """<h1>Sign in</h1>
 <form onsubmit="return false">
 <p><label>Email <input type=email name=email></label></p>
 <p><button type=submit>Next</button>
 <button type=button class="MuiButton-root">Sign in with QR code</button>
-<button type=button class="MuiButton-root" id=g onclick="__GO__"
+<button type=button class="MuiButton-root" id=g onclick="__TRUSTED____GO__"
  ><p style="pointer-events:none;margin:0">Sign in with Fakegle</p></button></p>
 </form>
 <p><a href="/signup2">Create account</a></p>
@@ -66,11 +82,14 @@ window.opener.postMessage({ticket: '__TICKET__'}, '__IDP__'); window.close();
 </script>"""
 
 
+MODES = ("redirect", "popup", "blocked", "foreign", "blank_foreign")
+
+
 class IdentitySite:
     """The site's own pages and the identity host's, with the tickets between them."""
 
     def __init__(self, mode: str = "redirect") -> None:
-        assert mode in ("redirect", "popup", "blocked"), mode
+        assert mode in MODES, mode
         self.mode = mode
         self.tickets: set[str] = set()
 
@@ -122,10 +141,21 @@ class IdentitySite:
     def identity_get(self, handler, bed) -> None:
         path = handler.path.split("?")[0]
         query = dict(urllib.parse.parse_qsl(handler.path.partition("?")[2]))
-        go = {"redirect": REDIRECT, "popup": POPUP, "blocked": BLOCKED}[self.mode]
+        go = {
+            "redirect": REDIRECT,
+            "popup": POPUP,
+            "blocked": BLOCKED,
+            "foreign": FOREIGN,
+            "blank_foreign": BLANK_FOREIGN,
+        }[self.mode]
         if path == "/iam/oauth2/authorize":
-            page = self._fill(IDENTITY.replace("__GO__", go), bed)
+            page = IDENTITY.replace("__TRUSTED__", TRUSTED).replace("__GO__", go)
+            page = self._fill(page, bed)
             return handler._send(200, page, title="Sign in")
+        if path == "/popup/foreign":
+            return handler._send(
+                200, "a page that is not the provider's", title="Other"
+            )
         if path == "/recaptcha":
             return handler._send(200, RECAPTCHA, title="reCAPTCHA")
         if path in ("/google/callback", "/popup/callback"):

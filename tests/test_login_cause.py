@@ -241,6 +241,7 @@ def test_each_ending_of_a_provider_login_has_its_cause_and_its_fix():
         ("provider_stuck", said.unreadable(google)),
         ("provider_stuck", said.unchanged(google)),
         ("provider_window_missing", said.window_missing(google)),
+        ("provider_button_in_frame", said.in_frame(google)),
         (
             "not_confirmed",
             said.unconfirmed("the site's home page still offers to sign in"),

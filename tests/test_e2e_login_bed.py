@@ -410,6 +410,8 @@ class ProviderCase:
     allow_consent: bool = False
     reauth: bool = False
     signed_out: tuple[str, ...] = ()  #: listed by the chooser as "Signed out"
+    auto: bool = False  #: with one account signed in the provider shows no chooser
+    interstitial: bool = False  #: a page of the provider that is not recognised
     shape: str = "provider_site"  #: the site; "single" has a password form only
     grant: bool = False  #: the profile is signed in at the SITE before the login
     start: str = "login"
@@ -507,6 +509,55 @@ PROVIDER_CASES = [
         never=("/chooser", "/pick"),
     ),
     ProviderCase(
+        "no_chooser_is_shown_and_the_tab_comes_back_signed_in",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OWNER,),
+        accounts=(fakegle.OWNER,),
+        auto=True,
+        never=("/chooser",),
+    ),
+    ProviderCase(
+        "no_chooser_and_consent_straight_away_is_not_allowed",
+        "needs_user",
+        "provider_consent",
+        False,
+        accounts=(fakegle.OWNER,),
+        auto=True,
+        consent=True,
+        never=("/chooser",),
+    ),
+    ProviderCase(
+        "no_chooser_and_consent_straight_away_is_allowed",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OWNER,),
+        posts=("/consent",),
+        accounts=(fakegle.OWNER,),
+        auto=True,
+        consent=True,
+        allow_consent=True,
+        never=("/chooser",),
+    ),
+    ProviderCase(
+        "a_continue_button_on_a_page_that_is_not_the_consent_screen_is_not_pressed",
+        "needs_user",
+        "provider_stuck",
+        False,
+        allow_consent=True,
+        interstitial=True,
+    ),
+    ProviderCase(
+        "the_provider_button_is_drawn_in_the_providers_own_frame",
+        "needs_user",
+        "provider_button_in_frame",
+        False,
+        shape="provider_frame",
+        never=("/authorize",),
+    ),
+    ProviderCase(
         "the_site_is_already_signed_in",
         "already_logged_in",
         "signed_in",
@@ -556,6 +607,8 @@ async def test_provider_account(case, bed_for, monkeypatch):
         consent=case.consent,
         reauth=case.reauth,
         signed_out=case.signed_out,
+        auto=case.auto,
+        interstitial=case.interstitial,
     )
     monkeypatch.setitem(login_providers.PROVIDERS, "fakegle", _fakegle(bed))
     unlocked_vault({bed.shape: _provider_entry(bed, case)})
@@ -646,6 +699,22 @@ IDENTITY_CASES = [
         "provider_window_missing",
         False,
         never=(*UNTOUCHED, "/chooser", "/pick"),
+    ),
+    IdentityCase(
+        "a_popup_of_a_page_that_is_not_the_provider_is_closed_unread",
+        "foreign",
+        "needs_user",
+        "provider_stuck",
+        False,
+        never=(*UNTOUCHED, "/authorize", "/chooser", "/pick"),
+    ),
+    IdentityCase(
+        "a_blank_popup_sent_to_a_page_that_is_not_the_provider_is_closed_unread",
+        "blank_foreign",
+        "needs_user",
+        "provider_stuck",
+        False,
+        never=(*UNTOUCHED, "/authorize", "/chooser", "/pick"),
     ),
     IdentityCase(
         "the_provider_is_signed_out_in_the_popup",
