@@ -4,16 +4,27 @@ A site's "Sign in with Google" very often opens Google in a pop-up window and go
 by itself when that window reports back. ``login_seal.keep_popups`` is how a provider
 login (``login_provider_account``) asks ``tab_open`` NOT to close such a window on
 arrival; it stays sealed (no tool can name it), is listed by ``kept_popups``, and is
-closed by ``tab_open.close_kept_popups`` before the login ends. The fixtures are
+closed by ``login_close.popups`` (the login's cleanup) before the login ends. The fixtures are
 ``test_sealed_popup``'s.
 """
 
 from __future__ import annotations
 
+import asyncio
+
+import anyio
 import pytest
 
 import test_popup_arming as base
-from stealth_chrome_devtools_mcp.embedded import login_seal, tab_open
+from stealth_chrome_devtools_mcp.embedded import (
+    login_close,
+    login_flow,
+    login_form,
+    login_provider_account,
+    login_providers,
+    login_seal,
+    tab_open,
+)
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 from test_sealed_popup import _clean_seal, sealed_login_tab  # noqa: F401  PERMANENT(an autouse fixture, imported to apply here)
 
@@ -90,7 +101,7 @@ async def test_close_kept_popups_closes_each_and_releases_the_seal(manager, laun
     browser._deliver(base.created(POPUP, opener=SEALED))
     await base.settle()
 
-    await tab_open.close_kept_popups(browser, IID, SEALED)
+    await login_close.popups(manager, IID, SEALED, 5.0)
 
     assert browser.close_requests == [POPUP]
     assert login_seal.kept_popups(IID, SEALED) == []
@@ -198,7 +209,7 @@ async def test_a_popup_of_one_login_is_not_kept_for_another(manager, launched):
     assert not login_seal.popup_kept(POPUP_B)
     assert sorted(browser.close_requests) == ["T-ads-b", POPUP_B]
     assert login_seal.refused_popups(IID, SEALED) == 0
-    await tab_open.close_kept_popups(browser, IID, SEALED)
+    await login_close.popups(manager, IID, SEALED, 5.0)
     assert POPUP in browser.close_requests
     assert POPUP_B in browser.close_requests  # closed on arrival, once
     assert browser.close_requests.count(POPUP_B) == 1
@@ -249,3 +260,110 @@ async def test_the_browser_ending_forgets_every_login_of_it_and_no_other(
     assert login_seal.refused_popups(IID, SEALED) == 0
     assert ("other-instance", "T-x") in login_seal._keeping
     assert IID not in {key[0] for key in login_seal._keeping}
+
+
+# ------------------------------------- the popups are closed by the cleanup, bounded
+
+
+async def _kept_popup(manager, launched):
+    """A sealed login tab with one popup kept open for it; the tab and the browser."""
+    browser = await sealed_login_tab(manager, launched)
+    login_seal.keep_popups(IID, SEALED, keep_all)
+    base.popup_in(browser, POPUP)
+    browser._deliver(base.created(POPUP, opener=SEALED))
+    await base.settle()
+    assert login_seal.kept_popups(IID, SEALED) == [POPUP]
+    tab = tab_open.find(browser, SEALED)
+    tab.browser = browser  # what a real nodriver Tab carries
+    return browser, tab
+
+
+@pytest.fixture
+def _cleanup_steps(monkeypatch):
+    """The cleanup's own steps for the login TAB (clearing, closing) are not what is
+    tested here: they answer at once."""
+
+    async def nothing(*_args, **_kwargs):
+        return None
+
+    async def closed(*_args, **_kwargs):
+        return True
+
+    monkeypatch.setattr(login_form, "clear_passwords", nothing)
+    monkeypatch.setattr(login_flow, "_close_tab", closed)
+
+
+async def test_the_cleanup_closes_the_popups_of_its_login(
+    manager, launched, _cleanup_steps
+):
+    browser, tab = await _kept_popup(manager, launched)
+
+    assert await login_flow._cleanup(manager, IID, tab) is True
+
+    assert browser.close_requests == [POPUP]
+    assert login_seal.kept_popups(IID, SEALED) == []
+    assert not login_seal.is_sealed(IID, POPUP)
+    assert not login_seal.any_sealing()
+
+
+async def test_a_cancelled_login_still_has_its_popups_closed_by_the_shielded_cleanup(
+    manager, launched, _cleanup_steps
+):
+    """anyio's scopes are level-triggered: every await of a cancelled login raises again,
+    so a close awaited by the login itself never ran. The cleanup is a task of its own."""
+    browser, tab = await _kept_popup(manager, launched)
+
+    with anyio.CancelScope() as scope:
+        scope.cancel()
+        await login_flow._finish(manager, IID, tab)
+    await asyncio.gather(*login_flow._CLEANUPS)
+
+    assert browser.close_requests == [POPUP]
+    assert login_seal.kept_popups(IID, SEALED) == []
+    assert not login_seal.any_sealing()
+
+
+async def test_a_popup_that_will_not_close_is_bounded_dropped_and_stays_sealed(
+    manager, launched, _cleanup_steps, monkeypatch
+):
+    """A close Chrome never answers holds the cleanup (and the seal) for its budget only;
+    the popup is no longer the login's, and it stays sealed as any tab that would not."""
+    browser, tab = await _kept_popup(manager, launched)
+
+    async def never(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(login_close, "ask", never)
+    monkeypatch.setattr(login_flow, "POPUP_BUDGET_S", 0.2)
+
+    async with asyncio.timeout(5):
+        assert await login_flow._cleanup(manager, IID, tab) is True
+
+    assert login_seal.kept_popups(IID, SEALED) == []
+    assert not login_seal.popup_kept(POPUP)
+    assert login_seal.is_sealed(IID, POPUP)
+    assert not login_seal.sealing(IID)
+
+
+async def test_the_drive_does_not_wait_on_a_popup_close(manager, launched, monkeypatch):
+    """The provider login's own call ends when its walk does: a close that never answers
+    is the cleanup's, bounded there."""
+    browser, tab = await _kept_popup(manager, launched)
+
+    async def hangs(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    async def walked(*_args, **_kwargs):
+        return "needs_user", "nothing to do"
+
+    monkeypatch.setattr(login_close, "ask", hangs)
+    monkeypatch.setattr(tab_open, "send", hangs)
+    monkeypatch.setattr(login_provider_account, "_go", walked)
+
+    async with asyncio.timeout(2):
+        answer = await login_provider_account._drive(
+            tab, {"site": "shop.example"}, login_providers.PROVIDERS["google"], IID, "x"
+        )
+
+    assert answer == ("needs_user", "nothing to do")
+    assert login_seal.kept_popups(IID, SEALED) == [POPUP]  # for the cleanup to close

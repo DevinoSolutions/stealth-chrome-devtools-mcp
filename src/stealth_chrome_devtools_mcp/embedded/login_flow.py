@@ -107,6 +107,9 @@ CLEANUP_BUDGET_S = 30.0
 #: stays sealed until Chrome says it's gone: a hung browser hides a tab, never shows it.
 CLEAR_BUDGET_S = 10.0
 CLOSE_BUDGET_S = 15.0
+#: The pop-ups a provider login kept, closed before its tab (``login_close.popups``).
+#: The three steps stay within :data:`CLEANUP_BUDGET_S`.
+POPUP_BUDGET_S = 4.0
 POLL_S = 0.4
 #: The delay between key presses; a person's, so a page's key handlers behave.
 KEY_DELAY_S = 0.03
@@ -494,6 +497,9 @@ async def _cleanup(
     try:
         if tab is not None:
             closed = False  # until the close is read back from the browser
+            await login_close.popups(
+                browser_manager, instance_id, str(target), POPUP_BUDGET_S
+            )
             try:
                 async with asyncio.timeout(CLEAR_BUDGET_S):
                     await login_form.clear_passwords(tab)

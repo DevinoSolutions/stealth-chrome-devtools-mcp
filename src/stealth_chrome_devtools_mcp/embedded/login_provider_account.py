@@ -519,17 +519,16 @@ async def _drive(
     instance_id: str,
     label: str,
 ) -> tuple[str, str] | Ended:
-    """:func:`_go`, then every window of the provider it opened is closed. The login
-    keeps the popups of ITS OWN tab (``login_seal.keep_popups``), no other tab's."""
+    """:func:`_go`. The login keeps the popups of ITS OWN tab
+    (``login_seal.keep_popups``), no other tab's, and every window of the provider it
+    opened is closed by the login's cleanup (``login_flow._cleanup``: shielded and
+    bounded), not here."""
     opener, wants = str(tab.target.target_id), _opens_at(provider)
     login_seal.keep_popups(instance_id, opener, wants)
     try:
         return await _go(tab, entry, provider, instance_id, label)
     finally:
-        try:
-            await tab_open.close_kept_popups(tab.browser, instance_id, opener)
-        finally:
-            login_seal.stop_keeping(instance_id, opener, wants)
+        login_seal.stop_keeping(instance_id, opener, wants)
 
 
 async def _go(
