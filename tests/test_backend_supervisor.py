@@ -685,7 +685,7 @@ class TestTheVerb:
         monkeypatch.setitem(
             cli_supervise.DISPATCH, "supervise", lambda args: seen.append(args) or 0
         )
-        monkeypatch.setattr(cli, "sentry_init", lambda: None)
+        monkeypatch.setattr(cli, "sentry_init", lambda **_: None)
         assert cli.main(["supervise"]) == 0
         assert len(seen) == 1
 
@@ -703,7 +703,7 @@ class TestTheVerb:
         ``cli.main`` flushes stdout after every verb, which raised there (a plain
         ``status`` under pythonw exits 1, measured)."""
         monkeypatch.setattr(backend_supervisor, "run_pass", lambda *a, **k: [])
-        monkeypatch.setattr(cli, "sentry_init", lambda: None)
+        monkeypatch.setattr(cli, "sentry_init", lambda **_: None)
         monkeypatch.setattr(sys, "stdout", None)
         monkeypatch.setattr(sys, "stderr", None)
         assert cli.main(["supervise"]) == 0
