@@ -83,10 +83,19 @@ const identifierFirst = () => {
         return alone && !searchy && IDENTIFIER.test(words);
     });
 };
+// The fields the page hints are the username (``autocomplete``, ``type=email``). With a
+// password field on the page that is enough. Without one, ``type=email`` only names an
+// address: the username is the one the page says is (``autocomplete=username``) or can
+// send as a sign-in: a visible submit control in its form that is not a newsletter,
+// sign-up or reset. An email box outside any form is not a form at all.
+const hintedUsernames = () => inputs.filter((el) => {
+    if (isOtp(el) || !textual(el) || !named(el)) return false;
+    return passwords.length || says(el, 'username')
+        || (!!el.form && submits(el) && !joinsNotEnters(el));
+});
 // The username is a guess from the field's words alone: nothing hints it (no
 // ``autocomplete``, no ``type=email``) and no password field follows it.
-const identifierOnly = () => !passwords.length
-    && !inputs.some((el) => !isOtp(el) && textual(el) && named(el))
+const identifierOnly = () => !passwords.length && !hintedUsernames().length
     && identifierFirst().length > 0;
 """
 )

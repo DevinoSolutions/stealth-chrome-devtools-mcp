@@ -127,8 +127,6 @@ CASES = [
         start="",
         never=("/register",),
         reported="newegg 2026-12-23 (a register link was followed)",
-        red="types into the home page's email box; the fixture is not yet the real "
-        "newegg page, so this is not proof of the reported failure either way",
     ),
     # the seller portal's sign-in widget: a frame on another host, email then password
     Case("newegg_frame", **IN, posts=1, never=("/register",)),
@@ -311,11 +309,6 @@ async def test_shape(case, bed_for):
     assert not wrong, "; ".join(wrong) + story
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="types into the home page's email box (no_password_step); the fixture is "
-    "not yet the real newegg page",
-)
 async def test_a_register_link_is_never_followed_as_a_sign_in_link(bed_for):
     """REPORTED (newegg 2026-12-23). The page's only account link says CREATE AN
     ACCOUNT. Nothing is typed anywhere and the register page is never opened."""

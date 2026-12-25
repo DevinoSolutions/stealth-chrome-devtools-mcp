@@ -285,3 +285,35 @@ async def test_a_page_that_cannot_be_read_for_the_hint_costs_only_the_hint(monke
         await login_home.seen(object(), ["a.example.com"], "https://b.example.com/")
         == ""
     )
+
+
+# ------------------------------------------------- where a walk starts (2026-12-24)
+
+
+@pytest.mark.parametrize(
+    ("login_url", "root"),
+    [
+        ("https://partner.newegg.com/euf/sign-in?x=1", "https://partner.newegg.com/"),
+        ("https://secure.newegg.com:443/login", "https://secure.newegg.com/"),
+        # not https: the walk still starts from the https root, as it always did
+        ("http://shop.example.com/login", "https://shop.example.com/"),
+        # another port is another service: its https root is the default port's
+        ("https://shop.example.com:8443/login", "https://shop.example.com/"),
+    ],
+)
+def test_a_walk_starts_from_the_https_root_of_the_login_urls_host(login_url, root):
+    assert (
+        login_home.walk_root(login_url, [urllib.parse.urlsplit(login_url).hostname])
+        == root
+    )
+
+
+def test_the_loopback_test_site_is_its_own_root_only_where_the_gate_admits_it(
+    monkeypatch,
+):
+    url = "http://127.0.0.1:41234/login?next=/x"
+    monkeypatch.setattr(vault_store, "loopback_allowed", lambda: True)
+    assert login_home.walk_root(url, ["127.0.0.1"]) == "http://127.0.0.1:41234/"
+    assert login_home.walk_root(url, ["other.test"]) == "https://127.0.0.1/"
+    monkeypatch.setattr(vault_store, "loopback_allowed", lambda: False)
+    assert login_home.walk_root(url, ["127.0.0.1"]) == "https://127.0.0.1/"

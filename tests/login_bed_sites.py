@@ -330,6 +330,14 @@ def _handler(bed: Bed):
             if shape == "newegg_frame" and sub == "signin":  # the frame's document
                 return self._send(200, NEWEGG_SIGN_IN, title="Sign in")
             if shape.startswith("newegg") and sub == "" and shape != "newegg_frame":
+                if (
+                    signed_in
+                ):  # sellerportal's home shows the session (partner's does not)
+                    return self._send(
+                        200,
+                        '<a href="/home">Your account</a> <a href="/signout">Sign out</a>',
+                        title="Home",
+                    )
                 link = (
                     '<p><a href="/login">Sign In</a></p>'
                     if shape == "newegg_both"
