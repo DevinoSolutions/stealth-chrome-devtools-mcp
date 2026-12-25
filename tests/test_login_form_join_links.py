@@ -165,3 +165,49 @@ def test_a_registration_page_that_names_a_sign_in_page_in_its_query_is_not_one(h
         login_form.rank_links([link("Registered customers", href)], _everything) == []
     )
     assert login_form.rank_links([link("Join now", href)], _everything) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Regístrate", "Regístrate gratis", "Crea tu cuenta", "Crea una cuenta nueva",
+        "Créez un compte", "Créez votre compte client", "Inscrivez-vous",
+        "Erstellen Sie ein Konto", "Jetzt kostenlos registrieren",
+        "Registrieren Sie sich",
+    ],
+)  # fmt: skip
+def test_the_imperative_and_accented_forms_of_a_sign_up_say_join(text):
+    """The links of 2026-12-24 that the first list left out: an accented ``Regístrate``,
+    the imperative of create (``Crea``, ``Créez``) and German's ``Erstellen Sie``."""
+    assert login_join.says_join(text)
+    account = link(text, "https://example.com/account")
+    assert login_form.rank_links([account], _everything) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Sign in", "Log in", "My account", "Your Account", "Iniciar sesión",
+        "Se connecter", "Anmelden", "Mon compte", "Mi cuenta", "Mein Konto",
+        "Entrar", "Accedi", "Open account menu", "Créer ma liste",
+    ],
+)  # fmt: skip
+def test_a_real_sign_in_or_account_link_never_says_join(text):
+    assert not login_join.says_join(text)
+
+
+def test_a_sign_in_link_next_to_a_register_link_is_the_one_followed_in_any_language():
+    for register, sign_in in (
+        ("Regístrate", "Iniciar sesión"),
+        ("Créez un compte", "Se connecter"),
+        ("Registrieren", "Anmelden"),
+        ("Create a Newegg account", "Sign in"),
+    ):
+        got = login_form.rank_links(
+            [
+                link(register, "https://example.com/account", 0),
+                link(sign_in, "https://example.com/login", 1),
+            ],
+            _everything,
+        )
+        assert [r["index"] for r in got] == [1], (register, sign_in)
