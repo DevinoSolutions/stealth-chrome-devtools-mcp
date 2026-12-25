@@ -130,6 +130,8 @@ CASES = [
         red="types into the home page's email box; the fixture is not yet the real "
         "newegg page, so this is not proof of the reported failure either way",
     ),
+    # the seller portal's sign-in widget: a frame on another host, email then password
+    Case("newegg_frame", **IN, posts=1, never=("/register",)),
     Case(
         "reauth",
         "already_logged_in",
