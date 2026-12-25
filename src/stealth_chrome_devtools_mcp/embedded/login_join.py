@@ -30,8 +30,8 @@ _GAP = r"(?:\w+\W+){0,3}?"
 #: Words that say "make an account" or "join", or that the person has lost the way in
 #: ("forgot", "reset", "recover"), whole words, in a few languages. The verb is required
 #: for "open"/"get" ("Open account menu" is a menu, not a registration).
-_WORDS = re.compile(
-    r"\bsign[\s-]?up\b|\breg[ií]st\w*|\bjoin\b|\bsubscribe\b|newsletter|\bforgot|"
+_JOIN_WORDS = (
+    r"\bsign[\s-]?up\b|\breg[ií]st\w*|\bjoin\b|"
     r"\bcreate\W+" + _GAP + r"account|\bnew\W+account|"
     r"\b(?:open|get)\W+(?:an?|your|my)\W+(?:\w+\W+)?account|\bfree\W+account|"
     r"\binscri\w*|s'inscrire|\bcr[ée](?:er|ez)\W+" + _GAP + r"compte\b|"
@@ -44,12 +44,22 @@ _WORDS = re.compile(
     r"\bcri(?:ar|e)\W+" + _GAP + r"conta\b|\bnova\W+conta\b|\bcadastr\w*|"
     r"\babrir\W+(?:uma|minha)\W+conta\b|"
     r"\bcrea(?:re)?\W+" + _GAP + r"account|\bnuovo\W+account|"
-    r"\baccount\W+aanmaken|\bmaak\W+" + _GAP + r"account|\bnieuw\W+account|"
+    r"\baccount\W+aanmaken|\bmaak\W+" + _GAP + r"account|\bnieuw\W+account"
+)
+
+#: Words that say the control is NOT a way in at all, whatever else it says: a
+#: newsletter or subscription, or the person has lost the way in ("forgot", "reset",
+#: "recover"). Unlike a join word they are never outweighed by a "sign in" beside them
+#: ("Log in or sign up" is a way in; "Reset my password" is not, whatever else the field
+#: calls itself).
+_LOST_WORDS = (
+    r"\bsubscribe\b|newsletter|\bforgot|"
     r"\breset\b|\brecover\w*|\br[ée]cup[ée]r\w*|\brecuper\w*|\br[ée]initialis\w*|"
     r"\boubli\w*|\bolvid\w*|\bvergessen|\bzur[üu]cksetzen|\besquec\w*|"
-    r"\bredefin\w*|\bdimentic\w*|\bvergeten",
-    re.IGNORECASE,
+    r"\bredefin\w*|\bdimentic\w*|\bvergeten"
 )
+
+_WORDS = re.compile(_JOIN_WORDS + "|" + _LOST_WORDS, re.IGNORECASE)
 
 #: A path segment that is a registration page, or ``account/create`` and its kin.
 _PATH = re.compile(
@@ -64,6 +74,8 @@ _PATH = re.compile(
 #: The two patterns above as text, for the page-side script of ``login_identifier``
 #: (its regular expressions are these, so the page and the link ranking agree).
 WORDS = _WORDS.pattern
+JOIN = _JOIN_WORDS
+LOST = _LOST_WORDS
 PATH = _PATH.pattern
 
 
@@ -86,4 +98,4 @@ def leads_to_join(href: str) -> bool:
     return _PATH.search(path_of(href)) is not None
 
 
-__all__ = ["PATH", "WORDS", "leads_to_join", "path_of", "says_join"]
+__all__ = ["JOIN", "LOST", "PATH", "WORDS", "leads_to_join", "path_of", "says_join"]
