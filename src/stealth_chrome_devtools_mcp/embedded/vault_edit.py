@@ -78,7 +78,10 @@ def check_kind(entry: dict[str, object], fields: Iterable[str]) -> None:
             f"{', '.join(unknown)}: not something a login's edit changes",
             tuple(unknown),
         )
-    wrong = PASSWORD_FIELDS - {"site", "login_url"} if provider else PROVIDER_FIELDS
+    # a sign-in page is a provider-and-account login's own (where its button is); one
+    # that signs in through another (``via``) has none
+    kept = {"site"} if "via" in entry else {"site", "login_url"}
+    wrong = PASSWORD_FIELDS - kept if provider else PROVIDER_FIELDS
     stray = sorted(names & wrong)
     if stray:
         kind = "provider" if provider else "password"

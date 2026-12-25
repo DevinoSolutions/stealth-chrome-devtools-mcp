@@ -352,7 +352,7 @@ async def add_login(  # noqa: PLR0913  PERMANENT(the tool's arguments are the lo
         return _add_provider_login(
             site, label, login_url, provider, account, allow_consent
         )
-    if not username or not password:
+    if username is None or password is None:
         raise ToolError(
             "a password login needs a username and password (or give provider and "
             "account for a login that stores none)"
