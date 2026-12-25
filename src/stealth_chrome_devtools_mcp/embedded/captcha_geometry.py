@@ -44,6 +44,9 @@ class CaptchaHit:
     #: the page-side registry knows its element by. ``iframe_*`` hold its own box.
     label: str = ""
     target: str = ""
+    #: The page's origin (``location.origin``) when the box was found: what an unsafe
+    #: press bans (``captcha_checkbox.disown``), since a page chooses the rest.
+    origin: str = ""
 
     def checkbox_point(self) -> tuple[float, float]:
         if self.type not in CHECKBOX_OFFSETS:  # a box found in the page: its middle

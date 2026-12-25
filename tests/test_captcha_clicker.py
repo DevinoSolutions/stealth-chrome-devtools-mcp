@@ -169,7 +169,14 @@ class CaptchaTab(FakeTab):
         self.page_rules: list[dict[str, Any]] = []
         self.page_errors: list[dict[str, Any]] = []
         self.page_host = "site.test"
-        self.lands = True
+        self.page_origin = "https://site.test"
+        #: Whether a press lands, or, for the look right AFTER the press, what the page
+        #: script says of the frame it could not enter: ``{"frame": url, "origin": ...}``.
+        self.lands: bool | dict[str, str] = True
+        #: The frame of the node Chrome finds under the press (None: the main frame),
+        #: and what ``DOM.describeNode`` says of that node when it is not the box's.
+        self.hit_frame: str | None = None
+        self.hit_node: dict[str, Any] | None = None
         #: What Chrome (not the page) says of a box in the page: the node under the
         #: press, and the candidate's whole subtree as ``DOM.describeNode`` pierces it
         #: (``None``: the box and one inert child, the node under the press the child).
@@ -297,6 +304,11 @@ class CaptchaTab(FakeTab):
                     "objectId": f"obj-{int(params['backendNodeId'])}",
                 }
             }
+        if method == "DOM.describeNode" and "objectId" not in params:
+            return {
+                "node": self.hit_node
+                or _chrome_node("DIV", int(params["backendNodeId"]))
+            }
         if method == "DOM.describeNode":
             assert params["pierce"] is True and params["depth"] == -1
             return {
@@ -304,7 +316,10 @@ class CaptchaTab(FakeTab):
                 or _chrome_node("DIV", 77, [_chrome_node("SPAN", 78)])
             }
         if method == "DOM.getNodeForLocation" and self.page_boxes and self.page_hit:
-            return {"backendNodeId": self.page_hit, "frameId": self.main}
+            return {
+                "backendNodeId": self.page_hit,
+                "frameId": self.hit_frame or self.main,
+            }
         if method == "DOM.getNodeForLocation":
             # DOCUMENT coordinates, as Chrome takes them (measured).
             x, y = params["x"] - self.scroll[0], params["y"] - self.scroll[1]
@@ -367,6 +382,7 @@ class CaptchaTab(FakeTab):
         return {
             "token": "tk1",
             "host": self.page_host,
+            "origin": self.page_origin,
             "vw": VIEWPORT[0],
             "vh": VIEWPORT[1],
             "boxes": [] if rules_phase else self.page_boxes,
