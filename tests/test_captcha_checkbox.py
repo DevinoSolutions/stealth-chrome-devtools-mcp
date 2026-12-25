@@ -847,6 +847,128 @@ class TestAFrameThatComesInAtThePress:
         assert "DOM.describeNode" not in tab.methods()
 
 
+class TestAnUnsafePressBansTheOrigin:
+    """The ban was on ``(type, document address, label)``, all three chosen by the page: an
+    "I am not a robot" for "I'm not a robot", or a ``pushState``, made a new box and
+    another press. It is on the page's ORIGIN now, until the backend restarts."""
+
+    async def test_a_box_named_or_placed_another_way_on_that_origin_is_not_found(
+        self, monitor, monkeypatch
+    ):
+        monkeypatch.setitem(RETRY_AFTER, "checkbox", 0.05)
+        tab = SwappedTab()
+        tab.page_boxes = [box()]
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        click = await first_click(monitor)
+        await until(lambda: click["state"] == "unsafe")
+        tab.lands, tab.page_hit = True, 78  # the frame went away again
+        again = box(
+            names=["I am not a robot"],  # not the label that was pressed
+            href="https://site.test/elsewhere?step=2#x",  # not the address either
+        )
+        tab.page_boxes = [again]
+        assert await captcha_checkbox.find(tab, captcha_clicker._send) == []
+        await asyncio.sleep(0.3)
+        assert len(presses(tab)) == 1
+
+    async def test_another_origin_is_not_banned_by_it(self, monitor, monkeypatch):
+        monkeypatch.setitem(RETRY_AFTER, "checkbox", 0.05)
+        tab = SwappedTab()
+        tab.page_boxes = [box()]
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: presses(tab))
+        click = await first_click(monitor)
+        await until(lambda: click["state"] == "unsafe")
+        tab.lands, tab.page_hit = True, 78
+        tab.page_origin = "https://other.test"
+        found = await captcha_checkbox.find(tab, captcha_clicker._send)
+        assert [hit.origin for hit in found] == ["https://other.test"]
+
+
+_AT = "https://site.test"
+OWN = {"frame": "https://site.test/own-dialog", "origin": _AT}
+THEIRS = {"frame": "https://victim.test/pay?t=1", "origin": _AT}
+PROVIDER = {"frame": RECAPTCHA_BFRAME, "origin": _AT}
+
+
+class TestWhatAPressMayNotReach:
+    """After the press only another origin's page is a finding. A box whose own widget
+    opens a dialog or its challenge frame over itself is what such a box is for."""
+
+    @staticmethod
+    async def _landed(tab):
+        tab.page_boxes = [box()]
+        (hit,) = await captcha_checkbox.find(tab, captcha_clicker._send)
+        return await captcha_checkbox.landed_safely(
+            tab,
+            hit,
+            hit.checkbox_point(),
+            captcha_clicker._send,
+            captcha_clicker.classify,
+        )
+
+    @pytest.mark.parametrize(
+        ("lands", "safe"),
+        [
+            pytest.param(True, True, id="a dialog of the page's own over the box"),
+            pytest.param(OWN, True, id="a frame of the page's own origin"),
+            pytest.param(PROVIDER, True, id="a provider's challenge frame"),
+            pytest.param(THEIRS, False, id="another origin's frame"),
+            pytest.param(
+                {"frame": "", "origin": "https://site.test"},
+                False,
+                id="a frame with no address (sandboxed srcdoc)",
+            ),
+            pytest.param(False, False, id="a page that cannot say what is there"),
+        ],
+    )
+    async def test_what_the_page_script_says(self, lands, safe):
+        tab = CaptchaTab()
+        tab.lands = lands
+        assert await self._landed(tab) is safe
+
+    @pytest.mark.parametrize(
+        ("url", "safe"),
+        [
+            ("https://site.test/own", True),
+            (RECAPTCHA_BFRAME, True),
+            ("https://victim.test/pay", False),
+            ("https://evil.test/turnstile/fake", False),  # a name is not a provider
+        ],
+        ids=["same origin", "provider challenge", "another origin", "a faked provider"],
+    )
+    async def test_what_chrome_says_of_the_node_under_the_press(self, url, safe):
+        """A frame the page cannot show its script (a closed shadow root) is what Chrome
+        names: the document of the node under the press, in the tab's frame tree."""
+        tab = CaptchaTab(frame(kind="x", frame_id="F-under", url=url, in_process=True))
+        tab.page_hit, tab.hit_frame = 9999, "F-under"  # not in the box's subtree
+        assert await self._landed(tab) is safe
+
+    async def test_a_foreign_frame_the_box_holds_after_the_press_is_a_finding(self):
+        tab = CaptchaTab(
+            frame(
+                kind="x", frame_id="F-in", url="https://victim.test/", in_process=True
+            )
+        )
+        tab.page_tree = _chrome_node(
+            "DIV", 77, [_chrome_node("IFRAME", 78, frameId="F-in")]
+        )
+        assert await self._landed(tab) is False
+
+    async def test_an_out_of_process_frame_over_the_box_is_a_finding(self):
+        """Chrome answers the frame's OWNER element for a press on a frame of another
+        process; the frame it owns is the one judged."""
+        tab = CaptchaTab(
+            frame(
+                kind="x", frame_id="F-oop", url="https://victim.test/", in_process=True
+            )
+        )
+        tab.page_hit = 9999
+        tab.hit_node = _chrome_node("IFRAME", 9999, frameId="F-oop")
+        assert await self._landed(tab) is False
+
+
 class TestTheClickerAndARulesFile:
     @staticmethod
     def rule_hit(**changes):

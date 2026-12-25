@@ -565,7 +565,7 @@ async def press(tab: Tab, cx: float, cy: float, hit: CaptchaHit | None = None) -
         )
     if hit is None or hit.type not in captcha_checkbox.TYPES:
         return False
-    return not await captcha_checkbox.landed_safely(tab, hit, (cx, cy), _send)
+    return not await captcha_checkbox.landed_safely(tab, hit, (cx, cy), _send, classify)
 
 
 def _entry(hit: CaptchaHit, cx: float, cy: float) -> dict[str, object]:

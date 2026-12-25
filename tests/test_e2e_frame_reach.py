@@ -804,6 +804,66 @@ async def test_every_element_tool_reaches_a_frame_by_the_same_rule(
         await get_fn("close_instance")(instance_id=iid)
 
 
+@pytest.mark.parametrize(
+    ("tool", "args", "check"),
+    [
+        ("select_option", {"selector": "#sel", "value": "b"}, "changed"),
+        ("get_element_state", {"selector": "#box"}, "text_all"),
+        ("upload_file", {"selector": "#up", "timeout": 3000}, "attached"),
+    ],
+)
+@KINDS
+async def test_an_element_the_frame_replaces_before_the_act_is_found_again_in_that_frame(
+    site,
+    tmp_empty_root,
+    tmp_path_factory,
+    monkeypatch,
+    top_host,
+    frame_host,
+    kind,
+    tool,
+    args,
+    check,
+):
+    """``select_option``, ``upload_file`` and ``get_element_state`` re-run when the element
+    was replaced between the find and the act. The re-run looked below the frame's own
+    tab, which an out-of-process frame has and which holds no frame, and said "no frame of
+    this page has '...' in its URL" (2026-12-25). The frame's element is replaced once,
+    right after it is found; the call must act on its successor in the same frame."""
+    from stealth_chrome_devtools_mcp.embedded import frame_reach
+
+    monkeypatch.setattr(element_resolution, "_DEFAULT_WAIT_SECONDS", 3.0)
+    original = frame_reach.Locator.__call__
+    found: list[object] = []
+
+    async def replacing(self, budget, resolve, noun):
+        at = await original(self, budget, resolve, noun)
+        found.append(at.url)
+        if len(found) == 1:  # once: the page re-renders it before the act
+            await at.element.apply("(e) => e.replaceWith(e.cloneNode(true))")
+        return at
+
+    monkeypatch.setattr(frame_reach.Locator, "__call__", replacing)
+    form = site.url("/tools", frame_host, fid="tools")
+    iid = await _open(tmp_empty_root, site.top(top_host, [form]))
+    upload = tmp_path_factory.mktemp("uploads") / "marker-upload.txt"
+    upload.write_text("x")
+    url = site.url("/tools", frame_host)
+    if tool == "upload_file":
+        args = {**args, "file_paths": str(upload)}
+    try:
+        if kind == "cross-site":
+            assert await _remote_frames(iid) == 1, "the frame is not out of process"
+        answer = await get_fn(tool)(
+            instance_id=iid, frame=named(kind, frame_host), **args
+        )
+        assert answer["frame_url"] == url
+        assert answer[check]
+        assert found == [url, url], "the element was found again, in the same frame"
+    finally:
+        await get_fn("close_instance")(instance_id=iid)
+
+
 async def test_a_page_with_no_frames_answers_every_element_tool_as_before(
     site, tmp_empty_root, tmp_path_factory, monkeypatch
 ):

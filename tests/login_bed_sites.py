@@ -96,6 +96,56 @@ f.onsubmit = (e) => {
 };
 </script>"""
 
+#: Identifier first with NO ``<form>`` at all (a single-page app: a div, a script that
+#: sends it). The email box says nothing but ``type=email`` and its button says
+#: "Continue"; Enter or the button moves on, and the password field replaces it 400 ms
+#: later (2026-12-25, a review's finding on ``login_identifier``).
+USER_STEP_FORMLESS = """<div id=box><input type=email id=who name=email
+ placeholder="Email address"><button type=button id=go>Continue</button></div>
+<div id=out></div><script>
+let user = '';
+const step = () => {
+  const field = box.querySelector('input');
+  if (!user) {
+    user = field.value; box.innerHTML = '';
+    setTimeout(() => {
+      box.innerHTML = '<input type=password id=pw placeholder="Password">'
+        + '<button type=button id=go>Sign in</button>';
+      box.querySelector('input').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') step();
+      });
+      box.querySelector('button').addEventListener('click', step);
+    }, 400);
+    return;
+  }
+  fetch('/__S__/api', {method: 'POST',
+    body: new URLSearchParams({username: user, password: field.value})})
+    .then((r) => {
+      if (r.ok) { location.href = '/__S__/home'; return; }
+      failed();
+    });
+};
+const failed = () => {
+  const d = document.createElement('div');
+  d.setAttribute('role', 'alert'); d.textContent = 'Your password is incorrect';
+  out.appendChild(d);
+  user = ''; box.innerHTML = '<input type=email id=who name=email>'
+    + '<button type=button id=go>Continue</button>';
+  box.querySelector('input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') step();
+  });
+  box.querySelector('button').addEventListener('click', step);
+};
+who.addEventListener('keydown', (e) => { if (e.key === 'Enter') step(); });
+go.addEventListener('click', step);
+</script>"""
+
+#: The same page whose answer to a wrong password is a NEW document (a navigation back
+#: to the login page) instead of the email step redrawn in place.
+USER_STEP_FORMLESS_RELOAD = USER_STEP_FORMLESS.replace(
+    "failed();\n    });", "location.href = '/__S__/login?err=1';\n    });"
+)
+
 #: The form inside a frame; it signs the TOP page in.
 FRAMED_FORM = ONE_FORM.replace("<form method=post", "<form target=_top method=post")
 
@@ -220,6 +270,9 @@ LOGIN_PAGES = {
     "user_first_hinted": USER_STEP_HINTED,
     "user_first_plain": USER_STEP_PLAIN,
     "user_first_spa": USER_STEP_SPA,
+    "user_first_formless": USER_STEP_FORMLESS,
+    "user_first_formless_wrong": USER_STEP_FORMLESS,
+    "user_first_formless_wrong_reload": USER_STEP_FORMLESS_RELOAD,
     "security_question": USER_STEP_HINTED,
     "frame_same_origin": '<iframe src="/__S__/form" width=500 height=300></iframe>',
     "frame_cross_origin": '<iframe src="__OTHER__/form" width=500 height=300></iframe>',

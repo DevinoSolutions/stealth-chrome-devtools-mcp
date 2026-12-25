@@ -78,6 +78,7 @@ from nodriver import cdp
 from nodriver.core.connection import ProtocolException
 
 from stealth_chrome_devtools_mcp.embedded import (
+    captcha_origin,
     captcha_rules,
     click_target,
     page_natives,
@@ -97,8 +98,8 @@ TYPES = (CHECKBOX, RULE)
 
 #: The click record's ``state``.
 PENDING, SOLVED, UNSOLVED, UNKNOWN = "pending", "solved", "unsolved", "unknown"
-#: A press after which a frame or a control was where the press went: the page swapped
-#: something in between the last check and the press. The box is never clicked again.
+#: A press after which another origin's frame (not a captcha provider's) was where it
+#: went: the page swapped it in after the last check. Its origin is banned.
 UNSAFE = "unsafe"
 
 #: A box is clicked once its page has settled this long, and again when still
@@ -489,8 +490,8 @@ for (const rule of ARGS.rules) {
   }
   if (found) rules.push(found);
 }
-return {token: reg.token, host: location.hostname, vw: innerWidth, vh: innerHeight,
-        boxes, rules, errors};
+return {token: reg.token, host: location.hostname, origin: location.origin,
+        vw: innerWidth, vh: innerHeight, boxes, rules, errors};
 })()"""
 )
 
@@ -514,6 +515,12 @@ const el = ref ? ref.deref() : null;
 // is checked), and only what the press may have reached counts: a frame or a control
 // at the point, which is all there is to say of a box the page re-rendered.
 const after = ARGS.after === true;
+// Where a frame we cannot enter was loaded from (``src``; a ``<frame>``: attribute).
+const srcOf = (frame) => {
+  try { return native(HTMLIFrameElement, 'src').call(frame) || ''; } catch (e) {
+    return attr.call(frame, 'src') || '';
+  }
+};
 const gone = !el || connectivity(el) !== __YES__;
 if (!after && (gone || isDone(el))) return false;
 if (!gone && ARGS.kind === 'checkbox' && unsafeBox(el)) return false;
@@ -525,7 +532,10 @@ for (let depth = 0;
      depth += 1) {
   let inner = null;
   try { inner = frameDoc.call(hit); } catch (e) { inner = null; }
-  if (!inner) return false;
+  // A frame still loading is a blank page of our own origin until it commits.
+  if (!inner || (after && inner.URL === 'about:blank')) {
+    return after ? {frame: srcOf(hit), origin: location.origin} : false;
+  }
   const r = getBox.call(hit);
   x -= r.left + clientLeft.call(hit);
   y -= r.top + clientTop.call(hit);
@@ -534,6 +544,17 @@ for (let depth = 0;
   hit = deeper;
 }
 if (!hit) return after;
+// After the press only another origin's page counts (judged by the caller from the
+// ``frame`` above): the box's own widget opening a dialog or its challenge over itself
+// is what a box is for. An ``object`` or ``embed`` has no document to read: unknown.
+if (after) {
+  for (let n = hit; n && n !== el; n = parent.call(n)) {
+    if (nodeType.call(n) === 1 && ['object', 'embed'].includes(tag.call(n))) {
+      return false;
+    }
+  }
+  return true;
+}
 for (let n = hit; n; n = parent.call(n)) {
   if (n === el) return true;
   if (gone ? nodeType.call(n) === 1 && FRAMES.includes(tag.call(n)) : behaves(n)) {
@@ -550,10 +571,11 @@ CALL_WAIT = 5.0
 #: Rule selectors the page refused, so each is named once, not on every scan.
 _reported: set[tuple[str, str]] = set()
 
-#: ``(type, address, label)`` of every box a press on which was followed by a frame or
-#: a control where it went (``UNSAFE``): never found, so never clicked, again, on that
-#: page or its next document, until the backend restarts.
-_banned: set[tuple[str, str, str]] = set()
+#: The ORIGINS (``location.origin``) of every page where a press was followed by another
+#: origin's frame where it went (``UNSAFE``): no box or rule of such a page is found, so
+#: none is clicked, until the backend restarts. Not by the box (type, address, label:
+#: all the page's to choose; a new label or a ``pushState`` is a new box and press).
+_banned: set[str] = set()
 
 Record = dict[str, object]
 
@@ -632,6 +654,7 @@ def _hit(kind: str, key: str, label: str, found: Record, root: Record) -> Captch
         viewport_height=_number(root, "vh"),
         label=label,
         target=str(found.get("id", "")),
+        origin=str(root.get("origin", "")),
     )
 
 
@@ -653,6 +676,8 @@ async def find(tab: Tab, send: Callable[..., Awaitable[object]]) -> list[Captcha
     seen: Counter[str] = Counter()
     hits: list[CaptchaHit] = []
     token = str(root.get("token", ""))
+    if str(root.get("origin", "")) in _banned:
+        return []
     for found in _records(root.get("boxes")):
         names = [str(name) for name in cast("list[object]", found.get("names", []))]
         label = (
@@ -662,9 +687,8 @@ async def find(tab: Tab, send: Callable[..., Awaitable[object]]) -> list[Captcha
         )
         if label is not None:
             where = _where(str(found.get("href", "")))
-            if (CHECKBOX, where, label) not in _banned:
-                key = _key(CHECKBOX, token, where, normalize(label), seen)
-                hits.append(_hit(CHECKBOX, key, label, found, root))
+            key = _key(CHECKBOX, token, where, normalize(label), seen)
+            hits.append(_hit(CHECKBOX, key, label, found, root))
     rules = captcha_rules.book.rules_for(str(root.get("host", "")))
     if rules:
         asked = [{"i": i, "selector": rule.selector} for i, rule in enumerate(rules)]
@@ -676,9 +700,8 @@ async def find(tab: Tab, send: Callable[..., Awaitable[object]]) -> list[Captcha
             for found in _records(ruled.get("rules")):
                 rule = rules[int(_number(found, "rule"))]
                 where = _where(str(found.get("href", "")))
-                if (RULE, where, rule.label) not in _banned:
-                    key = _key(RULE, token, where, rule.selector, seen)
-                    hits.append(_hit(RULE, key, rule.label, found, root))
+                key = _key(RULE, token, where, rule.selector, seen)
+                hits.append(_hit(RULE, key, rule.label, found, root))
     return hits
 
 
@@ -752,12 +775,13 @@ def _presses_something(node: cdp.dom.Node) -> bool:
     )
 
 
-async def _chrome_agrees(
+async def _chrome_agrees(  # noqa: PLR0913  PERMANENT(the press, the point, the wire and the two answers)
     tab: Tab,
     hit: CaptchaHit,
     document_point: tuple[float, float],
     send: Callable[..., Awaitable[object]],
     after: bool = False,
+    is_provider: Callable[[str], object] | None = None,
 ) -> bool:
     """What the PAGE cannot hide from Chrome (F5): a closed shadow root answers
     neither ``querySelector`` nor ``elementFromPoint``, so a frame or a button in one
@@ -766,7 +790,8 @@ async def _chrome_agrees(
     node under *document_point* (the press, in DOCUMENT coordinates) IS in that
     subtree. Any failure to ask is a refusal, except ``after`` the press
     (``landed_safely``), when it is no evidence of anything and the candidate being
-    gone leaves nothing to compare."""
+    gone leaves nothing to compare. ``after`` asks something else: whether a frame of
+    another origin is where the press went (``captcha_origin.foreign_frame_at``)."""
     target = getattr(getattr(tab, "target", None), "target_id", None)
     if target is None:
         return after
@@ -796,8 +821,8 @@ async def _chrome_agrees(
                 ),
             ),
         )
-        backend_id, _, _ = cast(
-            "tuple[cdp.dom.BackendNodeId, object, object]",
+        backend_id, located_frame, _ = cast(
+            "tuple[cdp.dom.BackendNodeId, cdp.page.FrameId, object]",
             await send(
                 tab,
                 cdp.dom.get_node_for_location(
@@ -805,6 +830,10 @@ async def _chrome_agrees(
                 ),
             ),
         )
+        if after:
+            return not await captcha_origin.foreign_frame_at(
+                tab, list(_pierced(root)), backend_id, located_frame, send, is_provider
+            )
     except (ProtocolException, TimeoutError):
         return after
     inside = list(_pierced(root))
@@ -843,14 +872,17 @@ async def landed_safely(
     hit: CaptchaHit,
     point: tuple[float, float],
     send: Callable[..., Awaitable[object]],
+    is_provider: Callable[[str], object] | None = None,
 ) -> bool:
     """Asked right after the press (the same turn, nothing else sent in between):
-    whether a frame or a control is where it went. False is a finding, from the page's
-    script or from Chrome through every shadow root: the press went to something
-    that was not there at the last check. An answer that cannot be had (the page
-    navigated, the box was re-rendered, a command failed) is not one. CDP cannot make
-    the check and the press one step: this cannot stop that press, only say it
-    happened, so that it is the last."""
+    whether a frame of another origin is where it went. False is a finding, from the
+    page's script or from Chrome through every shadow root: the press went to another
+    site's page that was not there at the last check. A frame of the page's own origin,
+    one of a captcha provider's (``is_provider``: the clicker's ``classify`` of the
+    frame's URL) and anything that is not a frame (a dialog the box's own widget opened
+    over itself) is not one. An answer that cannot be had (the page navigated, the box
+    was re-rendered, a command failed) is not one either. CDP cannot make the check and
+    the press one step: this cannot stop that press, only say it happened."""
     try:
         metrics = cast(
             "tuple[cdp.page.VisualViewport, ...]",
@@ -870,12 +902,17 @@ async def landed_safely(
         )
         if answer is False:
             return False
+        if isinstance(answer, dict) and captcha_origin.foreign(
+            str(answer.get("frame", "")), str(answer.get("origin", "")), is_provider
+        ):
+            return False
         return hit.type == RULE or await _chrome_agrees(
             tab,
             hit,
             (point[0] + metrics.page_x, point[1] + metrics.page_y),
             send,
             after=True,
+            is_provider=is_provider,
         )
     except (ProtocolException, TimeoutError):
         return True
@@ -884,12 +921,12 @@ async def landed_safely(
 def disown(entry: dict[str, object], hit: CaptchaHit) -> None:
     """Record the click *entry* of *hit* as ``unsafe`` and never find *hit* again."""
     entry["state"] = UNSAFE
-    _banned.add((hit.type, hit.src, hit.label))
+    _banned.add(hit.origin or hit.src)
     debug_logger.log_warning(
         "captcha_checkbox",
         "press",
-        f"a frame or a control was where the press on {hit.label!r} at {hit.src} "
-        "went: that box is not clicked again",
+        f"another origin's frame was where the press on {hit.label!r} at {hit.src} "
+        f"went: no box of {hit.origin or hit.src} is clicked again",
     )
 
 

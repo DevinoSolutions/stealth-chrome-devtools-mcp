@@ -84,6 +84,33 @@ CASES = [
     Case("user_first_hinted", **IN),
     Case("user_first_plain", **IN, reported="bestbuy 2026-12-23 (twice)"),
     Case("user_first_spa", **IN),
+    Case(
+        "user_first_formless",
+        **IN,
+        posts=1,
+        reported="review 2026-12-25 (an email box in no <form> read as no form)",
+    ),
+    # a wrong password on that page: the site shows the email step again (an error in the
+    # same document, or a new document). The page cannot say whether the username or
+    # the password was wrong, so it is NOT a rejection (which freezes the entry): the
+    # person looks at it. Never logged_in.
+    Case(
+        "user_first_formless_wrong",
+        "needs_user",
+        "not_confirmed",
+        cookie=False,
+        wrong=True,
+        posts=1,
+        reported="review 2026-12-25 (D: a rejection that lands on a formless email page)",
+    ),
+    Case(
+        "user_first_formless_wrong_reload",
+        "needs_user",
+        "not_confirmed",
+        cookie=False,
+        wrong=True,
+        posts=1,
+    ),
     Case("frame_same_origin", **IN),
     Case("frame_cross_origin", **IN),
     Case(

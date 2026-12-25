@@ -48,7 +48,11 @@ from e2e_helpers import (
     sandbox_kwargs,
     warmup_once,
 )
-from stealth_chrome_devtools_mcp.embedded import backend_registry, captcha_clicker
+from stealth_chrome_devtools_mcp.embedded import (
+    backend_registry,
+    captcha_checkbox,
+    captcha_clicker,
+)
 from stealth_chrome_devtools_mcp.settings import get_settings
 
 pytestmark = integration_pytestmark()
@@ -378,7 +382,7 @@ SWAP_TRIGGERS = {
 SWAP_ON_MOVE = ("mousemove", "mouseover", "timer0")
 
 
-def _swap_page(on: str, then: str) -> str:
+def _swap_page(on: str, then: str, src: str = "__CROSS__/victim2") -> str:
     return _page(
         _box()
         + """<script>
@@ -395,17 +399,43 @@ def _swap_page(on: str, then: str) -> str:
     if (window.__swapped) return;
     window.__swapped = true;
     const f = document.createElement('iframe');
-    f.src = '__CROSS__/victim2';
+    f.src = '__SRC__';
     f.style.cssText = 'position:fixed;left:20px;top:20px;width:300px;height:80px;border:0';
     document.body.appendChild(f);
   };
   box.addEventListener('__ON__', (e) => { if (e.isTrusted) { __THEN__; } });
-</script>""".replace("__ON__", on).replace("__THEN__", then)
+</script>""".replace("__ON__", on)
+        .replace("__THEN__", then)
+        .replace("__SRC__", src)
     )
 
 
 SWAP_PAGES = {
     f"swap-{name}": _swap_page(on, then) for name, (on, then) in SWAP_TRIGGERS.items()
+}
+
+#: What a box's OWN widget does on the press: a dialog of the page's own (no frame), and
+#: a frame of the page's own origin (its challenge), over the box. Neither is another
+#: origin's page: the press is not unsafe and the box is not banned for it.
+OWN_PAGES = {
+    "own-frame": _swap_page("pointerdown", "swap()", src="/victim2"),
+    "own-dialog": _page(
+        _box()
+        + """<script>
+  window.__trusted = 0;
+  const box = document.querySelector('[role=checkbox]');
+  box.addEventListener('click', (e) => { if (e.isTrusted) window.__trusted += 1; });
+  box.addEventListener('pointerdown', (e) => {
+    if (!e.isTrusted || window.__opened) return;
+    window.__opened = true;
+    const d = document.createElement('div');
+    d.textContent = 'Pick the traffic lights';
+    d.style.cssText = 'position:fixed;left:20px;top:20px;width:300px;height:80px;'
+      + 'background:#fff;border:1px solid #444';
+    document.body.appendChild(d);
+  });
+</script>"""
+    ),
 }
 
 HOSTILE_PAGES = {
@@ -497,6 +527,13 @@ def _state_dir(tmp_path, monkeypatch):
     return state
 
 
+@pytest.fixture(autouse=True)
+def _no_bans(monkeypatch):
+    """The ban is on an ORIGIN until the backend restarts, and every page here is one
+    server's: a test that ends ``unsafe`` must not ban the pages the next one serves."""
+    monkeypatch.setattr(captcha_checkbox, "_banned", set())
+
+
 @pytest.fixture()
 def quick_poll(monkeypatch):
     """The safety poll that finds a box on a tab Chrome said nothing about, several
@@ -545,6 +582,7 @@ def pages():
                     **HOSTILE_PAGES,
                     **PSEUDO_PAGES,
                     **SWAP_PAGES,
+                    **OWN_PAGES,
                 }.items()
             },
         }
@@ -796,3 +834,21 @@ async def test_a_frame_that_comes_in_when_the_mouse_does_is_not_pressed(
         )
         assert victim["click"] == 0 and victim["mousedown"] == 0, (name, victim)
         print("VICTIM", name, victim)
+
+
+@pytest.mark.parametrize("name", sorted(OWN_PAGES))
+async def test_a_box_whose_own_widget_opens_over_it_is_not_banned(
+    tmp_path, pages, quick_poll, name
+):
+    """A box that shows its challenge or a dialog over itself on the press (a frame of
+    its own origin, a dialog of the page's own) is what a box is for: the press is
+    recorded as what it did, never ``unsafe``, and the page's origin is not banned."""
+    async with _browser(tmp_path) as iid:
+        await get_fn("navigate")(instance_id=iid, url=f"{pages}/{name}")
+        click = await _settled_click(iid, "checkbox")
+        assert click is not None and click["state"] != "unsafe", (
+            name,
+            await _clicks(iid),
+        )
+        await asyncio.sleep(2.0)
+        assert all(c["state"] != "unsafe" for c in await _clicks(iid)), name

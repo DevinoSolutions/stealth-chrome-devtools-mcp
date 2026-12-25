@@ -107,8 +107,9 @@ async def get_captcha_status(instance_id: str) -> dict[str, object]:
     aria-checked), "unsolved" (none of that after the wait, or the click was
     dropped, so it is clicked again; held while a puzzle is on screen, which a
     person may still solve), "unknown" (the widget left the page, so nothing says
-    it passed) or "unsafe" (a frame or a control was where the press went: that
-    box is never clicked again until the backend restarts). Types: turnstile,
+    it passed) or "unsafe" (another origin's frame, not a captcha provider's,
+    was where the press went: no box or rule of that page's ORIGIN is clicked again
+    until the backend restarts, however the page names or places it). Types: turnstile,
     recaptcha-v2, hcaptcha, checkbox (a page's own "I'm not a robot" box) and
     rule (an entry of the user's ~/.stealth-mcp/captcha-rules.json: a list of
     {"host", "selector", "note"}).

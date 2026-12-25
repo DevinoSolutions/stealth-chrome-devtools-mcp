@@ -121,8 +121,23 @@ PAGES = {
     # outside any form, or in a form that is a newsletter or sign-up, is neither (2026-12-24)
     "/stray-email": """<h1>Home</h1><input type=email name=email
       placeholder="Enter your email"><a href="/register">CREATE A NEWEGG ACCOUNT</a>""",
+    # a stray email box with a button that is not a sign-in step (no step word), or
+    # whose nearest button is past another text field, is not a form
     "/stray-email-button": """<input type=email placeholder="Your email">
-      <button type=button>Continue</button>""",
+      <button type=button>Go</button>""",
+    "/stray-email-far-button": """<div><input type=email placeholder="Your email"></div>
+      <div><input type=text name=q><button type=button>Continue</button></div>""",
+    "/stray-email-subscribe": """<div><input type=email placeholder="Your email">
+      <button type=button>Subscribe</button></div>""",
+    "/stray-email-signup-only": """<div><input type=email placeholder="Your email">
+      <button type=button>Sign up</button></div>""",
+    "/stray-email-reset": """<div><input type=email placeholder="Your email">
+      <button type=button>Reset password</button></div>""",
+    "/stray-email-continue-subscribe": """<div><input type=email placeholder="Your email">
+      <button type=button>Subscribe</button><button type=button>Continue</button></div>""",
+    # a lost-the-way word is not rescued by a sign-in word around it
+    "/reset-with-login-word": """<form action="/a"><input type=email name=email
+      placeholder="Email or login"><button type=submit>Reset my password</button></form>""",
     "/stray-email-hidden-twins": """<input type=email name=email>
       <input type=text name=h1 style="display:none">
       <input type=text name=h2 style="visibility:hidden">""",
@@ -139,6 +154,37 @@ PAGES = {
     "/join-typed-path": """<form action="/join" method=post><input type=email
       name=email><button type=submit>Next</button></form>""",
     "/hinted-outside-form": """<input type=email name=email autocomplete=username>""",
+    # an email-first sign-in page that also says it can make an account (2026-12-25)
+    "/login-or-sign-up": """<form action="/a"><input type=email name=email>
+      <button type=submit>Log in or sign up</button></form>""",
+    "/sign-in-or-create": """<form action="/a"><input type=email name=email>
+      <button type=submit>Sign in or create account</button></form>""",
+    "/continue-beside-sign-up": """<form action="/a"><input type=email name=email>
+      <button type=submit>Continue</button><button type=submit>Sign up</button></form>""",
+    "/login-or-sign-up-fr": """<form action="/a"><input type=email name=courriel>
+      <button type=submit>Se connecter ou s'inscrire</button></form>""",
+    # the QUERY of the action names where to go back to, not what the form is for
+    "/action-query-register": """<form action="/signin?return_to=/register" method=post>
+      <input type=email name=email><button type=submit>Next</button></form>""",
+    "/action-fragment-register": """<form action="/signin#register" method=post>
+      <input type=email name=email><button type=submit>Next</button></form>""",
+    # no <form> at all: a script sends it (single-page sign-in pages)
+    "/formless-continue": """<div><input type=email name=email placeholder="Email">
+      <button type=button>Continue</button></div>""",
+    "/formless-sign-in": """<div><label>Email <input type=email name=email></label>
+      <button type=button>Sign in</button></div>""",
+    "/formless-next-username": """<div><input type=text autocomplete=email name=u>
+      <button type=button>Next</button></div>""",
+    "/formless-role-button": """<div><input type=email name=email>
+      <div role=button tabindex=0>Log in</div></div>""",
+    "/formless-suivant": """<div><input type=email name=courriel>
+      <button type=button>Suivant</button></div>""",
+    "/formless-weiter": """<div><input type=email name=email>
+      <button type=button>Weiter</button></div>""",
+    "/formless-continuar": """<div><input type=email name=email>
+      <button type=button>Continuar</button></div>""",
+    "/formless-log-in-or-sign-up": """<div><input type=email name=email>
+      <button type=button>Log in or sign up</button></div>""",
     # a form that already has a password field: the old rule, unchanged
     "/with-password": """<form action="/a"><input type=text id=u name=whatever>
       <input type=password id=p><button type=submit>Sign in</button></form>""",
@@ -265,6 +311,12 @@ async def test_a_lone_text_field_that_is_not_an_identifier_form_is_not_the_form(
     [
         "/stray-email",
         "/stray-email-button",
+        "/stray-email-far-button",
+        "/stray-email-subscribe",
+        "/stray-email-signup-only",
+        "/stray-email-reset",
+        "/stray-email-continue-subscribe",
+        "/reset-with-login-word",
         "/stray-email-hidden-twins",
         "/newsletter-typed-email",
         "/newsletter-typed-action",
@@ -286,6 +338,40 @@ async def test_an_email_box_the_page_cannot_send_as_a_sign_in_is_not_the_form(
     assert state["username"] is False
     assert state["username_strong"] is False
     assert found is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/login-or-sign-up",
+        "/sign-in-or-create",
+        "/continue-beside-sign-up",
+        "/login-or-sign-up-fr",
+        "/action-query-register",
+        "/action-fragment-register",
+        "/formless-continue",
+        "/formless-sign-in",
+        "/formless-next-username",
+        "/formless-role-button",
+        "/formless-suivant",
+        "/formless-weiter",
+        "/formless-continuar",
+        "/formless-log-in-or-sign-up",
+    ],
+)
+async def test_an_email_first_sign_in_page_is_the_form_however_it_is_built(
+    site, tmp_path, path
+):
+    """The three shapes a sign-in page has that an email box alone cannot tell from a
+    newsletter box (2026-12-25): a button that says it signs in OR joins ("Log in or sign
+    up"), an action whose QUERY names a register page, and no ``<form>`` at all (a script
+    sends it) with a button that says sign in, log in, continue or next."""
+    async with _tab_on(site, path, tmp_path) as tab:
+        state = await login_form.probe(tab)
+        found = await login_form.find_field(tab, "username")
+    assert state["username"] is True
+    assert state["username_strong"] is True
+    assert found is not None
 
 
 async def test_an_email_box_that_says_it_is_the_username_is_one_wherever_it_is(
