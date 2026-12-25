@@ -15,6 +15,10 @@ person would do on the site's sign-in page, and says plainly where it cannot:
    The button may be on an IDENTITY page of another domain that the site's own
    "Sign In" sent the tab to (:mod:`login_identity`), which is read and pressed on but
    never typed on;
+   The walk never admits, reads the controls of or presses anything on a page of the
+   PROVIDER's own origin (:class:`login_identity.Gate`): where the site's own "Sign in"
+   sends the tab straight there, the button counts as pressed, and the provider's page
+   is answered as every one after a press is (step 3), by the entry's own account only.
    A button drawn only inside the provider's own frame (a Google sign-in button the
    provider draws itself) is not pressed: ``provider_button_in_frame``;
 3. each page of the provider that the browser then reaches is read, from the browser's
@@ -452,7 +456,7 @@ async def _go(
     start = str(entry.get("login_url") or f"https://{site}/")
     home = login_home.root(start)
     ops = login_flow.ops(tab, scope, home, site)
-    ops = ops._replace(allowed=login_identity.Gate(ops.allowed, scope))
+    ops = ops._replace(allowed=login_identity.Gate(ops.allowed, scope, provider))
     signed, walk = await login_session.already(ops, home)
     if signed:
         return "already_logged_in", signed
@@ -472,7 +476,9 @@ async def _go(
         scope,
         login_discover.SITE_BUDGET_S,
     )
-    if not isinstance(found, login_discover.Found):
+
+    async def stopped() -> tuple[str, str]:
+        """Why the walk ended with no button to press and no provider page to answer."""
         if framed:
             return "needs_user", in_frame(provider)
         if not isinstance(found, login_discover.Blocked) and (
@@ -486,14 +492,41 @@ async def _go(
         if why == login_discover.NO_FORM:
             why = "no page that was looked at has one"
         return "needs_user", no_button(provider, str(why))
-    login_flow._at(f"pressing the button that signs in with {provider.name}")
-    before = await login_flow._main(tab)
+
     refused = login_seal.refused_popups(instance_id)
-    if not await _press_button(tab, provider):
-        return "needs_user", no_button(provider, "it went away before it was pressed")
+    if isinstance(found, login_discover.Found):
+        login_flow._at(f"pressing the button that signs in with {provider.name}")
+        before = await login_flow._main(tab)
+        if not await _press_button(tab, provider):
+            return "needs_user", no_button(
+                provider, "it went away before it was pressed"
+            )
+    elif framed or (before := await _landed_on(tab, provider)) is None:
+        return await stopped()
+    else:  # the site's own sign-in sent the tab to the provider: the button was pressed
+        login_flow._at(f"the site sent the tab to {provider.name}")
     return await _Through(
         tab, entry, provider, scope, instance_id, before, refused
     ).run()
+
+
+async def _landed_on(
+    tab: Tab, provider: login_providers.Provider
+) -> tuple[str, str] | None:
+    """The tab's page (address and document) when the browser reports it on the
+    provider's own origin, else ``None``. The walk's gate never admits such a page
+    (:class:`login_identity.Gate`): a walk that ended there ended because the SITE's own
+    sign-in link sent the tab there, and nothing on that page was read or pressed."""
+    try:
+        page = await login_flow._main(tab)
+    except Exception as error:  # noqa: BLE001  PERMANENT(a tab that cannot be read ends as the walk's own sentence, which says what was looked at)
+        debug_logger.log_debug(
+            "login_provider_account",
+            "_landed_on",
+            f"the last page was not read: {type(error).__name__}",
+        )
+        return None
+    return page if login_providers.owns(provider, page[0]) else None
 
 
 @dataclass

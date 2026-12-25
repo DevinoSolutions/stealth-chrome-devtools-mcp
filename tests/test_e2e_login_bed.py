@@ -444,6 +444,7 @@ class ProviderCase:
     signed_out: tuple[str, ...] = ()  #: listed by the chooser as "Signed out"
     auto: bool = False  #: with one account signed in the provider shows no chooser
     interstitial: bool = False  #: a page of the provider that is not recognised
+    untraced: tuple[str, ...] = ()  #: words the login's trace must not hold
     shape: str = "provider_site"  #: the site; "single" has a password form only
     grant: bool = False  #: the profile is signed in at the SITE before the login
     start: str = "login"
@@ -599,6 +600,15 @@ PROVIDER_CASES = [
         never=("/signin-help",),
     ),
     ProviderCase(
+        "the_sign_in_link_goes_straight_to_the_providers_chooser",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OWNER,),
+        shape="provider_site_direct",
+        untraced=(fakegle.OTHER, "Use another account"),
+    ),
+    ProviderCase(
         "the_site_is_already_signed_in",
         "already_logged_in",
         "signed_in",
@@ -684,6 +694,11 @@ async def test_provider_account(case, bed_for, monkeypatch):
         f"{path} was requested, and must never be"
         for path in case.never
         if bed.fetched(path)
+    )
+    wrong.extend(
+        f"the trace holds {text!r}"
+        for text in case.untraced
+        if text in json.dumps(result.get("trace"))
     )
     if entry.get("frozen"):
         wrong.append("the login was frozen: a provider login never is")

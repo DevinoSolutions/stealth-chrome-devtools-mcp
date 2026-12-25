@@ -263,6 +263,11 @@ FAKEGLE_LOGIN = """<h1>Sign in to Shop</h1>
 <p><a id=fg href="__OTHER__/authorize?back=__MAIN__/callback">Continue with Fakegle</a></p>
 <p><a href="/about">About</a></p>"""
 
+#: A site whose "Sign in" link (``/auth/google``) sends the tab straight to the
+#: provider's account chooser, with no button of the site's own in between.
+FAKEGLE_DIRECT = """<h1>Sign in to Shop</h1>
+<p><a href="/auth/google">Sign in</a></p>"""
+
 #: The same page as a single-page app draws it: a "Sign in" link of its own (the page's
 #: help for signing in) at once, and the provider's button 1.5 s later. A walk that leaves
 #: by the link at the first read never sees the button.
@@ -301,6 +306,7 @@ LOGIN_PAGES = {
     "newegg_frame": NEWEGG_FRAME_TOP,
     "provider_site": FAKEGLE_LOGIN,
     "provider_site_late": FAKEGLE_LATE,
+    "provider_site_direct": FAKEGLE_DIRECT,
     "provider_frame": '<iframe src="__OTHER__/gsi/button" width=300 height=60></iframe>',
     "identity_site": ONE_FORM,  # never shown: ``login_bed_identity`` serves its pages
 }
@@ -421,6 +427,10 @@ def _handler(bed: Bed):
                 return self._send(200, "granted", [self._session(shape)])
             if bed.idp is not None and bed.idp.site_get(self, bed, sub, signed_in):
                 return None
+            if sub == "auth/google" and bed.provider is not None:
+                return self._go(
+                    bed.url("/authorize?back=" + bed.url("/callback"), other=True)
+                )
             if sub == "callback" and bed.provider is not None:
                 code = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
                 if code.get("code") in bed.provider.codes:

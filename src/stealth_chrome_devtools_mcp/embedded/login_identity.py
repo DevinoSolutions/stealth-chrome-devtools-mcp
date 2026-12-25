@@ -35,7 +35,11 @@ from __future__ import annotations
 import urllib.parse
 from typing import TYPE_CHECKING
 
-from stealth_chrome_devtools_mcp.embedded import login_trace, vault_site
+from stealth_chrome_devtools_mcp.embedded import (
+    login_providers,
+    login_trace,
+    vault_site,
+)
 from stealth_chrome_devtools_mcp.embedded.login_frames import origin_allowed
 
 if TYPE_CHECKING:
@@ -93,14 +97,30 @@ class Gate:
     """The walk's host gate with the one identity host the site itself sent the tab to.
 
     Called like the gate it wraps (``url -> bool``); ``host`` is the identity host
-    admitted so far, which a second, different one cannot replace."""
+    admitted so far, which a second, different one cannot replace.
 
-    def __init__(self, base: Callable[[str], bool], scope: list[str]) -> None:
+    **The provider's own pages are never admitted** (``provider``, a provider login's
+    :class:`login_providers.Provider`): a provider's authorize page names the site in
+    its ``redirect_uri`` like any identity service's does, but it is no page of the
+    site's to read for a way in or to press on. The walk is the SITE's; where the tab
+    lands on the provider's origin the walk has arrived (``login_provider_account``
+    goes on from there, in the code that answers the provider's pages), and what such
+    a page shows (the other accounts of the browser) is never read by it."""
+
+    def __init__(
+        self,
+        base: Callable[[str], bool],
+        scope: list[str],
+        provider: login_providers.Provider | None = None,
+    ) -> None:
         self._base = base
         self._scope = scope
+        self._provider = provider
         self.host: str | None = None
 
     def __call__(self, url: str) -> bool:
+        if self._provider is not None and login_providers.owns(self._provider, url):
+            return False
         if self._base(url):
             return True
         host = identity_host(url, self._scope)
