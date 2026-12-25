@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.1.81
 
 ### A login through a provider the browser is already signed in at stores no password
 
