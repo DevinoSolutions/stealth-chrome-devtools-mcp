@@ -90,7 +90,7 @@ class _RecordingDom:
     def __init__(self) -> None:
         self.paths: list[str] | None = None
 
-    async def upload_file(self, tab, selector, paths, timeout):
+    async def upload_file(self, tab, selector, paths, timeout, frame=None):
         self.paths = list(paths)
         return {"attached": len(paths)}
 
