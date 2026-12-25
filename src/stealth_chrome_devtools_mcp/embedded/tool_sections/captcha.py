@@ -102,13 +102,16 @@ async def get_captcha_status(instance_id: str) -> dict[str, object]:
     Get captcha auto-click status and recent click history for an instance.
 
     `active` is true on a browser nobody has disabled it on. Each click says
-    what became of it in `state`: "solved" (the checkbox read checked, or a
-    provider's response token appeared), "unsolved" (a page checkbox still
-    unchecked after the wait, so it is clicked again), "pending" (not read yet)
-    or "unknown" (a provider's click that no token has answered yet, or a box
-    that left the page). Types: turnstile, recaptcha-v2, hcaptcha, checkbox (a
-    page's own "I'm not a robot" box) and rule (an entry of the user's
-    ~/.stealth-mcp/captcha-rules.json: a list of {"host", "selector", "note"}).
+    what became of it in `state`: "pending" (not read yet), "solved" (a box
+    reads checked, a provider's response token is filled, or its checkbox reads
+    aria-checked), "unsolved" (none of that after the wait, or the click was
+    dropped, so it is clicked again; held while a puzzle is on screen, which a
+    person may still solve), "unknown" (the widget left the page, so nothing says
+    it passed) or "unsafe" (a frame or a control was where the press went: that
+    box is never clicked again until the backend restarts). Types: turnstile,
+    recaptcha-v2, hcaptcha, checkbox (a page's own "I'm not a robot" box) and
+    rule (an entry of the user's ~/.stealth-mcp/captcha-rules.json: a list of
+    {"host", "selector", "note"}).
 
     Args:
         instance_id (str): Browser instance ID.
