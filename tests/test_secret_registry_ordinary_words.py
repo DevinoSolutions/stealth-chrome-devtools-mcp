@@ -102,3 +102,19 @@ def test_a_strong_password_is_still_masked_inside_longer_strings():
     secret_registry.register(MARKER)
 
     assert secret_registry.redact(f"u={MARKER}&x=1") == f"u={secret_registry.MASK}&x=1"
+
+
+def test_every_tool_name_is_part_of_the_vocabulary(patched_server):
+    """A tool's name is in answers and errors (``type_secret: ...``), so a secret that is
+    one, or a piece of one, is refused like a parameter name is."""
+    from fakes import FakeBrowserManager
+    from stealth_chrome_devtools_mcp.embedded.tool_registry import SECTION_TOOLS
+
+    patched_server(browser_manager=FakeBrowserManager())
+
+    names = [name for section in SECTION_TOOLS.values() for name in section]
+
+    assert names
+    for name in names:
+        assert secret_registry.protocol_word_refusal(name), name
+        assert secret_registry.protocol_word_refusal(name.upper()), name
