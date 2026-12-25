@@ -269,6 +269,14 @@ def _secret_roots() -> list[tuple[str, Path]]:
         ("~/.vault-token (HashiCorp Vault token)", home / ".vault-token"),
         ("~/.azure (Azure credentials)", home / ".azure"),
         ("~/.claude (agent credentials and transcripts)", home / ".claude"),
+        # The agent's own config file holds MCP server definitions, and with them any
+        # token a person put inline in a server's env or headers (PC-3). It sits beside
+        # the folder above, not in it, and the app keeps a ".backup" copy of it.
+        ("~/.claude.json (agent config with inline MCP tokens)", home / ".claude.json"),
+        (
+            "~/.claude.json (agent config with inline MCP tokens)",
+            home / ".claude.json.backup",
+        ),
         ("macOS keychains", home / "Library" / "Keychains"),
     ]
     # %APPDATA% / %LOCALAPPDATA% are these two unless the machine redirects them;

