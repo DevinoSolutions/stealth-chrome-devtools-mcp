@@ -36,6 +36,9 @@ class Capture(Transport):
                 print("SENT", value["mechanism"]["type"], value["type"], flush=True)
             if event.get("logentry"):
                 print("SENT-LOG", event["logentry"].get("message"), flush=True)
+            elif event.get("message"):
+                proxy = (event.get("contexts") or {}).get("proxy") or {}
+                print("SENT-MSG", event["message"], proxy.get("why"), flush=True)
 
 _init = sentry_sdk.init
 sentry_sdk.init = lambda **options: _init(transport=Capture, **options)
@@ -151,3 +154,86 @@ class TestAnErrorStillReports:
         """
         done = _child(tmp_path, body)
         assert _lines(done, "SENT") == ["SENT excepthook TypeError"], done.stderr
+
+
+class TestALifecycleEventIsNotLost:
+    def test_a_lifecycle_capture_while_armed_starts_the_sdk_and_sends(self, tmp_path):
+        body = """
+        from stealth_chrome_devtools_mcp import observability
+        observability.sentry_init(lazy=True)
+        print("RET", observability.capture_lifecycle("a backend was condemned", why="x"))
+        """
+        done = _child(tmp_path, body)
+        assert _lines(done, "RET") == ["RET True"], done.stderr
+        assert _lines(done, "SENT-MSG") == ["SENT-MSG a backend was condemned x"], (
+            done.stderr
+        )
+
+    def test_it_sends_once_and_the_armed_hooks_are_gone_afterwards(self, tmp_path):
+        body = """
+        import logging, sys
+        from stealth_chrome_devtools_mcp import observability
+        observability.sentry_init(lazy=True)
+        observability.capture_lifecycle("one", why="a")
+        observability.capture_lifecycle("two", why="b")
+        print("HANDLERS", len(logging.getLogger().handlers), flush=True)
+        """
+        done = _child(tmp_path, body)
+        assert _lines(done, "SENT-MSG") == ["SENT-MSG one a", "SENT-MSG two b"], (
+            done.stderr
+        )
+        assert _lines(done, "HANDLERS") == ["HANDLERS 0"], done.stderr
+
+    def test_the_opt_out_still_sends_nothing(self, tmp_path):
+        body = """
+        from stealth_chrome_devtools_mcp import observability
+        observability.sentry_init(lazy=True)
+        print("RET", observability.capture_lifecycle("x", why="y"))
+        """
+        done = _child(tmp_path, body, reporting=False)
+        assert _lines(done, "RET") == ["RET False"], done.stderr
+        assert not _lines(done, "SENT"), done.stderr
+
+
+class TestArmingChangesWhatReachesStderr:
+    """The armed root handler must not take the stdlib's last resort away: with no handler
+    at all, a WARNING still reaches stderr, as it did before the verb armed anything."""
+
+    def test_a_warning_with_no_other_handler_still_reaches_stderr(self, tmp_path):
+        body = """
+        import logging, sys
+        from stealth_chrome_devtools_mcp import observability
+        observability.sentry_init(lazy=True)
+        logging.getLogger("stealth.cli").warning("a vault audit line could not be written")
+        logging.getLogger("stealth.cli").info("an info line nobody sees")
+        print("SDK", "sentry_sdk" in sys.modules, flush=True)
+        """
+        done = _child(tmp_path, body, capture=False)
+        assert done.stderr.count("a vault audit line could not be written") == 1
+        assert "an info line" not in done.stderr
+        assert _lines(done, "SDK") == ["SDK False"], done.stderr
+
+    def test_an_error_with_no_other_handler_reaches_stderr_and_is_sent(self, tmp_path):
+        body = """
+        import logging
+        from stealth_chrome_devtools_mcp import observability
+        observability.sentry_init(lazy=True)
+        logging.getLogger("stealth.cli").error("it broke")
+        logging.getLogger("stealth.cli").warning("after the init")
+        """
+        done = _child(tmp_path, body)
+        assert done.stderr.count("it broke") == 1, done.stderr
+        assert done.stderr.count("after the init") == 1, done.stderr
+        assert _lines(done, "SENT-LOG") == ["SENT-LOG it broke"], done.stderr
+
+    def test_a_record_another_handler_takes_is_not_printed_twice(self, tmp_path):
+        body = """
+        import logging, sys
+        from stealth_chrome_devtools_mcp import observability
+        observability.sentry_init(lazy=True)
+        logging.getLogger().addHandler(logging.StreamHandler(sys.stdout))
+        logging.getLogger("stealth.cli").warning("handled elsewhere")
+        """
+        done = _child(tmp_path, body, capture=False)
+        assert done.stdout.count("handled elsewhere") == 1
+        assert "handled elsewhere" not in done.stderr
