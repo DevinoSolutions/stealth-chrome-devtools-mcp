@@ -54,6 +54,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     browser_trust,
     debug_port_guard,
     login_cause,
+    login_close,
     login_discover,
     login_evidence,
     login_form,
@@ -399,7 +400,7 @@ async def _discard_strays(
                 await asyncio.sleep(_CLOSE_RETRY_S)
         for target in stray:
             with contextlib.suppress(Exception):
-                if await _is_open(browser, target):
+                if await login_close.is_open(browser, target):
                     login_seal.keep(instance_id, target)
     finally:
         login_seal.release_new(instance_id, hold)
@@ -500,37 +501,15 @@ async def _cleanup(
 async def _close_tab(
     browser_manager: BrowserManager, instance_id: str, tab: Tab
 ) -> bool:
-    """Close ``tab`` and check it is gone, retrying: ``close_tab`` answers
-    ``False`` both for "already gone" and for "Chrome refused", so the answer is
-    read from the browser's own target list."""
-    browser = await browser_manager.get_browser(instance_id)
-    if browser is not None and tab_open.is_closed(browser):
-        return True  # T-25399: this backend closed it, and its tab with it
-    target = tab.target.target_id
-    for attempt in range(_CLOSE_ATTEMPTS):
-        try:
-            await browser_manager.close_tab(instance_id, str(target))
-            if browser is not None and not await _is_open(browser, str(target)):
-                return True
-            if browser is not None:
-                await tab_open.send(browser, cdp.target.close_target, target)
-                if not await _is_open(browser, str(target)):
-                    return True
-        except Exception as error:  # noqa: BLE001  PERMANENT(a failed close is retried, then reported by the caller)
-            _warn("_close_tab", f"closing the tab failed ({type(error).__name__})")
-        if attempt < _CLOSE_ATTEMPTS - 1:
-            await asyncio.sleep(_CLOSE_RETRY_S)
-    return False
+    """Close ``tab`` and check it is gone, retrying (:mod:`login_close`): the answer is
+    the browser's own target list, never what a close call said."""
+    return await login_close.close(
+        browser_manager, instance_id, tab, _CLOSE_ATTEMPTS, _CLOSE_RETRY_S
+    )
 
 
 def _warn(where: str, what: str) -> None:
     debug_logger.log_warning("login_flow", where, what)
-
-
-async def _is_open(browser: Browser, target: str) -> bool:
-    """Whether Chrome still lists ``target`` (read fresh, not from a cache)."""
-    await tab_open.update_targets(browser)
-    return tab_open.find(browser, target) is not None
 
 
 # ---------------------------------------------------------------- page reads
