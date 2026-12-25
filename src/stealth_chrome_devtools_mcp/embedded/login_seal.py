@@ -46,13 +46,16 @@ sealed by :func:`seal_popup` from the ``targetCreated`` event and closed by
 
 **Popups a login drives.** A provider login (``login_provider_account``) may be sent
 to its provider in a pop-up window by the site's own button, so it asks to have the
-popups of its tab KEPT, each decided by the address it opens at (``wants``, given to
-:func:`keep_popups`): :func:`seal_popup` notes one the login wants
+popups of ITS OWN TAB kept, each decided by the address it opens at (``wants``, given
+to :func:`keep_popups` with the tab's id): :func:`seal_popup` notes one the login wants
 (:func:`kept_popups`), ``tab_open`` does not close it on arrival, and the login reads
 it only while the browser says it is on the provider's own origin and closes every one
-before it ends (``tab_open.close_kept_popups``). One the login does NOT want is
-closed as always, and counted (:func:`refused_popups`) so the login can say so. A kept
-popup is sealed exactly like any other, so no tool can name it meanwhile.
+before it ends (``login_close.popups``). One the login does NOT want is closed as
+always, and counted (:func:`refused_popups`) so the login can say so. A kept popup is
+sealed exactly like any other, so no tool can name it meanwhile. All of it is keyed by
+the login's tab, not the instance: two logins in one browser see only the popups their
+own tab opened (a popup of a kept popup belongs to the tab at the root of the chain),
+and a login that did not ask keeps none.
 
 **Barred targets.** :func:`bar` hides a target that is not a login's tab but must
 not be reachable either: a DevTools frontend or ``chrome://inspect`` page
@@ -137,12 +140,16 @@ _webui: set[str] = set()
 _released: set[str] = set()
 #: How often the wait for a popup's release looks, in seconds.
 _RELEASE_POLL_S = 0.01
-#: Per instance, what each provider login that asked to keep the popups of its tab
-#: (:func:`keep_popups`) wants of one (the address it opens at), the popups kept for
-#: them, and how many were turned away (:func:`refused_popups`).
-_keeping: dict[str, list[Callable[[str], bool]]] = {}
-_kept: dict[str, set[str]] = {}
-_refused: dict[str, int] = {}
+#: Per ``(instance, login tab)``, what the provider login that asked to keep the popups
+#: of that tab (:func:`keep_popups`) wants of one (the address it opens at), the popups
+#: kept for it, and how many were turned away (:func:`refused_popups`).
+_Key = tuple[str, str]
+_keeping: dict[_Key, list[Callable[[str], bool]]] = {}
+_kept: dict[_Key, set[str]] = {}
+_refused: dict[_Key, int] = {}
+#: A popup sealed under a keeping login tab, to that ``(instance, tab)``: so the popup
+#: of a popup is attributed to the tab at the root of the chain.
+_root: dict[str, _Key] = {}
 
 
 def begin(instance_id: str, port: int | None = None) -> None:
@@ -225,43 +232,60 @@ def seal_popup(opener_id: str, popup_id: str, url: str = "about:blank") -> bool:
                 instance_id, ()
             ):
                 sealed = _keep_locked(instance_id, str(popup_id))
-                wanted = _keeping.get(instance_id)
+                key = _root.get(opener, (instance_id, opener))
+                wanted = _keeping.get(key)
                 if sealed and wanted:
+                    _root[str(popup_id)] = key
                     if any(wants(url) for wants in wanted):
-                        _kept.setdefault(instance_id, set()).add(str(popup_id))
+                        _kept.setdefault(key, set()).add(str(popup_id))
                     else:
-                        _refused[instance_id] = _refused.get(instance_id, 0) + 1
+                        _refused[key] = _refused.get(key, 0) + 1
                 return sealed
     return False
 
 
-def keep_popups(instance_id: str, wants: Callable[[str], bool]) -> None:
-    """A login in ``instance_id`` drives the popups of its tab that ``wants`` (the
-    address one opens at): from now until :func:`stop_keeping` they are kept open
-    (sealed) for it to read and close. Any other is closed as always and counted."""
+def keep_popups(instance_id: str, opener_id: str, wants: Callable[[str], bool]) -> None:
+    """The login whose sealed tab is ``opener_id``, in ``instance_id``, drives the
+    popups of that tab that ``wants`` (the address one opens at): from now until
+    :func:`stop_keeping` they are kept open (sealed) for it to read and close. Any
+    other popup of that tab is closed as always and counted. No other tab's popup is
+    its."""
     with _lock:
-        _keeping.setdefault(instance_id, []).append(wants)
+        _keeping.setdefault((instance_id, str(opener_id)), []).append(wants)
 
 
-def stop_keeping(instance_id: str, wants: Callable[[str], bool]) -> None:
+def stop_keeping(
+    instance_id: str, opener_id: str, wants: Callable[[str], bool]
+) -> None:
     """End the :func:`keep_popups` that gave ``wants``; a popup arriving afterwards is
     closed as always, and what was counted refused is forgotten with the last one."""
+    key = (instance_id, str(opener_id))
     with _lock:
-        held = _keeping.get(instance_id, [])
+        held = _keeping.get(key, [])
         for index, candidate in enumerate(held):
             if candidate is wants:
                 del held[index]
                 break
         if not held:
-            _keeping.pop(instance_id, None)
-            _refused.pop(instance_id, None)
+            _keeping.pop(key, None)
+            _refused.pop(key, None)
 
 
-def refused_popups(instance_id: str) -> int:
-    """How many popups of the tabs of ``instance_id`` a login that keeps popups
-    turned away (closed as always) since the first such login began."""
+def refused_popups(instance_id: str, opener_id: str) -> int:
+    """How many popups of the tab ``opener_id`` (or of a popup it kept) a login that
+    keeps popups turned away (closed as always) since it began keeping."""
     with _lock:
-        return _refused.get(instance_id, 0)
+        return _refused.get((instance_id, str(opener_id)), 0)
+
+
+def drop_kept(instance_id: str, opener_id: str) -> None:
+    """The login of ``opener_id`` is done with its kept popups, whatever became of them:
+    they are no longer its (:func:`kept_popups`). A popup that would not close stays
+    sealed (it is still in :data:`_unclosed`), as any tab that would not."""
+    key = (instance_id, str(opener_id))
+    with _lock:
+        for popup in _kept.pop(key, ()):
+            _root.pop(popup, None)
 
 
 def popup_kept(target_id: str) -> bool:
@@ -270,10 +294,11 @@ def popup_kept(target_id: str) -> bool:
         return any(str(target_id) in popups for popups in _kept.values())
 
 
-def kept_popups(instance_id: str) -> list[str]:
-    """The popups kept open for the logins of ``instance_id`` that are still listed."""
+def kept_popups(instance_id: str, opener_id: str) -> list[str]:
+    """The popups kept open for the login of the tab ``opener_id`` that are still
+    listed."""
     with _lock:
-        return sorted(_kept.get(instance_id, ()))
+        return sorted(_kept.get((instance_id, str(opener_id)), ()))
 
 
 def popup_released(target_id: str, opener_id: object = None) -> None:
@@ -319,10 +344,11 @@ def release(target_id: str) -> None:
         _released.discard(target)
         _internal.discard(target)
         _webui.discard(target)
-        for instance_id in list(_kept):
-            _kept[instance_id].discard(target)
-            if not _kept[instance_id]:
-                del _kept[instance_id]
+        _root.pop(target, None)
+        for key in list(_kept):
+            _kept[key].discard(target)
+            if not _kept[key]:
+                del _kept[key]
         for instance_id in list(_unclosed):
             _unclosed[instance_id].discard(target)
             if not _unclosed[instance_id]:
@@ -338,8 +364,11 @@ def release_instance(instance_id: str) -> None:
     always; the tabs it had sealed are not kept if it reports them unclosed."""
     with _lock:
         _unclosed.pop(instance_id, None)
-        _kept.pop(instance_id, None)
-        _refused.pop(instance_id, None)
+        for registry in (_keeping, _kept, _refused):
+            for key in [key for key in registry if key[0] == instance_id]:
+                del registry[key]
+        for popup in [p for p, key in _root.items() if key[0] == instance_id]:
+            del _root[popup]
         if instance_id in _depth or _holds.get(instance_id):
             _gone.setdefault(instance_id, set()).update(_tabs.get(instance_id, ()))
 

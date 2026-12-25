@@ -397,16 +397,11 @@ async def run(
             f"{login_providers.provider_problem(entry.get('provider'))}"
         )
     login_trace.note(provider=provider.name)
-    wants = _opens_at(provider)
-    login_seal.keep_popups(instance_id, wants)
-    try:
-        answer, windows, closed = await login_flow.sealed(
-            browser_manager,
-            instance_id,
-            lambda tab: _drive(tab, entry, provider, instance_id, label),
-        )
-    finally:
-        login_seal.stop_keeping(instance_id, wants)
+    answer, windows, closed = await login_flow.sealed(
+        browser_manager,
+        instance_id,
+        lambda tab: _drive(tab, entry, provider, instance_id, label),
+    )
     ended = Ended(*answer)
     result = login_flow._answer(
         label, ended.outcome, ended.detail, windows, ended.account_confirmed
@@ -524,11 +519,17 @@ async def _drive(
     instance_id: str,
     label: str,
 ) -> tuple[str, str] | Ended:
-    """:func:`_go`, then every window of the provider it opened is closed."""
+    """:func:`_go`, then every window of the provider it opened is closed. The login
+    keeps the popups of ITS OWN tab (``login_seal.keep_popups``), no other tab's."""
+    opener, wants = str(tab.target.target_id), _opens_at(provider)
+    login_seal.keep_popups(instance_id, opener, wants)
     try:
         return await _go(tab, entry, provider, instance_id, label)
     finally:
-        await tab_open.close_kept_popups(tab.browser, instance_id)
+        try:
+            await tab_open.close_kept_popups(tab.browser, instance_id, opener)
+        finally:
+            login_seal.stop_keeping(instance_id, opener, wants)
 
 
 async def _go(
@@ -580,7 +581,7 @@ async def _go(
             why = "no page that was looked at has one"
         return "needs_user", no_button(provider, str(why))
 
-    refused = login_seal.refused_popups(instance_id)
+    refused = login_seal.refused_popups(instance_id, str(tab.target.target_id))
     if isinstance(found, login_discover.Found):
         login_flow._at(f"pressing the button that signs in with {provider.name}")
         before = await login_flow._main(tab)
@@ -657,6 +658,11 @@ class _Through:
     #: row pressed, or a page whose words name it (a consent screen does).
     confirmed: bool = False
 
+    @property
+    def opener(self) -> str:
+        """The login's own tab: the one whose popups are this login's."""
+        return str(self.tab.target.target_id)
+
     async def run(self) -> tuple[str, str] | Ended:
         started = time.monotonic()
         deadline = started + THROUGH_S
@@ -680,7 +686,7 @@ class _Through:
                     settled, steady = None, 0
             else:
                 settled, steady = None, 0
-            if login_seal.refused_popups(self.instance_id) > self.refused:
+            if login_seal.refused_popups(self.instance_id, self.opener) > self.refused:
                 return "needs_user", foreign_window(self.provider)
             if (done := await self._windows()) is not None:
                 return done
@@ -706,7 +712,7 @@ class _Through:
         :mod:`login_seal`, only those that opened blank or on the provider's origin):
         each one on the provider's origin is read and answered like the tab. One that
         is on another page, and was never on the provider's, is closed unread."""
-        kept = login_seal.kept_popups(self.instance_id)
+        kept = login_seal.kept_popups(self.instance_id, self.opener)
         self.windows = 0
         if not kept:
             return None

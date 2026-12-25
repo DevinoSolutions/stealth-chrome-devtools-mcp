@@ -97,6 +97,7 @@ def reset():
     login_seal._keeping.clear()
     login_seal._kept.clear()
     login_seal._refused.clear()
+    login_seal._root.clear()
 
 
 def sealed_state():

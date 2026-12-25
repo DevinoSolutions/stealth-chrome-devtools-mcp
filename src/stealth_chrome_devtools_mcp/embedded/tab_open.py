@@ -411,11 +411,11 @@ async def arm_popups(
         )
 
 
-async def close_kept_popups(browser: Browser, instance_id: str) -> None:
-    """Close every popup kept for the logins of ``instance_id`` (:func:`keep_popups
+async def close_kept_popups(browser: Browser, instance_id: str, opener_id: str) -> None:
+    """Close every popup kept for the login of the tab ``opener_id`` (:func:`keep_popups
     <login_seal.keep_popups>`): what a provider login does before it ends. One that
     will not close stays sealed, as any popup that would not."""
-    for target in login_seal.kept_popups(instance_id):
+    for target in login_seal.kept_popups(instance_id, opener_id):
         await _close_popup(browser, cdp.target.TargetID(target))
 
 
