@@ -185,7 +185,7 @@ LOGIN_PAGES = {
     "newegg_both": ONE_FORM,
     "newegg_register_only": ONE_FORM,
 }
-SHAPES = (*LOGIN_PAGES, "reauth")
+SHAPES = (*LOGIN_PAGES, "reauth", "reauth_page")
 
 
 class Bed:
@@ -294,7 +294,7 @@ def _handler(bed: Bed):
                 return self._send(
                     200, fill(NEWEGG_HOME.replace("__LINK__", link)), title="Home"
                 )
-            if shape == "reauth":
+            if shape.startswith("reauth"):
                 if sub == "":
                     body = REAUTH_HOME_IN if signed_in else REAUTH_HOME_OUT
                     return self._send(200, fill(body), title="Shop")

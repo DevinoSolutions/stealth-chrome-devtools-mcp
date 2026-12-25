@@ -677,7 +677,7 @@ async def _find_form(
         if _has_form(state, url):
             return login_discover.Found(state, url, str(login_url))
         stopped = await _no_form(tab, hosts, str(login_url), url)
-        home = f"https://{urllib.parse.urlsplit(str(login_url)).hostname}/"
+        home = login_home.root(str(login_url))  # its own origin: scheme and port kept
         if stopped[0] != "needs_user" or not origin_allowed(home, hosts):
             return stopped
         budget = login_discover.FALLBACK_BUDGET_S

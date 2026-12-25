@@ -89,6 +89,39 @@ async def test_a_home_that_shows_no_session_is_walked_as_before(monkeypatch):
     assert "walked from https://amazon.ca/" in answer[1]
 
 
+async def test_a_login_url_with_no_form_asks_its_own_origin_not_https_on_the_host(
+    monkeypatch,
+):
+    """The bed's ``reauth`` case: the entry's login URL is a signed-in home page with no
+    form, on an origin that is not ``https`` on the default port. The look at "the home
+    page" must go to THAT origin's root, or it opens a page the site never served, and
+    a signed-in profile reads as ``no_form``."""
+    monkeypatch.setenv("STEALTH_MCP_VAULT_ALLOW_HTTP_LOOPBACK", "1")
+    asked = []
+
+    async def navigate(_tab, _url):
+        return None
+
+    async def wait_for(*_args, **_kwargs):
+        return NO_FIELDS, "http://127.0.0.1:4344/"
+
+    async def no_form(*_args):
+        return "needs_user", "no form"
+
+    async def already(ops, home):
+        asked.append(home)
+        return login_session.SIGNED_IN, ops
+
+    monkeypatch.setattr(login_flow, "_navigate", navigate)
+    monkeypatch.setattr(login_flow, "_wait_for", wait_for)
+    monkeypatch.setattr(login_flow, "_no_form", no_form)
+    monkeypatch.setattr(login_session, "already", already)
+    entry = {**ENTRY, "login_url": "http://127.0.0.1:4344/signin"}
+    answer = await login_flow._find_form(None, entry, ["127.0.0.1"])
+    assert answer == ("already_logged_in", login_session.SIGNED_IN)
+    assert asked == ["http://127.0.0.1:4344/"]
+
+
 # ------------------------------------------------------------- one reading
 
 

@@ -139,7 +139,14 @@ CASES = [
         start="",
         posts=0,
         reported="amazon 2026-12-23 (signed in, sent to re-enter the password)",
-        red="a signed-in profile sent to a password re-entry page reads as no_form",
+    ),
+    Case(
+        "reauth_page",
+        **IN,
+        grant=True,
+        start="signin",
+        posts=1,
+        reported="amazon 2026-12-23 (the re-entry page itself: type the password there)",
     ),
 ]
 
