@@ -5,6 +5,7 @@ into, and the refusals. The flow itself, with a real page, is the login bed's
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 
@@ -97,3 +98,47 @@ async def test_a_provider_this_release_does_not_read_is_refused_before_a_tab_ope
     }
     with pytest.raises(ToolError, match="provider must be one of: google"):
         await account.run(None, "inst-1", "shop", entry)
+
+
+def test_only_a_blank_window_or_one_of_the_providers_origin_is_wanted():
+    wants = account._opens_at(GOOGLE)
+    assert wants("about:blank") and wants("")
+    assert wants("https://accounts.google.com/o/oauth2/auth?client_id=1")
+    for url in (
+        "https://accounts.google.com.evil.example/o/oauth2/auth",
+        "https://evil.example/https://accounts.google.com/",
+        "http://accounts.google.com/o/oauth2/auth",
+        "https://accounts.google.com:8443/o/oauth2/auth",
+        "https://account.vendor.example/iam/oauth2/google",
+        "https://www.google.com/",
+        "chrome://version",
+    ):
+        assert not wants(url), url
+
+
+@pytest.mark.parametrize(
+    "path, consent",
+    [
+        ("/signin/oauth/consent", True),
+        ("/signin/oauth/id", True),
+        ("/signin/oauth/legacy/consent", True),
+        ("/signin/oauth/danger", False),  # an unverified app: never accepted
+        ("/signin/oauth/consent/evil", False),
+        ("/signin/oauth/consent/", True),
+        ("/o/oauth2/v2/auth/oauthchooseaccount", False),
+        ("/v3/signin/identifier", False),
+        ("/signin/v2/challenge/pwd", False),
+        ("/welcome", False),
+        ("/", False),
+    ],
+)
+def test_google_consent_is_recognised_by_the_browsers_path_only(path, consent):
+    assert bool(GOOGLE.consent_page.search(path)) is consent
+
+
+def test_a_provider_login_never_clicks_by_script():
+    """Every press is the one real click (``trusted_press``): the synthetic ``el.click()``
+    is neither trusted nor a user activation, so this module may not even import it."""
+    source = inspect.getsource(account)
+    assert "synthetic_click" not in source
+    assert "trusted_press.press" in source

@@ -10,8 +10,9 @@ other listener). The chain, as a person sees it:
    ``<a href="javascript:void(0)">Sign In</a>``, which sends the SAME tab to the
    identity host's ``/iam/oauth2/authorize?client_id=..&redirect_uri=<site>/login/ssoLogin.as``;
 2. that page has an email box and "Next", "Create account", "Sign in with QR code", a
-   frame with a reCAPTCHA-like checkbox (which must never be pressed), and the provider
-   button: a ``<button>`` whose words sit in a child ``<p>`` with ``pointer-events:none``;
+   frame with a reCAPTCHA-like checkbox (which must never be pressed), a hidden frame of
+   the provider's own origin (the old auth2 script's, which draws nothing) and the
+   provider button: a ``<button>`` whose words sit in a child ``<p>`` with ``pointer-events:none``;
 3. the button takes the visitor to the provider (``mode="redirect"``: the same tab), or
    opens it in a pop-up window and continues when the pop-up reports back through
    ``postMessage`` (``mode="popup"``), or does nothing at all (``mode="blocked"``: a
@@ -66,6 +67,8 @@ IDENTITY = """<h1>Sign in</h1>
 <p><a href="/signup2">Create account</a></p>
 <p id=hint></p>
 <iframe src="/recaptcha" width=300 height=80 title="reCAPTCHA"></iframe>
+<iframe src="__OTHER__/o/oauth2/iframe#origin=__IDP__" style="display:none" width=0
+ height=0 title="auth2"></iframe>
 <script>
 window.addEventListener('message', (e) => {
   if (e.origin === '__IDP__' && e.data && e.data.ticket) {

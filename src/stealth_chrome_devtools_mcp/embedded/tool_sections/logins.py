@@ -114,12 +114,15 @@ async def login(instance_id: str, label: str) -> dict[str, object]:
     or shows a consent screen the login does not allow is needs_user, with cause
     provider_signed_out, provider_account_missing (only a count of the accounts
     offered is said), provider_reauth or provider_consent; a site with no such
-    button is provider_button_missing, a press that opens no provider window and
-    moves the tab nowhere is provider_window_missing, and pages that were not read
-    are provider_stuck. The button may be on an identity page of another domain
+    button is provider_button_missing, a button drawn only inside the provider's
+    own frame is provider_button_in_frame (not pressed), a press that opens no
+    provider window and moves the tab nowhere is provider_window_missing, and pages
+    that were not read, a window of another page than the provider's (closed
+    unread) or a page of the provider that is no chooser or consent screen are
+    provider_stuck. The button may be on an identity page of another domain
     that the site's own sign-in sends the tab to, and the provider may open in a
-    pop-up window (kept open for the login and closed before it ends). Nothing is
-    typed or frozen.
+    pop-up window (kept open for the login and closed before it ends). Every press
+    is a real click. Nothing is typed or frozen.
 
     Args:
         instance_id (str): Browser instance ID.

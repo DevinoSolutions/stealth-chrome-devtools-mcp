@@ -87,7 +87,7 @@ PROVIDERS: dict[str, Provider] = {
         ),
         reauth_path=re.compile(r"/(challenge|reauth)(/|$)"),
         consent_page=re.compile(
-            r"^/signin/oauth/(id|consent|legacy/consent)(/|$)", re.IGNORECASE
+            r"^/signin/oauth/(id|consent|legacy/consent)/?$", re.IGNORECASE
         ),
         consent=re.compile(
             r"^(continue|allow|accept|confirm|agree|yes)\b", re.IGNORECASE

@@ -96,6 +96,7 @@ def reset():
     login_seal._released.clear()
     login_seal._keeping.clear()
     login_seal._kept.clear()
+    login_seal._refused.clear()
 
 
 def sealed_state():
@@ -111,6 +112,7 @@ def sealed_state():
         "_webui",
         "_released",
         "_kept",
+        "_refused",
     )
     return {
         name: getattr(login_seal, name) for name in names if getattr(login_seal, name)
