@@ -43,6 +43,8 @@ if TYPE_CHECKING:
 
 #: The OAuth query parameter that names where the visitor is sent back to.
 REDIRECT_PARAM = "redirect_uri"
+#: The port a scheme means when an address names none (``ended_on`` compares origins).
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
 def identity_host(url: str, scope: list[str]) -> str | None:
@@ -58,6 +60,33 @@ def identity_host(url: str, scope: list[str]) -> str | None:
     if any(origin_allowed(back, scope) for back in query.get(REDIRECT_PARAM, [])):
         return host
     return None
+
+
+def ended_on(url: str, start: str, scope: list[str]) -> str | None:
+    """The host to name when a walk that began at ``start`` ended on ``url``, a page of
+    ANOTHER origin that the gate let it stand on: the identity page the site's own "Sign
+    In" sent the tab to (:func:`identity_host`, or, where the site itself has more than
+    one origin, the other origin's page). ``None`` when it ended on ``start``'s own
+    origin, whose only way on is a different sign-in page of the site's, and for a host
+    that is not safe to print.
+
+    The host and nothing else: never the path, the query, the fragment or a
+    credential, which is what a sentence a person or an agent reads may say."""
+    host = identity_host(url, scope)
+    if host:
+        return host
+    try:
+        here, began = urllib.parse.urlsplit(url), urllib.parse.urlsplit(start)
+        name = here.hostname
+        origins = [
+            (one.scheme, one.hostname, one.port or _DEFAULT_PORTS.get(one.scheme))
+            for one in (here, began)
+        ]
+    except ValueError:
+        return None
+    if origins[0] == origins[1] or here.scheme not in _DEFAULT_PORTS or not name:
+        return None
+    return name if vault_site.SAFE_HOST.fullmatch(name) else None
 
 
 class Gate:

@@ -255,6 +255,28 @@ def test_each_ending_of_a_provider_login_has_its_cause_and_its_fix():
         assert result["next"], sentence
 
 
+def test_a_walk_that_ends_on_an_identity_host_names_the_host_and_does_not_say_login_url():
+    """Its page shows no button the flow can read; the entry's sign-in URL is not what is
+    wrong there, so the next is to look at the page, and the host is named (and only it)."""
+    google = login_providers.PROVIDERS["google"]
+    token = login_trace.start("shop")
+    try:
+        watch = login_cause.command("stealthy login try shop --watch")
+        sentence = login_provider_account.not_readable_on(
+            google, "account.vendor.example", watch
+        )
+        result = {"outcome": "needs_user", "detail": sentence}
+        login_cause.attach(result, "shop")
+    finally:
+        login_trace.end(token)
+    assert result["cause"] == "provider_button_missing"
+    assert result["next"] == watch
+    assert result["detail"] == sentence  # it carries its own command: nothing added
+    assert "account.vendor.example" in sentence
+    assert "--login-url" not in sentence + str(result["next"])
+    assert login_cause.of("needs_user", sentence) == "provider_button_missing"
+
+
 def test_a_provider_login_that_signs_in_has_the_signed_in_cause():
     for outcome in ("logged_in", "already_logged_in"):
         result = {"outcome": outcome, "detail": "signed in through Google"}

@@ -73,6 +73,7 @@ from nodriver.core import element as nodriver_element
 
 from stealth_chrome_devtools_mcp.embedded import (
     debug_port_guard,
+    login_cause,
     login_discover,
     login_flow,
     login_form,
@@ -193,6 +194,17 @@ def no_button(provider: login_providers.Provider, why: str) -> str:
     )
 
 
+def not_readable_on(provider: login_providers.Provider, host: str, watch: str) -> str:
+    """The walk ended on ANOTHER origin's page (an identity page the site's "Sign In"
+    sent the tab to) that shows no button for the provider the flow can read. The
+    sign-in page the entry names is not what is wrong, so ``login edit --login-url`` is
+    no way out; looking at the page is (``watch`` is the command that does)."""
+    return (
+        f"the site's sign-in page at {host} shows no {provider.name} button the flow "
+        f"can read, so nothing was pressed; to look at it: {watch}"
+    )
+
+
 def signed_out(provider: login_providers.Provider, account: str) -> str:
     return (
         f"{provider.name} is not signed in in this browser, so nothing was pressed or "
@@ -303,7 +315,7 @@ async def run(
         answer, windows, closed = await login_flow.sealed(
             browser_manager,
             instance_id,
-            lambda tab: _drive(tab, entry, provider, instance_id),
+            lambda tab: _drive(tab, entry, provider, instance_id, label),
         )
     finally:
         login_seal.stop_keeping(instance_id, wants)
@@ -364,6 +376,26 @@ async def _in_frame(tab: Tab, provider: login_providers.Provider) -> bool:
     return False
 
 
+async def _ended_on(
+    tab: Tab, ops: login_discover.Ops, start: str, scope: vault_site.DiscoveryHosts
+) -> str | None:
+    """The host of the page the walk ended on when it is another origin's than the page
+    it began at, and one the gate allows (:func:`login_identity.ended_on`); else
+    ``None`` (it ended where it began, left the site's hosts, or could not be read)."""
+    try:
+        url, _loader = await login_flow._main(tab)
+    except Exception as error:  # noqa: BLE001  PERMANENT(a tab that cannot be read ends as the walk's own sentence, which says what was looked at)
+        debug_logger.log_debug(
+            "login_provider_account",
+            "_ended_on",
+            f"the last page was not read: {type(error).__name__}",
+        )
+        return None
+    if not ops.allowed(url):
+        return None
+    return login_identity.ended_on(url, start, scope)
+
+
 async def _press_element(tab: Tab, element: Element, what: str) -> bool:
     """Press ``element`` with the one real click (:func:`trusted_press.press`); ``True``
     when input may have reached the page (it is then never repeated), ``False`` when
@@ -399,10 +431,11 @@ async def _drive(
     entry: dict[str, object],
     provider: login_providers.Provider,
     instance_id: str,
+    label: str,
 ) -> tuple[str, str]:
     """:func:`_go`, then every window of the provider it opened is closed."""
     try:
-        return await _go(tab, entry, provider, instance_id)
+        return await _go(tab, entry, provider, instance_id, label)
     finally:
         await tab_open.close_kept_popups(tab.browser, instance_id)
 
@@ -412,6 +445,7 @@ async def _go(
     entry: dict[str, object],
     provider: login_providers.Provider,
     instance_id: str,
+    label: str,
 ) -> tuple[str, str]:
     site = str(entry["site"])
     scope = vault_site.DiscoveryHosts(site)  # nothing is typed: the site's own hosts
@@ -441,6 +475,13 @@ async def _go(
     if not isinstance(found, login_discover.Found):
         if framed:
             return "needs_user", in_frame(provider)
+        if not isinstance(found, login_discover.Blocked) and (
+            host := await _ended_on(tab, ops, start, scope)
+        ):
+            watch = login_cause.command(
+                f"stealthy login try {label or 'LABEL'} --watch"
+            )
+            return "needs_user", not_readable_on(provider, host, watch)
         why = found.host if isinstance(found, login_discover.Blocked) else found
         if why == login_discover.NO_FORM:
             why = "no page that was looked at has one"

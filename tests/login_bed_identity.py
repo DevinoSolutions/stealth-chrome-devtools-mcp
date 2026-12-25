@@ -77,6 +77,59 @@ window.addEventListener('message', (e) => {
 });
 </script>"""
 
+#: The same page as a React app draws it (a real seller portal, measured): at load only the
+#: footer's four links, the rest some time later. The provider button is the Material UI
+#: shape: a ``<button>`` with NO text of its own, a ``title``, no role and no
+#: ``aria-label``, whose words sit in child ``<div>``s with ``pointer-events:none``.
+LATE_IDENTITY = """<ul>
+<li><a href="/terms">Terms and Conditions</a></li>
+<li><a href="/privacy">Privacy Notice</a></li>
+<li><a href="/notice">Notice</a></li>
+<li><a href="/contact">Contact us</a></li>
+</ul>
+<div id=app></div>
+<template id=drawn>
+<h1>Sign in</h1>
+<form onsubmit="return false">
+<p><label>Email <input type=email name=email></label></p>
+<p><button type=submit>Next</button>
+<a href="/find-id">Find ID</a> <a href="/signup2">Create account</a>
+<button type=button class="MuiButton-root">Sign in with QR code</button>
+__BUTTON__</p>
+</form>
+<p id=hint></p>
+</template>
+<script>
+setTimeout(() => {
+  document.getElementById('app').appendChild(
+    document.getElementById('drawn').content.cloneNode(true));
+}, __LATE_MS__);
+window.addEventListener('message', (e) => {
+  if (e.origin === '__IDP__' && e.data && e.data.ticket) {
+    location.href = '__MAIN__/login/ssoLogin.as?ticket=' + e.data.ticket;
+  }
+});
+</script>"""
+
+LATE_BUTTON = """<button type="button" class="MuiButtonBase-root MuiButton-root MuiButton-contained"
+ title="New Window Opens" data-log-id="signin-with-google" id=g onclick="__TRUSTED____GO__">
+<div style="pointer-events:none"><div style="pointer-events:none">
+<svg width=16 height=16><circle cx=8 cy=8 r=6></circle></svg></div>
+<div style="pointer-events:none">Sign in with Fakegle</div></div></button>"""
+
+#: A page that is slow to leave, as a real portal's can be (an unload handler that reports
+#: to an analytics endpoint, a ``beforeunload`` guard on a half-filled form): the tab it
+#: is in takes this long to go after Chrome is told to close it.
+SLOW_LEAVE = """<script>
+window.addEventListener('beforeunload', (e) => { e.preventDefault(); e.returnValue = ''; });
+window.addEventListener('unload', () => {
+  const t = Date.now(); while (Date.now() - t < __UNLOAD_MS__) {}
+});
+</script>"""
+
+#: The pages the late identity page links to, which a login must never ask for.
+FOOTER_PATHS = ("/terms", "/privacy", "/notice", "/contact", "/find-id")
+
 RECAPTCHA = """<div role=checkbox tabindex=0 style="padding:12px;cursor:pointer"
  onclick="fetch('/recaptcha/clicked')">I'm not a robot</div>"""
 
@@ -91,9 +144,21 @@ MODES = ("redirect", "popup", "blocked", "foreign", "blank_foreign")
 class IdentitySite:
     """The site's own pages and the identity host's, with the tickets between them."""
 
-    def __init__(self, mode: str = "redirect") -> None:
+    def __init__(
+        self,
+        mode: str = "redirect",
+        late_s: float = 0.0,
+        button: bool = True,
+        unload_s: float = 0.0,
+    ) -> None:
+        """``late_s`` > 0 serves the page as a React app draws it: the footer's links at
+        load and the rest ``late_s`` seconds later, with the provider button among them
+        only when ``button`` (else the drawn page has none, as a site's may not)."""
         assert mode in MODES, mode
         self.mode = mode
+        self.late_s = late_s
+        self.button = button
+        self.unload_s = unload_s
         self.tickets: set[str] = set()
 
     def _fill(self, body: str, bed) -> str:
@@ -152,7 +217,17 @@ class IdentitySite:
             "blank_foreign": BLANK_FOREIGN,
         }[self.mode]
         if path == "/iam/oauth2/authorize":
-            page = IDENTITY.replace("__TRUSTED__", TRUSTED).replace("__GO__", go)
+            if self.late_s:
+                page = LATE_IDENTITY.replace(
+                    "__BUTTON__", LATE_BUTTON if self.button else ""
+                ).replace("__LATE_MS__", str(int(self.late_s * 1000)))
+            else:
+                page = IDENTITY
+            if self.unload_s:
+                page += SLOW_LEAVE.replace(
+                    "__UNLOAD_MS__", str(int(self.unload_s * 1000))
+                )
+            page = page.replace("__TRUSTED__", TRUSTED).replace("__GO__", go)
             page = self._fill(page, bed)
             return handler._send(200, page, title="Sign in")
         if path == "/popup/foreign":

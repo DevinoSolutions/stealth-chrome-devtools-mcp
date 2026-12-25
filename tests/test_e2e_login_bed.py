@@ -30,6 +30,7 @@ import contextlib
 import dataclasses
 import json
 import re
+import time
 from pathlib import Path
 
 import pytest
@@ -699,8 +700,26 @@ class IdentityCase:
     provider_session: bool = True
     never: tuple[str, ...] = ()
     popup: bool = False  #: a window of the provider is expected to have been opened
+    late_s: float = (
+        0.0  #: the identity page draws its controls this long after it loads
+    )
+    button: bool = True  #: the drawn identity page has the provider's button
+    within_s: float = 0.0  #: the login must have ended within this long (0: no bound)
+    says: tuple[str, ...] = ()  #: what the detail must hold
+    never_says: tuple[str, ...] = ()  #: what the detail must not hold
+    unload_s: float = 0.0  #: the identity page takes this long to unload when closed
 
 
+#: How long after it loads the late identity page draws its controls (a real portal's was
+#: about 0.5 s later than the walk's first read at 2.5 s; here the first read comes sooner
+#: still, so the page is certainly caught undrawn).
+LATE_DRAW_S = 1.5
+#: How long a login whose identity page never shows the button may take: the walk's own
+#: wait for one page (``login_discover.WAIT_S``) with the site's page before it and the
+#: provider's home look after it, never the walk's whole budget.
+NO_BUTTON_WITHIN_S = 25.0
+#: How long the identity page of the slow-unload case holds the tab after it is closed.
+SLOW_UNLOAD_S = 4.0
 #: The pages a login must never ask for: the site's and the identity host's sign-up
 #: links, and the reCAPTCHA frame's checkbox.
 UNTOUCHED = ("/signup", "/signup2", "/recaptcha/clicked")
@@ -752,6 +771,51 @@ IDENTITY_CASES = [
         never=(*UNTOUCHED, "/authorize", "/chooser", "/pick"),
     ),
     IdentityCase(
+        "the_page_draws_its_buttons_after_it_was_first_read",
+        "redirect",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OWNER,),
+        never=(*UNTOUCHED, *identity.FOOTER_PATHS),
+        late_s=LATE_DRAW_S,
+    ),
+    IdentityCase(
+        "the_popup_of_a_late_drawn_button_opens_and_the_opener_continues",
+        "popup",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OWNER,),
+        never=(*UNTOUCHED, *identity.FOOTER_PATHS),
+        popup=True,
+        late_s=LATE_DRAW_S,
+    ),
+    IdentityCase(
+        "the_button_never_appears_on_the_identity_host",
+        "redirect",
+        "needs_user",
+        "provider_button_missing",
+        False,
+        never=(*UNTOUCHED, *identity.FOOTER_PATHS, *PROVIDER_PATHS),
+        late_s=LATE_DRAW_S,
+        button=False,
+        within_s=NO_BUTTON_WITHIN_S,
+        says=("sign-in page at 127.0.0.1", "shows no Fakegle button"),
+        never_says=("--login-url",),
+    ),
+    IdentityCase(
+        "an_identity_page_that_is_slow_to_unload_still_has_its_tab_closed",
+        "redirect",
+        "needs_user",
+        "provider_button_missing",
+        False,
+        never=(*UNTOUCHED, *identity.FOOTER_PATHS, *PROVIDER_PATHS),
+        late_s=LATE_DRAW_S,
+        button=False,
+        unload_s=SLOW_UNLOAD_S,
+    ),
+    IdentityCase(
         "the_provider_is_signed_out_in_the_popup",
         "popup",
         "needs_user",
@@ -790,7 +854,7 @@ async def _pages_back_to(iid, before: list[str]) -> list[str]:
 async def test_provider_through_an_identity_host(case, bed_for, monkeypatch):
     bed = bed_for("identity_site")
     bed.provider = fakegle.FakeProvider()
-    bed.idp = identity.IdentitySite(case.mode)
+    bed.idp = identity.IdentitySite(case.mode, case.late_s, case.button, case.unload_s)
     monkeypatch.setitem(login_providers.PROVIDERS, "fakegle", _fakegle(bed))
     entry = {
         "kind": "provider",
@@ -809,8 +873,10 @@ async def test_provider_through_an_identity_host(case, bed_for, monkeypatch):
         before = await _pages(iid)
         bed.gets.clear()
         bed.posts.clear()
+        started = time.monotonic()
         result = await _login(iid, bed.shape)
-        story = _story(result, bed)
+        took = time.monotonic() - started
+        story = _story(result, bed) + f" (took {took:.1f} s)"
         after = await _pages_back_to(iid, before)
         signed_in = await _whoami(iid, bed) == "SIGNED-IN"
     wrong = []
@@ -828,6 +894,17 @@ async def test_provider_through_an_identity_host(case, bed_for, monkeypatch):
         wrong.append("the provider was never asked: no window of it was opened")
     if len(after) > len(before):
         wrong.append(f"{len(after) - len(before)} page(s) the login opened are left")
+    if case.within_s and took > case.within_s:
+        wrong.append(f"took {took:.1f} s, wanted within {case.within_s:g} s")
+    detail = str(result.get("detail"))
+    wrong.extend(
+        f"the detail lacks {text!r}" for text in case.says if text not in detail
+    )
+    wrong.extend(
+        f"the detail holds {text!r}" for text in case.never_says if text in detail
+    )
+    if "could not be closed" in detail:
+        wrong.append("the answer says the login's tab could not be closed")
     wrong.extend(
         f"{path} was requested, and must never be"
         for path in case.never

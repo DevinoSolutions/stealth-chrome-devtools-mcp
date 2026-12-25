@@ -131,6 +131,7 @@ _RULES: tuple[tuple[str, str | None, str | None], ...] = (
     ("provider_reauth", "needs_user", "asks for its password or another check"),
     ("provider_consent", "needs_user", "shows a consent screen"),
     ("provider_button_missing", "needs_user", "button for signing in with"),
+    ("provider_button_missing", "needs_user", "button the flow can read"),
     ("provider_window_missing", "needs_user", "opened no window of"),
     ("provider_button_in_frame", "needs_user", "inside a frame that belongs to"),
     ("provider_stuck", "needs_user", "which was closed unread"),
