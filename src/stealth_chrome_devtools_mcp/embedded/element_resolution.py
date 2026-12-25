@@ -167,6 +167,7 @@ if TYPE_CHECKING:
 
 _T = TypeVar("_T")
 
+
 # Blink's blanket reply when a query reached the renderer and failed THERE
 # (``ServerError("DOM Error while querying")``): a document swapped out mid-query
 # and a selector its parser rejects both arrive as this one string (F-828).
@@ -472,6 +473,11 @@ async def act_on_current(  # noqa: PLR0913  PERMANENT(one message per outcome)
     noun: str,
     verb: str,
     timeout: float | None = None,  # noqa: ASYNC109  PERMANENT(one deadline across the re-runs)
+    locate: Callable[
+        [float, Callable[..., Awaitable[Element | None]], str],
+        Awaitable[frame_scope.Located],
+    ]
+    | None = None,
 ) -> _T:
     """``act`` on the element ``selector`` names NOW, re-run while it has left.
 
@@ -489,10 +495,19 @@ async def act_on_current(  # noqa: PLR0913  PERMANENT(one message per outcome)
     ``ToolError`` is an answer, never re-run. No match is ``"{noun} not found:
     {selector}"``; leaving on every attempt is a ``ToolError`` saying so before
     anything was *verb*.
+
+    ``locate`` (``frame_reach.Locator``) finds the element in the page or in a frame
+    in place of the page-only resolution: it is called with the budget, this module's
+    ``resolve_element`` and ``noun``, answers where the element is (``.element``,
+    ``.tab``, ``.scope``), and ``act`` runs with resolutions scoped to that frame.
     """
     deadline = _DEFAULT_WAIT_SECONDS if timeout is None else timeout
 
     async def attempt(budget: float) -> _T:
+        if locate is not None:
+            at = await locate(budget, resolve_element, noun)
+            with frame_scope.within(at.tab, at.scope):
+                return await act(at.element)
         element = await resolve_element(tab, selector, timeout=budget)
         if not element:
             raise ToolError(f"{noun} not found: {selector}")

@@ -512,8 +512,8 @@ spawn_browser(headless=True, browser_args=["--enable-automation"])
 | `navigate` | Navigate to a URL |
 | `take_screenshot` | Capture page screenshot |
 | `execute_script` | Run JavaScript in page context |
-| `query_elements` | Find DOM elements by CSS selector |
-| `click_element` | Click on an element |
+| `query_elements` | Find DOM elements by CSS selector (in a frame too: see `frame=`) |
+| `click_element` | Click on an element (`frame=` reaches one in an iframe; so for `type_text`, `type_secret`, `paste_text`, `select_option`, `upload_file`, `get_element_state`, `query_elements`, `wait_for_element`) |
 | `type_text` | Type text into an input |
 | `get_page_content` | Get page HTML content |
 | `list_instances` | List all active browser instances |

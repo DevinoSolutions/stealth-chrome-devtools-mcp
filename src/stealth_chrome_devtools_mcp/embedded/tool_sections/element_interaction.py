@@ -42,6 +42,8 @@ from nodriver import Tab
 from nodriver.core.connection import ProtocolException
 
 from stealth_chrome_devtools_mcp.embedded import (
+    element_resolution,
+    frame_reach,
     secret_typing,
 )
 from stealth_chrome_devtools_mcp.embedded import tool_runtime as rt
@@ -60,25 +62,43 @@ from stealth_chrome_devtools_mcp.embedded.tool_errors import (
 SECTION = "element-interaction"
 
 
+def _waits_default(floor: float | None = None) -> float:
+    """The whole-call limit of a tool whose element wait is the default one: what it
+    always had (``floor``, the CDP limit unless it says), and never less than that wait
+    for the element plus the frames' pass."""
+    return frame_reach.call_limit(
+        element_resolution._DEFAULT_WAIT_SECONDS,
+        rt.CDP_OPERATION_TIMEOUT if floor is None else floor,
+    )
+
+
 async def query_elements(
     instance_id: str,
     selector: str,
     text_filter: str | None = None,
     visible_only: bool = True,
     limit: Any | None = None,
+    frame: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     Query DOM elements.
 
     Args:
         instance_id (str): Browser instance ID.
-        selector (str): CSS selector or XPath (starts with '//').
+        selector (str): CSS selector or XPath (starts with '//'), resolved in the page's own document, which
+            keeps the whole wait. Only when that wait is over with no match are the
+            frames of the page's own origin searched, once (nested ones included), and
+            the answer carries "frame_url"; an element only a frame of ANOTHER origin
+            has is refused, naming it and the frame to pass. Matching in more than one
+            frame is refused, naming them.
         text_filter (Optional[str]): Filter by text content.
         visible_only (bool): Only return visible elements.
         limit (Optional[Any]): Maximum number of elements to return.
+        frame (Optional[str]): A host (github.com, which also names login.github.com) or a path (/appleauth, or host/path) of the URL of the frame the element is in: the frame is searched at once, whatever its origin, and the page's own document is not asked. The query and fragment are never matched. Blank means no frame. Needed for a frame of another origin (the refusal says which value to pass), and to pick one of several.
 
     Returns:
-        List[Dict[str, Any]]: List of matching elements with their properties.
+        List[Dict[str, Any]]: List of matching elements with their properties, each
+            with "frame_url" when it is in a frame.
     """
     tab = await _require_tab(rt.browser_manager, instance_id)
     rt.debug_logger.log_info(
@@ -87,7 +107,10 @@ async def query_elements(
         f"Received limit parameter: {limit} (type: {type(limit)})",
     )
     elements = await rt._with_cdp_timeout(
-        rt.dom_handler.query_elements(tab, selector, text_filter, visible_only, limit),
+        rt.dom_handler.query_elements(
+            tab, selector, text_filter, visible_only, limit, frame
+        ),
+        timeout=_waits_default(),
         instance_id=instance_id,
     )
     rt.debug_logger.log_info(
@@ -154,6 +177,7 @@ async def click_element(
     tab = await _require_tab(rt.browser_manager, instance_id)
     return await rt._with_cdp_timeout(
         rt.dom_handler.click_element(tab, selector, text_match, timeout, frame),
+        timeout=frame_reach.call_limit(timeout / 1000, rt.CDP_OPERATION_TIMEOUT),
         instance_id=instance_id,
     )
 
@@ -176,6 +200,7 @@ async def upload_file(
     selector: str,
     file_paths: str | list[str],
     timeout: int = 10000,
+    frame: str | None = None,
 ) -> dict[str, Any]:
     """
     Upload local file(s) to a file input. USE THIS for file uploads.
@@ -187,15 +212,18 @@ async def upload_file(
 
     Args:
         instance_id (str): Browser instance ID.
-        selector (str): CSS selector or XPath for the <input type="file"> element.
+        selector (str): CSS selector or XPath for the <input type="file"> element,
+            found as click_element's selector is (the page for the whole wait, then
+            the frames of its origin once; "frame_url" in the answer for one in a frame).
         file_paths (Union[str, List[str]]): Absolute path, or list of paths, to attach.
             For multiple files the input must have the `multiple` attribute. A file in
             a credential store, browser profile or this server's state is refused.
         timeout (int): Element lookup timeout in ms (default 10000, max 60000).
+        frame (Optional[str]): A host (github.com, which also names login.github.com) or a path (/appleauth, or host/path) of the URL of the frame the element is in: the frame is searched at once, whatever its origin, and the page's own document is not asked. The query and fragment are never matched. Blank means no frame. Needed for a frame of another origin (the refusal says which value to pass), and to pick one of several.
 
     Returns:
         Dict[str, Any]: {"selector", "requested", "attached", "multiple",
-            "total_bytes", "replaced"} — "attached", "multiple" and
+            "total_bytes", "replaced"} (plus "frame_url" for an input in a frame) — "attached", "multiple" and
             "total_bytes" are read from the input's own FileList after the
             attach, never from the request. "replaced" is true when the page's
             own change handler swapped the input for another as it took the
@@ -216,7 +244,8 @@ async def upload_file(
     paths = await asyncio.to_thread(_checked_paths, paths)
     tab = await _require_tab(rt.browser_manager, instance_id)
     return await rt._with_cdp_timeout(
-        rt.dom_handler.upload_file(tab, selector, paths, timeout),
+        rt.dom_handler.upload_file(tab, selector, paths, timeout, frame),
+        timeout=frame_reach.call_limit(timeout / 1000, rt.CDP_OPERATION_TIMEOUT),
         instance_id=instance_id,
     )
 
@@ -271,7 +300,7 @@ async def type_text(
             shift_enter,
             frame=frame,
         ),
-        timeout=60,
+        timeout=_waits_default(60),
         instance_id=instance_id,
     )
 
@@ -332,7 +361,7 @@ async def type_secret(
                 delay_ms=delay_ms,
                 frame=frame,
             ),
-            timeout=60,
+            timeout=_waits_default(60),
             instance_id=instance_id,
         )
     except ToolError:
@@ -348,25 +377,37 @@ async def type_secret(
 
 
 async def paste_text(
-    instance_id: str, selector: str, text: str, clear_first: bool = True
-) -> bool:
+    instance_id: str,
+    selector: str,
+    text: str,
+    clear_first: bool = True,
+    frame: str | None = None,
+) -> bool | dict[str, Any]:
     """
     Paste text instantly into an input field.
 
     Args:
         instance_id (str): Browser instance ID.
-        selector (str): CSS selector or XPath.
+        selector (str): CSS selector or XPath, resolved in the page's own document, which
+            keeps the whole wait. Only when that wait is over with no match are the
+            frames of the page's own origin searched, once (nested ones included), and
+            the answer carries "frame_url"; an element only a frame of ANOTHER origin
+            has is refused, naming it and the frame to pass. Matching in more than one
+            frame is refused, naming them.
         text (str): Text to paste.
         clear_first (bool): Clear field before pasting.
+        frame (Optional[str]): A host (github.com, which also names login.github.com) or a path (/appleauth, or host/path) of the URL of the frame the element is in: the frame is searched at once, whatever its origin, and the page's own document is not asked. The query and fragment are never matched. Blank means no frame. Needed for a frame of another origin (the refusal says which value to pass), and to pick one of several.
 
     Returns:
-        bool: True — the text was pasted AND the page took it. Raises if the
+        bool | Dict[str, Any]: True — the text was pasted AND the page took it; for
+            a field in a frame, {"pasted": True, "frame_url": ...}. Raises if the
             element's text did not move (a readonly/range/color control, a
             non-editable element, or a script that cancels the input).
     """
     tab = await _require_tab(rt.browser_manager, instance_id)
     return await rt._with_cdp_timeout(
-        rt.dom_handler.paste_text(tab, selector, text, clear_first),
+        rt.dom_handler.paste_text(tab, selector, text, clear_first, frame),
+        timeout=_waits_default(),
         instance_id=instance_id,
     )
 
@@ -377,21 +418,29 @@ async def select_option(
     value: str | None = None,
     text: str | None = None,
     index: Any | None = None,
+    frame: str | None = None,
 ) -> dict[str, Any]:
     """
     Select an option from a dropdown, and report what the control now holds.
 
     Args:
         instance_id (str): Browser instance ID.
-        selector (str): CSS selector for the select element.
+        selector (str): CSS selector for the select element, resolved in the page's own document, which
+            keeps the whole wait. Only when that wait is over with no match are the
+            frames of the page's own origin searched, once (nested ones included), and
+            the answer carries "frame_url"; an element only a frame of ANOTHER origin
+            has is refused, naming it and the frame to pass. Matching in more than one
+            frame is refused, naming them.
+
         value (Optional[str]): Option value attribute (exact match).
         text (Optional[str]): Option text or label. Matched exactly first, then
             as a case-insensitive prefix; a disabled option is never matched.
         index (Optional[Any]): Option index (0-based). Can be string or int.
+        frame (Optional[str]): A host (github.com, which also names login.github.com) or a path (/appleauth, or host/path) of the URL of the frame the element is in: the frame is searched at once, whatever its origin, and the page's own document is not asked. The query and fragment are never matched. Blank means no frame. Needed for a frame of another origin (the refusal says which value to pass), and to pick one of several.
 
     Returns:
         Dict[str, Any]: {"selector", "by", "selected_index", "selected_count",
-            "option_count", "multiple", "changed"}. "by" is which criterion was
+            "option_count", "multiple", "changed"} (plus "frame_url" for a control in a frame). "by" is which criterion was
             used ("text", "value" or "index" — in that precedence). "changed" is
             false when the control was already on that option, which is a
             success. No option text or value is echoed back. Raises if the
@@ -411,25 +460,39 @@ async def select_option(
             raise CallerError(f"Invalid index value: {index}. Must be a number.")
 
     return await rt._with_cdp_timeout(
-        rt.dom_handler.select_option(tab, selector, value, text, converted_index),
+        rt.dom_handler.select_option(
+            tab, selector, value, text, converted_index, frame
+        ),
+        timeout=_waits_default(),
         instance_id=instance_id,
     )
 
 
-async def get_element_state(instance_id: str, selector: str) -> dict[str, Any]:
+async def get_element_state(
+    instance_id: str, selector: str, frame: str | None = None
+) -> dict[str, Any]:
     """
     Get complete state of an element.
 
     Args:
         instance_id (str): Browser instance ID.
-        selector (str): CSS selector or XPath.
+        selector (str): CSS selector or XPath, resolved in the page's own document, which
+            keeps the whole wait. Only when that wait is over with no match are the
+            frames of the page's own origin searched, once (nested ones included), and
+            the answer carries "frame_url"; an element only a frame of ANOTHER origin
+            has is refused, naming it and the frame to pass. Matching in more than one
+            frame is refused, naming them.
+        frame (Optional[str]): A host (github.com, which also names login.github.com) or a path (/appleauth, or host/path) of the URL of the frame the element is in: the frame is searched at once, whatever its origin, and the page's own document is not asked. The query and fragment are never matched. Blank means no frame. Needed for a frame of another origin (the refusal says which value to pass), and to pick one of several.
 
     Returns:
         Dict[str, Any]: Element state including attributes, style, position, etc.
+            (plus "frame_url" for an element in a frame).
     """
     tab = await _require_tab(rt.browser_manager, instance_id)
     return await rt._with_cdp_timeout(
-        rt.dom_handler.get_element_state(tab, selector), instance_id=instance_id
+        rt.dom_handler.get_element_state(tab, selector, frame),
+        timeout=_waits_default(),
+        instance_id=instance_id,
     )
 
 
@@ -439,25 +502,36 @@ async def wait_for_element(
     timeout: int = 30000,
     visible: bool = True,
     text_content: str | None = None,
-) -> bool:
+    frame: str | None = None,
+) -> bool | dict[str, Any]:
     """
     Wait for an element to appear.
 
     Args:
         instance_id (str): Browser instance ID.
-        selector (str): CSS selector or XPath.
+        selector (str): CSS selector or XPath, resolved in the page's own document, which
+            keeps the whole wait. Only when that wait is over with no match are the
+            frames of the page's own origin searched, once (nested ones included), and
+            the answer carries "frame_url"; an element only a frame of ANOTHER origin
+            has is refused, naming it and the frame to pass. Matching in more than one
+            frame is refused, naming them.
+
         timeout (int): Timeout in ms (default 30000, max 60000). Most elements appear within 5-10s — only increase for very slow async content. Values above 60000 are capped.
         visible (bool): Wait for element to be visible.
         text_content (Optional[str]): Wait for specific text content.
+        frame (Optional[str]): A host (github.com, which also names login.github.com) or a path (/appleauth, or host/path) of the URL of the frame the element is in: the frame is searched at once, whatever its origin, and the page's own document is not asked. The query and fragment are never matched. Blank means no frame. Needed for a frame of another origin (the refusal says which value to pass), and to pick one of several.
 
     Returns:
-        bool: True if element found.
+        bool | Dict[str, Any]: True if element found; for an element in a frame,
+            {"found": True, "frame_url": ...}. False when none appeared in time.
     """
     timeout = rt._clamp_timeout(timeout, default=30_000)
     tab = await _require_tab(rt.browser_manager, instance_id)
     return await rt._with_cdp_timeout(
-        rt.dom_handler.wait_for_element(tab, selector, timeout, visible, text_content),
-        timeout=max(timeout / 1000 + 5, rt.CDP_OPERATION_TIMEOUT),
+        rt.dom_handler.wait_for_element(
+            tab, selector, timeout, visible, text_content, frame
+        ),
+        timeout=frame_reach.call_limit(timeout / 1000, rt.CDP_OPERATION_TIMEOUT),
         instance_id=instance_id,
     )
 

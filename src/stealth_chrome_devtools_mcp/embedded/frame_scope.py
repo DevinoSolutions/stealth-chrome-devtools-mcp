@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from nodriver import cdp
 from nodriver.core import element as nd_element
@@ -37,6 +37,19 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
 
     from nodriver import Element, Tab
+
+
+class Located(Protocol):
+    """Where a selector was found: the tab to act through, the frame to resolve in on
+    it (``None``: its document) and the element (``frame_reach.Reached``)."""
+
+    @property
+    def tab(self) -> Tab: ...
+    @property
+    def scope(self) -> str | None: ...
+    @property
+    def element(self) -> Element: ...
+
 
 #: ``{id(tab): frame id}`` of the frames the running call resolves in. A tab is
 #: unhashable (nodriver's ``Connection`` defines ``__eq__`` and no ``__hash__``), so

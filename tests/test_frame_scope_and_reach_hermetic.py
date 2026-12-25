@@ -426,3 +426,162 @@ def test_no_wanted_frame_matches_every_frame():
 )
 def test_given_reads_a_blank_frame_as_none_given(given, expected):
     assert frame_reach.given(given) == expected
+
+
+# ----------------------------------- what a call that is refused tells the caller to pass
+
+
+async def test_the_refusal_names_the_frame_and_the_exact_frame_value_to_pass(quick):
+    asked, frames = quick
+    page = _Page()
+    frames(page, own=False, url="https://evil.example:8443/widget?token=secret")
+
+    with pytest.raises(ToolError, match="another origin") as caught:
+        await frame_reach.find(page, "#pw", None, 0.1, _nothing)
+
+    message = str(caught.value)
+    assert 'frame="evil.example"' in message
+    assert "https://evil.example:8443/widget" in message
+    assert "secret" not in message  # a query can hold a token
+
+
+async def test_the_frame_value_is_narrowed_until_it_names_only_that_frame(
+    quick, monkeypatch
+):
+    """Two third-party frames on one host: the host alone would be refused as
+    ambiguous, so the value the refusal suggests includes the path."""
+    page = _Page()
+    one = frame_reach._Frame(page, "f1", "https://evil.example/pay", "f1", False)
+    two = frame_reach._Frame(page, "f2", "https://evil.example/ads", "f2", False)
+    other = frame_reach._Frame(page, "f3", "https://other.example/x", "f3", False)
+    srcdoc = frame_reach._Frame(page, "f4", "about:srcdoc", "f4", False)
+
+    async def listing(_tab):
+        return [one, two, other, srcdoc]
+
+    async def match(frame, selector, resolve):
+        return None if frame.frame_id == "f2" else "the-element"
+
+    monkeypatch.setattr(frame_reach, "_frames", listing)
+    monkeypatch.setattr(frame_reach, "_match", match)
+
+    with pytest.raises(ToolError, match="another origin") as caught:
+        await frame_reach.find(page, "#pw", None, 0.05, _nothing)
+
+    message = str(caught.value)
+    assert 'frame="evil.example/pay"' in message
+    assert 'frame="other.example"' in message
+    assert 'frame="about:srcdoc"' in message
+    assert "evil.example/ads" not in message  # it did not match the selector
+    # and every value names its own frame, and no other one
+    for wanted, who in (
+        ("evil.example/pay", "f1"),
+        ("other.example", "f3"),
+        ("about:srcdoc", "f4"),
+    ):
+        assert [
+            f.frame_id
+            for f in (one, two, other, srcdoc)
+            if frame_reach._named(f, wanted)
+        ] == [who]
+
+
+async def test_locate_answers_none_when_nothing_is_there_and_find_raises(
+    quick, monkeypatch
+):
+    asked, frames = quick
+    page = _Page()
+    frames(page, own=True, url="https://a.example/own")
+
+    async def match(frame, selector, resolve):
+        return None
+
+    monkeypatch.setattr(frame_reach, "_match", match)
+
+    assert await frame_reach.locate(page, "#pw", None, 0.05, _nothing) is None
+    with pytest.raises(ToolError, match=r"^Select element not found: #pw$"):
+        await frame_reach.find(page, "#pw", None, 0.05, _nothing, noun="Select element")
+
+
+async def test_an_element_the_caller_does_not_accept_is_not_a_match(quick):
+    """``wait_for_element`` waits for an element that is visible, or holds a text: the
+    element a frame has but not in that state is not the one waited for, in the page
+    or in a frame."""
+    asked, frames = quick
+    page = _Page()
+    frames(page, own=True, url="https://a.example/own")
+    seen: list[str | None] = []
+
+    async def accept(at):
+        seen.append(at.url)
+        return (
+            at.url is not None
+        )  # the page's element is not in the state; the frame's is
+
+    async def own(tab, selector, timeout=0):
+        return "the-page-element"
+
+    reached = await frame_reach.locate(page, "#pw", None, 0.2, own, accept=accept)
+
+    assert reached.element == "the-element"
+    assert reached.url == "https://a.example/own"
+    assert seen[0] is None and seen[-1] == "https://a.example/own"
+
+
+# ------------------------------------- the whole-call limit follows the caller's wait
+
+
+@pytest.fixture
+def limits(monkeypatch):
+    """Every tool of the section, with its tab and its whole-call limit captured."""
+    from stealth_chrome_devtools_mcp.embedded import tool_runtime as rt
+    from stealth_chrome_devtools_mcp.embedded.tool_sections import element_interaction
+
+    seen: list[float] = []
+
+    async def tab_of(manager, instance_id):
+        return object()
+
+    async def capture(coro, timeout=0, instance_id=""):
+        coro.close()
+        seen.append(timeout if timeout > 0 else rt.CDP_OPERATION_TIMEOUT)
+        return []
+
+    monkeypatch.setattr(element_interaction, "_require_tab", tab_of)
+    monkeypatch.setattr(rt, "_with_cdp_timeout", capture)
+    return element_interaction, seen
+
+
+async def test_a_wait_never_uses_up_the_whole_call_limit_it_runs_in(limits, tmp_path):
+    """``click_element(timeout=40000)`` waited 40 s inside the default 30 s limit and
+    answered a timeout, never the frame pass that follows the wait. The limit is the
+    wait plus time for the frames, whatever the wait is, for every tool that has one."""
+    section, seen = limits
+    source = tmp_path / "s.txt"
+    source.write_text("x")
+    wait, reserve = 60.0, 10.0
+
+    for name, make in (
+        ("click_element", lambda: section.click_element("i", "#a", timeout=60_000)),
+        ("wait_for_element", lambda: section.wait_for_element("i", "#a", 60_000)),
+        (
+            "upload_file",
+            lambda: section.upload_file("i", "#a", str(source), timeout=60_000),
+        ),
+    ):
+        seen.clear()
+        await make()
+        assert seen[-1] >= wait + reserve, name
+
+    default = element_resolution._DEFAULT_WAIT_SECONDS
+    for name, make in (
+        ("type_text", lambda: section.type_text("i", "#a", "x")),
+        ("type_secret", lambda: section.type_secret("i", "#a", str(source))),
+        ("paste_text", lambda: section.paste_text("i", "#a", "x")),
+        ("select_option", lambda: section.select_option("i", "#a", value="b")),
+        ("get_element_state", lambda: section.get_element_state("i", "#a")),
+        ("query_elements", lambda: section.query_elements("i", "#a")),
+    ):
+        seen.clear()
+        await make()
+        assert seen[-1] >= default + reserve, name
