@@ -263,6 +263,19 @@ FAKEGLE_LOGIN = """<h1>Sign in to Shop</h1>
 <p><a id=fg href="__OTHER__/authorize?back=__MAIN__/callback">Continue with Fakegle</a></p>
 <p><a href="/about">About</a></p>"""
 
+#: The same page as a single-page app draws it: a "Sign in" link of its own (the page's
+#: help for signing in) at once, and the provider's button 1.5 s later. A walk that leaves
+#: by the link at the first read never sees the button.
+FAKEGLE_LATE = """<h1>Sign in to Shop</h1>
+<p><a href="/signin-help">Sign in help</a></p>
+<div id=late></div>
+<script>
+setTimeout(() => {
+  document.getElementById('late').innerHTML =
+    '<p><a id=fg href="__OTHER__/authorize?back=__MAIN__/callback">Continue with Fakegle</a></p>';
+}, 1500);
+</script>"""
+
 #: shape -> the body of its ``/<shape>/login`` page (signed out).
 LOGIN_PAGES = {
     "single": ONE_FORM,
@@ -287,6 +300,7 @@ LOGIN_PAGES = {
     "newegg_register_only": ONE_FORM,
     "newegg_frame": NEWEGG_FRAME_TOP,
     "provider_site": FAKEGLE_LOGIN,
+    "provider_site_late": FAKEGLE_LATE,
     "provider_frame": '<iframe src="__OTHER__/gsi/button" width=300 height=60></iframe>',
     "identity_site": ONE_FORM,  # never shown: ``login_bed_identity`` serves its pages
 }
@@ -336,6 +350,8 @@ class Bed:
             threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def stop(self) -> None:
+        if self.idp is not None and hasattr(self.idp, "release"):
+            self.idp.release.set()  # a request the page never got an answer to
         for server in (self.main, self.other, self.identity):
             if server is not None:
                 server.shutdown()

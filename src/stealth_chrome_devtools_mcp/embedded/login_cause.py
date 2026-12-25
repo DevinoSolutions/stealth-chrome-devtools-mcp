@@ -58,7 +58,8 @@ CAUSES: dict[str, str] = {
     # a provider login that stores no password (``login_provider_account``): the
     # browser's own session at the provider is used, and nothing is ever typed there
     "provider_button_missing": "the site shows no button for signing in with the "
-    "provider, so nothing was pressed",
+    "provider (or the page its sign-in sent the browser to shows none the flow can "
+    "read), so nothing was pressed",
     "provider_signed_out": "the browser is not signed in at the provider, so nothing "
     "was pressed or typed there",
     "provider_account_missing": "the provider does not offer the account this login "

@@ -27,6 +27,7 @@ other listener). The chain, as a person sees it:
 from __future__ import annotations
 
 import secrets
+import threading
 import urllib.parse
 
 SIGN_IN = """<h1>Seller sign in</h1>
@@ -98,6 +99,7 @@ LATE_IDENTITY = """<ul>
 __BUTTON__</p>
 </form>
 <p id=hint></p>
+__FRAME__
 </template>
 <script>
 setTimeout(() => {
@@ -127,6 +129,15 @@ window.addEventListener('unload', () => {
 });
 </script>"""
 
+#: A frame of ANOTHER SITE (``localhost`` is not the bed's ``127.0.0.1``, so Chrome serves it
+#: from its own process, as it does a Google or reCAPTCHA frame) that the app adds as it
+#: draws, whose page never arrives: a read of a frame that is still loading may never be
+#: answered.
+HUNG_FRAME = (
+    '<iframe src="http://localhost:__IDPPORT__/hang" width=300 height=80 '
+    'title="Sign in with Fakegle helper"></iframe>'
+)
+
 #: The pages the late identity page links to, which a login must never ask for.
 FOOTER_PATHS = ("/terms", "/privacy", "/notice", "/contact", "/find-id")
 
@@ -150,6 +161,7 @@ class IdentitySite:
         late_s: float = 0.0,
         button: bool = True,
         unload_s: float = 0.0,
+        hung_frame: bool = False,
     ) -> None:
         """``late_s`` > 0 serves the page as a React app draws it: the footer's links at
         load and the rest ``late_s`` seconds later, with the provider button among them
@@ -159,6 +171,9 @@ class IdentitySite:
         self.late_s = late_s
         self.button = button
         self.unload_s = unload_s
+        self.hung_frame = hung_frame
+        #: set to let a request the page never gets an answer to go (the bed stops)
+        self.release = threading.Event()
         self.tickets: set[str] = set()
 
     def _fill(self, body: str, bed) -> str:
@@ -221,6 +236,12 @@ class IdentitySite:
                 page = LATE_IDENTITY.replace(
                     "__BUTTON__", LATE_BUTTON if self.button else ""
                 ).replace("__LATE_MS__", str(int(self.late_s * 1000)))
+                page = page.replace(
+                    "__FRAME__",
+                    HUNG_FRAME.replace("__IDPPORT__", str(bed.identity.server_port))
+                    if self.hung_frame
+                    else "",
+                )
             else:
                 page = IDENTITY
             if self.unload_s:
@@ -230,6 +251,9 @@ class IdentitySite:
             page = page.replace("__TRUSTED__", TRUSTED).replace("__GO__", go)
             page = self._fill(page, bed)
             return handler._send(200, page, title="Sign in")
+        if path == "/hang":
+            self.release.wait(120)  # the answer never comes (until the bed stops)
+            return handler._send(200, "late", title="Late")
         if path == "/popup/foreign":
             return handler._send(
                 200, "a page that is not the provider's", title="Other"

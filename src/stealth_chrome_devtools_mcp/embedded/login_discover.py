@@ -40,6 +40,17 @@ there) is a :class:`Blocked` instead, so the caller can say which host and the c
 that allows it: a login admits no host of its own accord (``vault_site``). A failure of
 the MECHANISM (the browser refused a step) raises ``ToolError``.
 
+**A walk after a button** (:attr:`Ops.found`, a provider login's "Continue with ...")
+reads a page while it is still being drawn (:class:`_Look`): a single-page app shows its
+footer first and its controls a moment later, in no fixed time. Such a page is read
+every poll until the button matches, for at least :data:`WAIT_S` and, while what it
+shows keeps changing, until it has shown the same for :data:`DRAW_S` (never past
+:data:`DRAW_MAX_S`); a link is followed only once it has (a page's own "Sign in" link is
+no reason to leave before its button was drawn); and one read of the page that never
+answers (a CDP call has no bound of its own) is given up after :data:`READ_S` and the
+page read again, so it cannot hold the walk until its budget. A walk after a form is
+exactly what it was.
+
 It does not import ``login_flow``: that hands it the tab, the navigation, the URL read
 and the gate as an :class:`Ops`.
 """
@@ -49,7 +60,7 @@ from __future__ import annotations
 import asyncio
 import time
 import urllib.parse
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, TypeVar, cast
 
 from nodriver.core.connection import ProtocolException
 
@@ -62,6 +73,8 @@ if TYPE_CHECKING:
 
     from nodriver import Tab
 
+_T = TypeVar("_T")
+
 #: How many sign-in links or buttons are followed on the way to a form.
 HOPS = 3
 #: How long each page is given to show a form or a link.
@@ -71,6 +84,17 @@ POLL_S = 0.4
 #: fallback of one that has: it runs after that URL had its own wait, so it gets less.
 #: ``login_flow`` keeps each of them plus a two-step typing inside its login budget.
 SITE_BUDGET_S = 45.0
+#: A walk after a button (:attr:`Ops.found`): a page is read for longer than
+#: :data:`WAIT_S` while it is still changing, and a link is followed only once the page
+#: has shown the same controls for :data:`DRAW_S`; no page is waited for past
+#: :data:`DRAW_MAX_S`.
+DRAW_S = 2.0
+DRAW_MAX_S = 25.0
+#: How long one read of the page (the form probe, the button question, the controls) may
+#: take before it is given up and the page is read again at the next poll.
+READ_S = 5.0
+#: What :func:`_bounded` answers for a read that was given up.
+_LOST = object()
 #: Why a walk reached no form, when the site's own pages offered none, and the end of
 #: the sentence for a page that went to another domain's host (``login_pin`` tells the
 #: two apart from the others by these).
@@ -211,49 +235,148 @@ async def _wanted(ops: Ops, kind: str) -> bool:
     return await ops.found(ops.tab)
 
 
+class _Look:
+    """What the polls of ONE page remember: the best weak form and the blocked way on
+    so far, and (for a walk after a button, :attr:`Ops.found`) what the page shows and
+    since when, which is how a page still drawing is told from one that is done."""
+
+    def __init__(self, ops: Ops) -> None:
+        self.provider = ops.found is not None
+        self.began = self.changed = time.monotonic()
+        self.weak: Found | None = None
+        self.blocked: Blocked | None = None
+        self.shown: tuple[object, ...] | None = None
+        self.drawn = False
+
+    def note(self, url: str, records: list[dict[str, object]]) -> None:
+        """Remember what the page shows now; a page that shows something different from
+        the last poll is still being drawn."""
+        shown = (url, *(_key(record) for record in records))
+        if shown != self.shown:
+            self.shown, self.changed = shown, time.monotonic()
+        self.drawn = bool(records)
+
+    def calm(self) -> bool:
+        """The page shows controls and has shown the same for :data:`DRAW_S`."""
+        return self.drawn and time.monotonic() - self.changed >= DRAW_S
+
+    def over(self) -> bool:
+        """The page's time is up: :data:`WAIT_S` after it was reached and, for a walk
+        after a button, never before the page has stopped changing for :data:`DRAW_S`
+        (a page that draws its controls one after the other has no fixed time), and
+        never later than :data:`DRAW_MAX_S`."""
+        now = time.monotonic()
+        if now >= self.began + DRAW_MAX_S:
+            return True
+        until = self.began + WAIT_S
+        if self.provider:
+            until = max(until, self.changed + DRAW_S)
+        return now >= until
+
+
+async def _bounded(awaitable: Awaitable[_T]) -> _T | object:
+    """The answer of one read of the page, or :data:`_LOST` when Chrome did not give it
+    within :data:`READ_S`. A CDP call has no bound of its own (``login_flow.sealed``),
+    and one read that never returns would hold the poll, and with it the whole walk,
+    until the walk's budget ran out; it is one poll lost, and the page is read again."""
+    bound = asyncio.timeout(READ_S)
+    try:
+        async with bound:
+            return await awaitable
+    except TimeoutError:
+        if not bound.expired():
+            raise
+        login_trace.note(read_lost=True)
+        return _LOST
+
+
+def _refusal(ops: Ops, url: str) -> Blocked | str | None:
+    """Why the walk may not read ``url`` (a host of the site the gate does not allow,
+    or a host outside the site), else ``None``."""
+    if ops.allowed(url):
+        return None
+    if host := _held(ops, url):
+        return Blocked(host)
+    named = login_trace.page_text(vault_site.https_host(url) or "", 60)
+    return f"the page moved to {named + ', ' if named else ''}{OUTSIDE}"
+
+
+async def _read(
+    ops: Ops, hop: int, url: str
+) -> Found | tuple[dict[str, bool], str, list[dict[str, object]]] | None:
+    """One reading of the page at ``url``: the :class:`Found` when it is the page the
+    walk is after, else its probe, its kind and its controls; ``None`` when a read was
+    lost (:func:`_bounded`) or the page changed under the reading."""
+    state = await _bounded(login_form.probe(ops.tab))
+    if state is _LOST:
+        return None
+    probe = cast("dict[str, bool]", state)
+    login_trace.fields(probe)
+    if (await ops.main())[0] != url:  # a page that changed under the read is re-read
+        return None
+    kind = _kind(probe, hop)
+    wanted = kind == "form" if ops.found is None else await _bounded(ops.found(ops.tab))
+    if wanted is _LOST:
+        return None
+    if wanted:
+        return Found(probe, url, url)
+    records = await _bounded(login_form.link_records(ops.tab))
+    if records is _LOST:
+        return None
+    return probe, kind, cast("list[dict[str, object]]", records)
+
+
+async def _look(
+    ops: Ops,
+    trusted: Container[str],
+    followed: set[tuple[object, ...]],
+    hop: int,
+    look: _Look,
+) -> Found | dict[str, object] | Blocked | str | None:
+    """One poll of the page: what ends the wait (its form or the button, the link to
+    follow, a refusal), else ``None``."""
+    url, _loader = await ops.main()
+    ops.land(url)
+    if (refused := _refusal(ops, url)) is not None:
+        return refused
+    if look.weak is not None and look.weak.url != url:
+        look.weak = None
+    seen = await _read(ops, hop, url)
+    if seen is None or isinstance(seen, Found):
+        return seen
+    state, kind, records = seen
+    look.note(url, records)
+    ranked = login_form.rank_links(
+        records, lambda href, here=url: _link_ok(href, here, trusted, ops.allowed)
+    )
+    fresh = [record for record in ranked if _key(record) not in followed]
+    _noted(records, fresh)
+    # A walk after a button leaves a page for a link only once the page is done being
+    # drawn: the button it is after may be one of the controls still to come.
+    if fresh and (not look.provider or look.calm() or look.over()):
+        return fresh[0]
+    look.blocked = _blocked_link(ops, records) or look.blocked
+    if kind == "weak":
+        look.weak = Found(state, url, url)
+    return None
+
+
 async def _page(
     ops: Ops, trusted: Container[str], followed: set[tuple[object, ...]], hop: int
 ) -> Found | dict[str, object] | Blocked | str:
     """Poll the page for up to :data:`WAIT_S`: its form (a :class:`Found`), else the
     likeliest not-yet-followed sign-in link, else why there is neither (a
     :class:`Blocked` when the way on leads to a host of the site the gate does not
-    allow, else a sentence)."""
+    allow, else a sentence). For a walk after a button (:attr:`Ops.found`) the page
+    keeps being read while it is still drawing (:class:`_Look`)."""
     ops.at("looking for the sign-in form or link")
-    deadline = time.monotonic() + WAIT_S
-    weak: Found | None = None
-    blocked: Blocked | None = None
+    look = _Look(ops)
     while True:
-        url, _loader = await ops.main()
-        ops.land(url)
-        if not ops.allowed(url):
-            if host := _held(ops, url):
-                return Blocked(host)
-            named = login_trace.page_text(vault_site.https_host(url) or "", 60)
-            return f"the page moved to {named + ', ' if named else ''}{OUTSIDE}"
-        state = await login_form.probe(ops.tab)
-        login_trace.fields(state)
-        if weak is not None and weak.url != url:
-            weak = None
-        if (await ops.main())[
-            0
-        ] == url:  # a page that changed under the read is re-read
-            kind = _kind(state, hop)
-            if await _wanted(ops, kind):
-                return Found(state, url, url)
-            records = await login_form.link_records(ops.tab)
-            ranked = login_form.rank_links(
-                records,
-                lambda href, here=url: _link_ok(href, here, trusted, ops.allowed),
-            )
-            fresh = [record for record in ranked if _key(record) not in followed]
-            _noted(records, fresh)
-            if fresh:
-                return fresh[0]
-            blocked = _blocked_link(ops, records) or blocked
-            if kind == "weak":
-                weak = Found(state, url, url)
-        if time.monotonic() >= deadline:
-            return weak or blocked or NO_FORM
+        step = await _look(ops, trusted, followed, hop, look)
+        if step is not None:
+            return step
+        if look.over():
+            return look.weak or look.blocked or NO_FORM
         await asyncio.sleep(POLL_S)
 
 

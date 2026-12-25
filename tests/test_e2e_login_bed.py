@@ -590,6 +590,15 @@ PROVIDER_CASES = [
         never=("/authorize",),
     ),
     ProviderCase(
+        "the_button_is_drawn_after_the_pages_own_sign_in_link",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OWNER,),
+        shape="provider_site_late",
+        never=("/signin-help",),
+    ),
+    ProviderCase(
         "the_site_is_already_signed_in",
         "already_logged_in",
         "signed_in",
@@ -708,6 +717,8 @@ class IdentityCase:
     says: tuple[str, ...] = ()  #: what the detail must hold
     never_says: tuple[str, ...] = ()  #: what the detail must not hold
     unload_s: float = 0.0  #: the identity page takes this long to unload when closed
+    hung_frame: bool = False  #: the drawn page adds a frame of another site that hangs
+    asked: tuple[str, ...] = ()  #: paths the page must have requested (its own frames)
 
 
 #: How long after it loads the late identity page draws its controls (a real portal's was
@@ -805,6 +816,18 @@ IDENTITY_CASES = [
         never_says=("--login-url",),
     ),
     IdentityCase(
+        "a_frame_of_another_site_that_never_loads_is_added_as_the_page_draws",
+        "redirect",
+        "logged_in",
+        "signed_in",
+        True,
+        picked=(fakegle.OWNER,),
+        never=(*UNTOUCHED, *identity.FOOTER_PATHS),
+        late_s=LATE_DRAW_S,
+        hung_frame=True,
+        asked=("/hang",),
+    ),
+    IdentityCase(
         "an_identity_page_that_is_slow_to_unload_still_has_its_tab_closed",
         "redirect",
         "needs_user",
@@ -854,7 +877,9 @@ async def _pages_back_to(iid, before: list[str]) -> list[str]:
 async def test_provider_through_an_identity_host(case, bed_for, monkeypatch):
     bed = bed_for("identity_site")
     bed.provider = fakegle.FakeProvider()
-    bed.idp = identity.IdentitySite(case.mode, case.late_s, case.button, case.unload_s)
+    bed.idp = identity.IdentitySite(
+        case.mode, case.late_s, case.button, case.unload_s, case.hung_frame
+    )
     monkeypatch.setitem(login_providers.PROVIDERS, "fakegle", _fakegle(bed))
     entry = {
         "kind": "provider",
@@ -902,6 +927,9 @@ async def test_provider_through_an_identity_host(case, bed_for, monkeypatch):
     )
     wrong.extend(
         f"the detail holds {text!r}" for text in case.never_says if text in detail
+    )
+    wrong.extend(
+        f"{path} was never requested" for path in case.asked if not bed.fetched(path)
     )
     if "could not be closed" in detail:
         wrong.append("the answer says the login's tab could not be closed")
