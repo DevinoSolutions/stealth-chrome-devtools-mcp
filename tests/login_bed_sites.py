@@ -146,6 +146,47 @@ REGISTER = """<h1>Create account</h1><form method=post action="/__S__/register">
 <input type=password name=confirm autocomplete=new-password>
 <button type=submit>Create account</button></form>"""
 
+#: Newegg's seller sign-in, the shape the repo's own notes record (``test_login_frames``,
+#: ``frame_reach``, ``login_flow``): the TOP page holds NO input, and a script adds an
+#: iframe on ANOTHER host (``secure.newegg.com``) a moment later, with a one-time token
+#: in the query. A "CREATE A NEWEGG ACCOUNT" link sits beside it (a guess: the notes only
+#: say the partner home page has one).
+NEWEGG_FRAME_TOP = """<h1>Seller Portal</h1>
+<p><a href="/__S__/register">CREATE A NEWEGG ACCOUNT</a></p><script>
+setTimeout(() => {
+  const f = document.createElement('iframe');
+  f.src = '__OTHER__/signin?tk=one-time&lang=en-us'; f.width = 420; f.height = 320;
+  document.body.appendChild(f);
+}, 800);
+</script>"""
+
+#: The frame's document: it loads EMPTY and draws an email-first form 1200 ms later, and
+#: beside it the inputs a fraud vendor plants for a bot to fill (named, with the email
+#: field and its button, as ``test_login_frames.NEWEGG`` measured them). Enter on the
+#: email swaps it for the password step (a guess: the notes do not record that step's
+#: markup), which signs the TOP page in.
+NEWEGG_SIGN_IN = """<div id=slot></div><script>
+const traps = `<div style="position:absolute;left:-9999px;top:-9999px">
+<input id=_bcn_username type=text name=username autocomplete=off>
+<input id=_bcn_password type=password name=password autocomplete=off>
+<input id=_bcn_email type=email name=email autocomplete=off></div>`;
+setTimeout(() => {
+  slot.innerHTML = traps + `<form id=f><input id=e type=email name=signEmail
+    autocomplete="username webauthn"><button id=signInSubmit>SIGN IN</button></form>`;
+  f.onsubmit = (ev) => {
+    ev.preventDefault();
+    const user = e.value;
+    setTimeout(() => {
+      slot.innerHTML = traps + `<form id=g method=post action="/pass" target=_top>
+        <input type=hidden name=username id=who><input id=p type=password
+        name=password autocomplete=current-password>
+        <button type=submit>SIGN IN</button></form>`;
+      who.value = user;
+    }, 150);
+  };
+}, 1200);
+</script>"""
+
 #: REPORTED (amazon, 2026-12-23), APPROXIMATE: the report gives the path (home,
 #: account page, password re-entry page) and not the links' words. A signed-in
 #: visitor is shown their name and a way out on every page, and the sign-in page
@@ -184,8 +225,9 @@ LOGIN_PAGES = {
     "frame_cross_origin": '<iframe src="__OTHER__/form" width=500 height=300></iframe>',
     "newegg_both": ONE_FORM,
     "newegg_register_only": ONE_FORM,
+    "newegg_frame": NEWEGG_FRAME_TOP,
 }
-SHAPES = (*LOGIN_PAGES, "reauth")
+SHAPES = (*LOGIN_PAGES, "reauth", "reauth_page")
 
 
 class Bed:
@@ -285,7 +327,17 @@ def _handler(bed: Bed):
                 return self._send(200, fill(SECURITY_QUESTION), title="Security")
             if sub == "register":
                 return self._send(200, fill(REGISTER), title="Create account")
-            if shape.startswith("newegg") and sub == "":
+            if shape == "newegg_frame" and sub == "signin":  # the frame's document
+                return self._send(200, NEWEGG_SIGN_IN, title="Sign in")
+            if shape.startswith("newegg") and sub == "" and shape != "newegg_frame":
+                if (
+                    signed_in
+                ):  # sellerportal's home shows the session (partner's does not)
+                    return self._send(
+                        200,
+                        '<a href="/home">Your account</a> <a href="/signout">Sign out</a>',
+                        title="Home",
+                    )
                 link = (
                     '<p><a href="/login">Sign In</a></p>'
                     if shape == "newegg_both"
@@ -294,7 +346,7 @@ def _handler(bed: Bed):
                 return self._send(
                     200, fill(NEWEGG_HOME.replace("__LINK__", link)), title="Home"
                 )
-            if shape == "reauth":
+            if shape.startswith("reauth"):
                 if sub == "":
                     body = REAUTH_HOME_IN if signed_in else REAUTH_HOME_OUT
                     return self._send(200, fill(body), title="Shop")
@@ -354,7 +406,10 @@ def _handler(bed: Bed):
                 return self._go("/login/loginsecurityanswers")
             if shape in ("mfa", "mfa_passthrough"):
                 return self._go("/mfa")
-            if shape == "frame_cross_origin":  # back to the page's own origin
+            if shape in (
+                "frame_cross_origin",
+                "newegg_frame",
+            ):  # back to the top origin
                 return self._go(bed.url("/home"), [self._session(shape)])
             return self._go("/home", [self._session(shape)])
 

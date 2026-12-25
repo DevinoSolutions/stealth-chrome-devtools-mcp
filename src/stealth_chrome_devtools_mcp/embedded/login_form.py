@@ -254,7 +254,7 @@ const errors = () => Array.from(document.querySelectorAll(
     + login_identifier.JS
     + """
 const usernames = () => {
-    const direct = inputs.filter((el) => !isOtp(el) && textual(el) && named(el));
+    const direct = hintedUsernames();
     if (direct.length) return direct;
     if (!passwords.length) return identifierFirst();
     const password = passwords[0];

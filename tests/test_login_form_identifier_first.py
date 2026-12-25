@@ -117,6 +117,28 @@ PAGES = {
       <button type=submit>Mot de passe oubli&eacute;</button></form>""",
     "/forgot-es": """<form action="/a"><input type=text name=correo>
       <button type=submit>Olvid&eacute; mi contrase&ntilde;a</button></form>""",
+    # a ``type=email`` box is a username only when the page can send it: an email box
+    # outside any form, or in a form that is a newsletter or sign-up, is neither (2026-12-24)
+    "/stray-email": """<h1>Home</h1><input type=email name=email
+      placeholder="Enter your email"><a href="/register">CREATE A NEWEGG ACCOUNT</a>""",
+    "/stray-email-button": """<input type=email placeholder="Your email">
+      <button type=button>Continue</button>""",
+    "/stray-email-hidden-twins": """<input type=email name=email>
+      <input type=text name=h1 style="display:none">
+      <input type=text name=h2 style="visibility:hidden">""",
+    "/newsletter-typed-email": """<form action="/a"><input type=email name=email>
+      <button type=submit>Subscribe</button></form>""",
+    "/newsletter-typed-action": """<form action="/newsletter" method=post>
+      <input type=email name=email><button type=submit>Go</button></form>""",
+    "/signup-typed-email-es": """<form action="/a"><input type=email name=email>
+      <button type=submit>Registrarse</button></form>""",
+    "/signup-typed-email-fr": """<form action="/a"><input type=email name=courriel>
+      <button type=submit>S'inscrire</button></form>""",
+    "/signup-typed-email-de": """<form action="/a"><input type=email name=email>
+      <button type=submit>Jetzt registrieren</button></form>""",
+    "/join-typed-path": """<form action="/join" method=post><input type=email
+      name=email><button type=submit>Next</button></form>""",
+    "/hinted-outside-form": """<input type=email name=email autocomplete=username>""",
     # a form that already has a password field: the old rule, unchanged
     "/with-password": """<form action="/a"><input type=text id=u name=whatever>
       <input type=password id=p><button type=submit>Sign in</button></form>""",
@@ -236,6 +258,43 @@ async def test_a_lone_text_field_that_is_not_an_identifier_form_is_not_the_form(
         found = await login_form.find_field(tab, "username")
     assert state["username"] is False
     assert found is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/stray-email",
+        "/stray-email-button",
+        "/stray-email-hidden-twins",
+        "/newsletter-typed-email",
+        "/newsletter-typed-action",
+        "/signup-typed-email-es",
+        "/signup-typed-email-fr",
+        "/signup-typed-email-de",
+        "/join-typed-path",
+    ],
+)
+async def test_an_email_box_the_page_cannot_send_as_a_sign_in_is_not_the_form(
+    site, tmp_path, path
+):
+    """``type=email`` names an email address, not a sign-in: with no password field on
+    the page, it is the username only inside a form with a submit control that is not a
+    newsletter, sign-up or reset (2026-12-24, the bed's ``newegg_*`` shapes)."""
+    async with _tab_on(site, path, tmp_path) as tab:
+        state = await login_form.probe(tab)
+        found = await login_form.find_field(tab, "username")
+    assert state["username"] is False
+    assert state["username_strong"] is False
+    assert found is None
+
+
+async def test_an_email_box_that_says_it_is_the_username_is_one_wherever_it_is(
+    site, tmp_path
+):
+    async with _tab_on(site, "/hinted-outside-form", tmp_path) as tab:
+        state = await login_form.probe(tab)
+    assert state["username"] is True
+    assert state["username_strong"] is True
 
 
 async def test_the_decoy_beside_the_real_field_is_not_the_one_typed_into(
