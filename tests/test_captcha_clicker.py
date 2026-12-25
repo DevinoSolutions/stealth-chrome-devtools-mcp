@@ -1721,7 +1721,7 @@ class TestTools:
             "timestamp",
             "state",
         }
-        assert click["state"] == "unknown"  # a provider's click: nothing says
+        assert click["state"] == "pending"  # until a token (or a retry) says
 
     @pytest.mark.parametrize("seconds", [0.09, 30.01, 0, -1, math.nan])
     async def test_an_interval_out_of_range_is_refused(self, wired, call_tool, seconds):
