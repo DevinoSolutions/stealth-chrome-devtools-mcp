@@ -27,8 +27,9 @@ imports only the standard library.
 
 from __future__ import annotations
 
-import sys
 from typing import TYPE_CHECKING
+
+from stealth_chrome_devtools_mcp import secret_prompt
 
 if TYPE_CHECKING:
     import argparse
@@ -100,7 +101,7 @@ def _backend(args: argparse.Namespace) -> dict[str, object] | None:
     if args.ask_passphrase or not vault_mode.vault_exists():
         return None
     only = [FLAGS[f] for f in _PASSPHRASE_ONLY if getattr(args, f) is not None]
-    if only and not sys.stdin.isatty():
+    if only and not secret_prompt.has_terminal():
         raise _RefusedError(
             f"{', '.join(only)} change where the stored password is typed or what a "
             "model may see, so they need the passphrase, which only a person at a "
@@ -255,7 +256,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     from stealth_chrome_devtools_mcp.cli_login import _open, _RefusedError
     from stealth_chrome_devtools_mcp.embedded import vault_mode
 
-    if args.usernames and not sys.stdin.isatty():
+    if args.usernames and not secret_prompt.has_terminal():
         raise _RefusedError(
             "--usernames reads the usernames and hosts from the encrypted file, which "
             "needs the passphrase typed by a person at a terminal",

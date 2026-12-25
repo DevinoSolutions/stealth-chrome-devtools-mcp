@@ -34,8 +34,9 @@ library.
 
 from __future__ import annotations
 
-import sys
 from typing import TYPE_CHECKING, NamedTuple
+
+from stealth_chrome_devtools_mcp import secret_prompt
 
 if TYPE_CHECKING:
     import argparse
@@ -154,7 +155,7 @@ def ask(args: argparse.Namespace) -> str | None:
             )
         return str(method)
     said = method or args.via or args.user or args.login_url or args.password_stdin
-    if said or not sys.stdin.isatty():
+    if said or not secret_prompt.has_terminal():
         return None
     _fill(args, cli_login_site.ADD_QUESTIONS)  # the site first: the question names it
     rows = [(PASSWORD, "username and password")]
@@ -189,7 +190,9 @@ def _account(
 
     provider = PROVIDERS[key]
     have = accounts(provider, entries)
-    if not sys.stdin.isatty():  # nobody to ask: the only account, else a refusal
+    if (
+        not secret_prompt.has_terminal()
+    ):  # nobody to ask: the only account, else a refusal
         if len(have) == 1:
             return _warn_hosts(provider, have[0], entries)
         if have:

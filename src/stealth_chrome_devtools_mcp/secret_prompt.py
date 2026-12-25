@@ -57,6 +57,39 @@ class NoTerminalError(RuntimeError):
     """A secret was asked for and stdin is not a terminal, so nobody could type it."""
 
 
+def has_terminal() -> bool:
+    """THE one answer to "is there a terminal a person can type at": stdin is a
+    terminal and, on Windows, a real console. ``isatty`` is True there for ``NUL`` (a
+    character device), which is what an agent's subprocess tool gives as
+    ``stdin=DEVNULL``; a command that believed it waited for ever on the console."""
+    try:
+        if not sys.stdin.isatty():
+            return False
+    except (AttributeError, ValueError):
+        return False
+    if sys.platform != "win32":
+        return True
+    try:
+        descriptor = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):
+        return True  # no file behind it (a test double): isatty's word stands
+    return _is_console(descriptor)
+
+
+def _is_console(descriptor: int) -> bool:
+    import ctypes
+    import msvcrt
+
+    try:
+        handle = msvcrt.get_osfhandle(descriptor)
+        mode = ctypes.c_uint32()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))  # ty: ignore[unresolved-attribute]
+    except OSError:
+        return False  # a descriptor with no handle is no console
+    except AttributeError:
+        return True  # no Windows API here (a test double): isatty's word stands
+
+
 def _always() -> bool:
     return True
 
@@ -322,7 +355,7 @@ def _stderr_write(text: str) -> None:
 def read_secret(prompt: str) -> str:
     """The secret typed at *prompt*, shown as ``*``. Raises :class:`NoTerminalError`,
     before anything is written or read, when stdin is not a terminal."""
-    if not sys.stdin.isatty():
+    if not has_terminal():
         raise NoTerminalError(prompt)
     if sys.platform == "win32":
         return _read_windows(prompt)

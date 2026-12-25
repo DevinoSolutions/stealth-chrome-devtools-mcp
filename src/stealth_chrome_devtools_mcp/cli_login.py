@@ -278,7 +278,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
 
 
 def _require_terminal(what: str) -> None:
-    if not sys.stdin.isatty():
+    if not secret_prompt.has_terminal():
         raise _RefusedError(
             f"`stealthy login {what}` asks for the passphrase at a terminal and "
             "will not take it from a pipe or a script",
@@ -343,7 +343,7 @@ def _fill(
     would have asked for."""
     missing = {name: q for name, q in questions.items() if not getattr(args, name)}
     flags = [flag for flag, _question in missing.values()] + list(also)
-    if flags and not sys.stdin.isatty():
+    if flags and not secret_prompt.has_terminal():
         raise _missing(flags)
     for name, (flag, question) in missing.items():
         setattr(args, name, _ask(name, flag, question))

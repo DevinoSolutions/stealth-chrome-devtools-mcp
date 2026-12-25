@@ -42,8 +42,9 @@ file the whole of ``add``. Module scope imports only the standard library.
 
 from __future__ import annotations
 
-import sys
 from typing import TYPE_CHECKING
+
+from stealth_chrome_devtools_mcp import secret_prompt
 
 if TYPE_CHECKING:
     import argparse
@@ -195,7 +196,7 @@ def _ask_first_word(args: argparse.Namespace) -> None:
 
     if args.label or args.named_label or args.site or args.login_url or args.via:
         return
-    if not sys.stdin.isatty():
+    if not secret_prompt.has_terminal():
         need = ["SITE (amazon.ca or https://...)"]
         need += [] if args.user else ["--user"]
         need += [] if args.password_stdin else ["--password-stdin"]
@@ -280,7 +281,7 @@ def _free_label(
     from stealth_chrome_devtools_mcp import cli_style
     from stealth_chrome_devtools_mcp.cli_login import _ask, _RefusedError
 
-    if args.label in entries and args.derived and sys.stdin.isatty():
+    if args.label in entries and args.derived and secret_prompt.has_terminal():
         print(
             cli_style.warn(
                 f"a login named {args.label!r} already exists "
@@ -348,7 +349,7 @@ def _add_through(
         if outcome == cli_login_fleet.ADDED:
             return True
         if outcome == cli_login_fleet.EXISTS:
-            if not (args.derived and sys.stdin.isatty()):
+            if not (args.derived and secret_prompt.has_terminal()):
                 raise _RefusedError(_taken(args))
             print(cli_style.warn(f"a login named {args.label!r} already exists"))
             args.label = _ask(
@@ -390,7 +391,9 @@ def _look(args: argparse.Namespace, backend: dict[str, object]) -> None:
     keeps the site and ``www.`` and the person is told how to record more."""
     from stealth_chrome_devtools_mcp import cli_login_pin, cli_style
 
-    if not args.site_only or not sys.stdin.isatty():  # a walk needs a person to see it
+    if (
+        not args.site_only or not secret_prompt.has_terminal()
+    ):  # a walk needs a person to see it
         return
     print(
         cli_style.dim(
