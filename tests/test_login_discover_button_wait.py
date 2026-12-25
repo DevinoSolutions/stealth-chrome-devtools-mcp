@@ -140,7 +140,7 @@ async def test_a_page_that_never_stops_changing_is_given_up(scripted, monkeypatc
     assert time.monotonic() - began < 3
 
 
-async def test_a_read_that_never_answers_is_given_up(scripted, monkeypatch):
+async def test_a_poll_whose_read_never_answers_is_given_up(scripted, monkeypatch):
     """One CDP read has no bound of its own; it must not hold the walk until its
     budget (the first read of the controls here never returns)."""
     monkeypatch.setattr(login_discover, "READ_S", 0.15)

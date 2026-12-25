@@ -275,10 +275,12 @@ class _Look:
 
 
 async def _bounded(awaitable: Awaitable[_T]) -> _T | object:
-    """The answer of one read of the page, or :data:`_LOST` when Chrome did not give it
-    within :data:`READ_S`. A CDP call has no bound of its own (``login_flow.sealed``),
-    and one read that never returns would hold the poll, and with it the whole walk,
-    until the walk's budget ran out; it is one poll lost, and the page is read again."""
+    """The answer of one poll of the page (its reads, in :func:`_look`), or
+    :data:`_LOST` when Chrome did not give it within :data:`READ_S`. A CDP call has no
+    bound of its own (``login_flow.sealed``), and one read that never returns (a page
+    that has just added a frame of another site) would hold the poll, and with it the
+    whole walk, until the walk's budget ran out; it is one poll lost, and the page is
+    read again."""
     bound = asyncio.timeout(READ_S)
     try:
         async with bound:
@@ -305,25 +307,17 @@ async def _read(
     ops: Ops, hop: int, url: str
 ) -> Found | tuple[dict[str, bool], str, list[dict[str, object]]] | None:
     """One reading of the page at ``url``: the :class:`Found` when it is the page the
-    walk is after, else its probe, its kind and its controls; ``None`` when a read was
-    lost (:func:`_bounded`) or the page changed under the reading."""
-    state = await _bounded(login_form.probe(ops.tab))
-    if state is _LOST:
-        return None
-    probe = cast("dict[str, bool]", state)
+    walk is after, else its probe, its kind and its controls; ``None`` when the page
+    changed under the reading."""
+    probe = await login_form.probe(ops.tab)
     login_trace.fields(probe)
     if (await ops.main())[0] != url:  # a page that changed under the read is re-read
         return None
     kind = _kind(probe, hop)
-    wanted = kind == "form" if ops.found is None else await _bounded(ops.found(ops.tab))
-    if wanted is _LOST:
-        return None
+    wanted = kind == "form" if ops.found is None else await ops.found(ops.tab)
     if wanted:
         return Found(probe, url, url)
-    records = await _bounded(login_form.link_records(ops.tab))
-    if records is _LOST:
-        return None
-    return probe, kind, cast("list[dict[str, object]]", records)
+    return probe, kind, await login_form.link_records(ops.tab)
 
 
 async def _look(
@@ -372,9 +366,9 @@ async def _page(
     ops.at("looking for the sign-in form or link")
     look = _Look(ops)
     while True:
-        step = await _look(ops, trusted, followed, hop, look)
-        if step is not None:
-            return step
+        step = await _bounded(_look(ops, trusted, followed, hop, look))
+        if step is not _LOST and step is not None:
+            return cast("Found | dict[str, object] | Blocked | str", step)
         if look.over():
             return look.weak or look.blocked or NO_FORM
         await asyncio.sleep(POLL_S)

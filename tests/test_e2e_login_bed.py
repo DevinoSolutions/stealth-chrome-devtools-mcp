@@ -886,7 +886,7 @@ IDENTITY_CASES = [
         never_says=("--login-url",),
     ),
     IdentityCase(
-        "a_frame_of_another_site_that_never_loads_is_added_as_the_page_draws",
+        "the_page_adds_a_visible_frame_a_hidden_provider_frame_and_a_hidden_frame_that_never_loads",
         "redirect",
         "logged_in",
         "signed_in",

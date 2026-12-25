@@ -129,13 +129,15 @@ window.addEventListener('unload', () => {
 });
 </script>"""
 
-#: A frame of ANOTHER SITE (``localhost`` is not the bed's ``127.0.0.1``, so Chrome serves it
-#: from its own process, as it does a Google or reCAPTCHA frame) that the app adds as it
-#: draws, whose page never arrives: a read of a frame that is still loading may never be
-#: answered.
-HUNG_FRAME = (
-    '<iframe src="http://localhost:__IDPPORT__/hang" width=300 height=80 '
-    'title="Sign in with Fakegle helper"></iframe>'
+#: The three frames a real identity page adds as it draws, in the order it draws them: a
+#: visible frame of ANOTHER SITE (``localhost`` is not the bed's ``127.0.0.1``, so Chrome
+#: serves it from its own process, as it does a reCAPTCHA anchor), a HIDDEN frame on the
+#: provider's own origin (its session-check iframe), and a hidden frame of the page's own
+#: site whose page never arrives. A read into any of them may never be answered.
+FRAMES = (
+    '<iframe src="http://localhost:__IDPPORT__/recaptcha" width=256 height=60></iframe>'
+    '<iframe src="__OTHER__/o/oauth2/iframe" style="display:none"></iframe>'
+    '<iframe src="/hang" style="display:none"></iframe>'
 )
 
 #: The pages the late identity page links to, which a login must never ask for.
@@ -242,7 +244,9 @@ class IdentitySite:
                 ).replace("__LATE_MS__", str(int(self.late_s * 1000)))
                 page = page.replace(
                     "__FRAME__",
-                    HUNG_FRAME.replace("__IDPPORT__", str(bed.identity.server_port))
+                    FRAMES.replace(
+                        "__IDPPORT__", str(bed.identity.server_port)
+                    ).replace("__OTHER__", bed.url("", other=True))
                     if self.hung_frame
                     else "",
                 )
