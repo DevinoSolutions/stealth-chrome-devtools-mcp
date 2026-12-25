@@ -192,6 +192,7 @@ LOGIN_PAGES = {
     "newegg_both": ONE_FORM,
     "newegg_register_only": ONE_FORM,
     "provider_site": FAKEGLE_LOGIN,
+    "identity_site": ONE_FORM,  # never shown: ``login_bed_identity`` serves its pages
 }
 SHAPES = (*LOGIN_PAGES, "reauth")
 
@@ -206,11 +207,15 @@ class Bed:
         self.posts: list[dict[str, str]] = []
         self.sessions: set[str] = set()
         self.provider = None  #: a ``login_bed_provider.FakeProvider`` on ``other``
+        #: a ``login_bed_identity.IdentitySite``: the site's own pages, and the
+        #: identity host's on ``identity``
+        self.idp = None
         self.main: http.server.ThreadingHTTPServer | None = None
         self.other: http.server.ThreadingHTTPServer | None = None
+        self.identity: http.server.ThreadingHTTPServer | None = None
 
-    def url(self, path: str, *, other: bool = False) -> str:
-        server = self.other if other else self.main
+    def url(self, path: str, *, other: bool = False, identity: bool = False) -> str:
+        server = self.identity if identity else self.other if other else self.main
         assert server is not None
         return f"http://127.0.0.1:{server.server_port}{path}"
 
@@ -224,11 +229,12 @@ class Bed:
         handler = _handler(self)
         self.main = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
         self.other = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        for server in (self.main, self.other):
+        self.identity = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        for server in (self.main, self.other, self.identity):
             threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def stop(self) -> None:
-        for server in (self.main, self.other):
+        for server in (self.main, self.other, self.identity):
             if server is not None:
                 server.shutdown()
                 server.server_close()
@@ -272,10 +278,18 @@ def _handler(bed: Bed):
                 self.server.server_port == bed.other.server_port
             )
 
+        def _identity_request(self):
+            """Whether this request is for the identity host (the third listener)."""
+            return bed.idp is not None and (
+                self.server.server_port == bed.identity.server_port
+            )
+
         def do_GET(self):
             bed.gets.append(self.path)
             if self._provider_request():
                 return bed.provider.get(self, bed)
+            if self._identity_request():
+                return bed.idp.identity_get(self, bed)
             shape, sub = bed.shape, self.path.split("?")[0].strip("/")
 
             def fill(body):
@@ -286,6 +300,8 @@ def _handler(bed: Bed):
                 return self._send(200, "SIGNED-IN" if signed_in else "SIGNED-OUT")
             if sub == "grant":
                 return self._send(200, "granted", [self._session(shape)])
+            if bed.idp is not None and bed.idp.site_get(self, bed, sub, signed_in):
+                return None
             if sub == "callback" and bed.provider is not None:
                 code = dict(urllib.parse.parse_qsl(self.path.partition("?")[2]))
                 if code.get("code") in bed.provider.codes:
