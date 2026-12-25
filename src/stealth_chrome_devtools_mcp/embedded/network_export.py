@@ -18,6 +18,8 @@ from __future__ import annotations
 import base64
 from typing import TYPE_CHECKING
 
+from stealth_chrome_devtools_mcp.embedded import secret_registry
+
 if TYPE_CHECKING:
     from stealth_chrome_devtools_mcp.embedded.models import (
         NetworkRequest,
@@ -110,11 +112,14 @@ def request_record(req: NetworkRequest, hide: bool) -> dict[str, object]:
 
 
 def response_record(resp: NetworkResponse, hide: bool) -> dict[str, object]:
+    # A site can echo a typed secret, and base64 hides it from the mask the file gets
+    # last: the body is masked as bytes BEFORE it is encoded.
+    body = secret_registry.redact_bytes(resp.body) if resp.body else None
     return {
         "request_id": resp.request_id,
         "status": resp.status,
         "headers": redacted_headers(resp.headers, hide),
         "content_type": resp.content_type,
-        "body": base64.b64encode(resp.body).decode("utf-8") if resp.body else None,
+        "body": base64.b64encode(body).decode("utf-8") if body else None,
         "timestamp": resp.timestamp.isoformat(),
     }

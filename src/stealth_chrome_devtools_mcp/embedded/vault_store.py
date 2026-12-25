@@ -242,8 +242,9 @@ def _validate_provider_entry(
 def password_problem(value: object) -> str | None:
     """Why *value* cannot be a password the backend takes without the passphrase, else
     ``None``: not text, not :data:`PASSWORD_MIN` to :data:`PASSWORD_MAX` characters
-    (shorter cannot be masked from a log; longer is not a password), or a word the
-    server's own answers are made of (masking it would blank those answers). The
+    (shorter cannot be masked from a log; longer is not a password), or too ordinary to
+    mask (4-7 lowercase letters, or a piece of a word the server's own answers are made
+    of: masking it would rewrite every URL and answer that carries it). The
     sentence names the rule, never the value, so it may be told to a caller whatever
     was sent."""
     if not isinstance(value, str) or not PASSWORD_MIN <= len(value) <= PASSWORD_MAX:

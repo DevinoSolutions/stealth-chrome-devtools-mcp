@@ -22,9 +22,9 @@ MARKER = "Mk7-lifetime-marker-5d2"
 
 @pytest.fixture(autouse=True)
 def _empty_registry():
-    secret_registry.clear()
+    secret_registry.clear(timed=True)
     yield
-    secret_registry.clear()
+    secret_registry.clear(timed=True)
 
 
 def test_a_timed_secret_is_masked_until_its_deadline_and_not_after():
@@ -49,10 +49,31 @@ def test_the_longer_of_two_deadlines_wins():
     assert secret_registry.redact(MARKER) == secret_registry.MASK
 
 
-def test_clear_forgets_a_timed_secret_with_the_rest():
+def test_a_vault_lock_leaves_a_timed_secret_masked_until_its_own_deadline():
+    """A file secret typed two minutes before a lock is still in the page, in a network
+    record and in a script's reach: the lock forgets the VAULT's values, not it."""
+    vault_owned = "Vt9-vault-owned-value-2e8"
+    secret_registry.register(vault_owned)
     secret_registry.register_for(MARKER, 60)
 
+    secret_registry.clear()  # what vault_store.lock() calls
+
+    assert secret_registry.redact(MARKER) == secret_registry.MASK
+    assert secret_registry.redact(vault_owned) == vault_owned
+
+
+def test_clear_timed_forgets_a_timed_secret_too():
+    secret_registry.register_for(MARKER, 60)
+
+    secret_registry.clear(timed=True)
+
+    assert secret_registry.redact(MARKER) == MARKER
+
+
+def test_a_timed_secret_still_expires_after_a_clear():
+    secret_registry.register_for(MARKER, 0.3)
     secret_registry.clear()
+    time.sleep(0.7)
 
     assert secret_registry.redact(MARKER) == MARKER
 

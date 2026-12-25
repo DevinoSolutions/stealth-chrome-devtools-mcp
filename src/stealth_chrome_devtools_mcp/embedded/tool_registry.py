@@ -211,8 +211,10 @@ class ToolRegistry:
                 names.append(func.__name__)
             # F-962: a page tool also takes `tab_id`; every other tool is as-is.
             scoped = tab_binding.scoped(func)
-            # A secret may not equal a word the tools answer in (a parameter name).
-            secret_registry.note_protocol_words(inspect.signature(scoped).parameters)
+            # A secret may not equal a word the tools answer in (a tool or parameter)
+            secret_registry.note_protocol_words(
+                [func.__name__, *inspect.signature(scoped).parameters]
+            )
             guarded = _refusing_sealed_tabs(scoped)
             wrapped = with_correlation_id(
                 _surrogate_safe_returns(_masking_secrets(guarded))

@@ -83,7 +83,7 @@ def spawn_before_the_vault():
 
 def reset():
     vault_store.lock()
-    secret_registry.clear()
+    secret_registry.clear(timed=True)
     login_seal._depth.clear()
     login_seal._ports.clear()
     login_seal._tabs.clear()
