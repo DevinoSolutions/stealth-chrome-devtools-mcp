@@ -325,7 +325,9 @@ jobs:
     needs: [plan, unit-tests, coverage]
     name: integration (${{ matrix.runner_os }}/${{ matrix.runner_arch }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # 2.1.81 added the login bed and the frame tests: the Linux cell measured
+    # 55 min and the Windows cell was cut at 60 min with 78% run and 0 failed.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       max-parallel: 2
