@@ -240,7 +240,9 @@ jobs:
     needs: plan
     name: coverage (${{ matrix.runner_os }}/${{ matrix.runner_arch }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    # The Windows cell measured 23.0, 23.3 and 24.9 min on v2.1.81 and was cut
+    # at 25 on the fourth run, which blocked that publish.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       max-parallel: 2
