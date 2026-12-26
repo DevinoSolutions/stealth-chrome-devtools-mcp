@@ -31,7 +31,9 @@ from __future__ import annotations
 import collections
 import contextlib
 import functools
+import os
 import sys
+import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -88,6 +90,78 @@ def _is_console(descriptor: int) -> bool:
         return False  # a descriptor with no handle is no console
     except AttributeError:
         return True  # no Windows API here (a test double): isatty's word stands
+
+
+#: How long ``--password-stdin`` waits for the first line before it gives up.
+STDIN_TIMEOUT_S = 30.0
+_STDIN_POLL_S = 0.02
+_STDIN_CHUNK = 4096
+_ERROR_BROKEN_PIPE = 109  # the writer closed its end: end of input
+
+
+class StdinTimeoutError(RuntimeError):
+    """Nothing that ends a line arrived on stdin in time (stdin is open, and silent)."""
+
+
+def _windows_ready(descriptor: int, wait: float) -> bool:
+    """Whether a read of the pipe behind *descriptor* would not block, within *wait*
+    seconds. ``select`` cannot watch a Windows pipe, so it is asked what is in it
+    (``PeekNamedPipe``). A descriptor that is no pipe (a file, ``NUL``, a console) is
+    ready: a read of one ends by itself."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        handle = msvcrt.get_osfhandle(descriptor)
+    except OSError:
+        return True
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    available = wintypes.DWORD()
+    deadline = time.monotonic() + wait
+    while True:
+        if not kernel32.PeekNamedPipe(
+            handle, None, 0, None, ctypes.byref(available), None
+        ):
+            return True  # a closed pipe is the end of input; anything else is no pipe
+        if available.value:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_STDIN_POLL_S, remaining))
+
+
+def _posix_ready(descriptor: int, wait: float) -> bool:
+    import select
+
+    return bool(select.select([descriptor], [], [], wait)[0])
+
+
+def read_stdin_line(timeout: float | None = None) -> str:
+    """The first line of stdin without its line end, read in at most *timeout* seconds
+    and WITHOUT waiting for the end of input: a pipe a caller left open (Windows OpenSSH
+    gives every command one, and nothing ever closes it) answers as soon as a line is in
+    it, and a silent one raises :class:`StdinTimeoutError` instead of waiting for ever.
+    ``""`` when the input ended before any text. It reads the descriptor itself, so no
+    thread is left blocked on it when the command ends."""
+    try:
+        descriptor = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):  # no descriptor: a test double
+        return sys.stdin.readline().rstrip("\r\n")
+    timeout = STDIN_TIMEOUT_S if timeout is None else timeout
+    ready = _windows_ready if sys.platform == "win32" else _posix_ready
+    deadline = time.monotonic() + timeout
+    data = b""
+    while b"\n" not in data:
+        if not ready(descriptor, max(deadline - time.monotonic(), 0.0)):
+            raise StdinTimeoutError(f"no line arrived on stdin in {timeout:g}s")
+        chunk = os.read(descriptor, _STDIN_CHUNK)
+        if not chunk:
+            break
+        data += chunk
+    text = data.partition(b"\n")[0].decode(sys.stdin.encoding or "utf-8")
+    return text.removeprefix("\ufeff").rstrip("\r")
 
 
 def _always() -> bool:

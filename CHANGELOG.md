@@ -11,6 +11,13 @@ Reported from a laptop on 2.1.80; each case has a fixture in the login bed (`tes
 - **A sign-in that ends on another page of the site than the one it was typed on, with no form there, is `logged_in` when the home page still offers "Sign in".** domainagents.com, developers.tiktok.com and manage.gocardless.com land on a page that shows the account while their home page keeps a sign-in link. The page is asked the same question as a home page (host allowed, settled, no form, no "sign in"); a code, security, captcha or error page is classified first and never counts. The detail names the landing page and the `stealthy login edit LABEL --home-url ...` that asks it from now on.
 - **Already working on this branch, now pinned by a fixture:** a username-first form whose password step is on another host (Best Buy Marketplace to `login.mirakl.net`), a second host that is not allowed (refused naming the host, nothing typed), and Hacker News' two forms (the login form is typed into, the create-account form never).
 
+### Login and CLI input fixes
+
+- **`stealthy login add/edit ... --password-stdin` no longer hangs on a pipe that never closes.** The password is read as one line from the descriptor itself (never waiting for EOF) with a 30 s bound; a silent open pipe ends with a clear refusal and a non-zero exit and changes nothing, and it never falls into a password prompt when there is no console.
+- **A browser started before the vault existed says what to do.** The `DevTools guard is not running` refusal now names the instance and says to close it and spawn a new one (same `session=` for a named session); its cause code is unchanged.
+- **A username a page re-groups as it is typed** (a masked phone number: `5195550123` shown as `519 555 012 3`) is no longer refused as `typing_failed`: the read-back compares letters and digits for a username. A dropped key is still refused, and a password is still only counted.
+- **Docs:** `stealthy.exe` over SSH on Windows (uv's "untrusted mount point") has its working install route in RUNBOOK.md.
+
 ## 2.1.82
 
 2.1.81 was tagged but never reached PyPI: its publish gate never completed (CI runner shortage, then a job time limit). This release carries the same changes.

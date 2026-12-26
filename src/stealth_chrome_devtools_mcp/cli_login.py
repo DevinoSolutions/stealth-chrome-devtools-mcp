@@ -366,7 +366,20 @@ def _password(args: argparse.Namespace) -> str:
     """The new password, typed twice or read from stdin. The tools refuse an ordinary
     one at the door; a person is let keep it and told once (naming no value)."""
     if args.password_stdin:
-        password = sys.stdin.readline().rstrip("\r\n")
+        try:
+            password = secret_prompt.read_stdin_line()
+        except secret_prompt.StdinTimeoutError:
+            raise _RefusedError(
+                f"--password-stdin: no password arrived on stdin in "
+                f"{secret_prompt.STDIN_TIMEOUT_S:g}s (stdin is open and silent; "
+                "nothing was changed)",
+                hint="send the password as the first line, then it is read at once",
+            ) from None
+        except UnicodeDecodeError:
+            raise _RefusedError(
+                "--password-stdin: the first line of stdin is not text in this "
+                "terminal's encoding"
+            ) from None
         if not password:
             raise _RefusedError(
                 "--password-stdin: stdin had no password on its first line"

@@ -316,6 +316,9 @@ async def sealed(
                 timed_out = True
             else:
                 windows = debug_port_guard.closed_windows(browser) - closed_before
+    except ToolError as error:
+        login_launch.advise(error, instance_id)  # a browser with no guard: what to do
+        raise
     finally:
         closed = await _finish(browser_manager, instance_id, tab)
     if timed_out:
@@ -851,14 +854,10 @@ def _moved_on(url: str, hosts: list[str], login_url: str) -> bool:
 async def _type_into(
     tab: Tab, kind: str, text: object, hosts: list[str]
 ) -> login_frames.Field | None:
-    """Type ``text`` into the visible ``kind`` field, after three checks, each read
-    from the browser (never from page script): the field's own frame is on a login
-    host, the TOP frame is too (a login host's page framed inside another site is
-    not typed into), and the form around the field submits to a login host.
-
-    The field (the very element the gate judged and the keys went to) when it then
-    holds as many characters as were typed; a dropped key would submit a WRONG
-    password and FREEZE a good entry, so ``None`` ends the login as ``needs_user``."""
+    """Type ``text`` into the visible ``kind`` field once the browser (never page
+    script) says its frame, the TOP frame and the form's target are on a login host.
+    The field the keys went to when the read-back holds what was typed, else ``None``
+    (``needs_user``): a dropped key would submit a WRONG password and FREEZE it."""
     _at(f"looking for the {kind} field")
     await debug_port_guard.verify_clean(tab.browser)
     found = await login_form.find_field(tab, kind)
@@ -875,7 +874,8 @@ async def _type_into(
         login_trace.typed_username(value)
     await login_frames.type_checked(tab, element, value, KEY_DELAY_S, kind)
     _at(f"reading back the {kind}")
-    return element if await login_frames.holds(tab, element, len(value), kind) else None
+    held = await login_frames.holds_typed(tab, element, value, kind)
+    return element if held else None
 
 
 async def _snapshot(

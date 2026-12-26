@@ -830,6 +830,33 @@ Copy the missing `.exe` shims from `%APPDATA%/uv/tools/stealth-chrome-devtools-m
 into `~/.local/bin`, then check `stealthy --version`. Or close the Claude Code
 sessions that hold the proxy first and re-run the upgrade.
 
+### `stealthy.exe` over SSH on Windows: "untrusted mount point"
+
+Run from an SSH session (Windows OpenSSH), `stealthy.exe` can fail with `did not find
+executable at ...\uv\python\cpython-3.13-windows-x86_64-none\python.exe: The path
+cannot be traversed because it contains an untrusted mount point`. It is uv's launcher
+(the `.exe` shim is a uv trampoline), not this package: a tool installed with a bare
+`--python 3.13` (or none) has a venv whose interpreter is reached through uv's
+*minor-version directory* (`cpython-3.13-...`, a junction), and an SSH logon is refused
+when it crosses a junction (Windows error 448). The same command works at the desktop.
+
+The route that works is a venv whose interpreter is a real path. uv links a venv to the
+junction only when the Python was not asked for by patch version; a venv created with an
+explicit patch version points at the patch directory (uv's concept page, "Minor version
+directories", says such a venv is not transparently upgraded). Read the patch version
+from `uv python list --only-installed`, install with it, and check where the tool's venv
+points:
+
+```powershell
+uv tool install --python 3.13.18 stealth-chrome-devtools-mcp==<version>
+Get-Content $env:APPDATA\uv\tools\stealth-chrome-devtools-mcp\pyvenv.cfg | Select-String '^home'
+```
+
+`home` must name `cpython-3.13.18-...`, not `cpython-3.13-...`. Checked with `uv venv
+--python 3.13.18` on uv 0.9.29 (its `pyvenv.cfg` `home` is the patch directory); the same
+flag on `uv tool install` was not run for this note. A venv pinned to a patch version
+stays on it until you reinstall with a newer one.
+
 ### Headed spawn fails: "cannot display a window"
 
 `spawn_browser(headless=False)` raises a `ToolError` naming a display context
