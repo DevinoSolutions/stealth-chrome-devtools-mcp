@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Passkey sign-in fixture</title>
+<!--
+  The shape of Amazon's password page (sellercentral.amazon.ca, #ap_password): a
+  focused password box with autocomplete=current-password, a Sign in button and a
+  "Sign in with a passkey" button, and a WebAuthn request the page starts itself.
+
+  ?mode= decides what the page asks the browser for:
+    plain        nothing (the control)
+    conditional  navigator.credentials.get({mediation: 'conditional'}) on load, the
+                 password box carrying the "webauthn" autofill token
+    modal        navigator.credentials.get() on load (the sheet a browser shows for a
+                 passkey request that is not conditional)
+  The page records every input the browser delivers to it in window.__events.
+-->
+</head>
+<body>
+<form id="signin" action="/e2e/passkey-submitted" method="post">
+  <input type="email" id="ap_email" name="email" autocomplete="username" value="seller@example.test">
+  <input type="password" id="ap_password" name="password">
+  <input type="submit" id="signInSubmit" value="Sign in">
+  <button type="button" id="passkey" aria-label="Sign in with a passkey">Sign in with a passkey</button>
+</form>
+<script>
+window.__events = [];
+window.__webauthn = 'none';
+const mode = new URLSearchParams(location.search).get('mode') || 'plain';
+const password = document.getElementById('ap_password');
+password.setAttribute('autocomplete',
+  mode === 'conditional' ? 'current-password webauthn' : 'current-password');
+for (const type of ['keydown', 'keypress', 'input', 'mousemove', 'mousedown', 'click']) {
+  window.addEventListener(type, e => {
+    if (e.isTrusted) window.__events.push(type);
+  }, true);
+}
+function challenge() {
+  return crypto.getRandomValues(new Uint8Array(32));
+}
+async function ask(mediation) {
+  window.__webauthn = 'pending';
+  try {
+    const options = {publicKey: {challenge: challenge(), rpId: location.hostname,
+                                 userVerification: 'preferred', timeout: 600000}};
+    if (mediation) options.mediation = mediation;
+    await navigator.credentials.get(options);
+    window.__webauthn = 'resolved';
+  } catch (error) {
+    window.__webauthn = 'rejected:' + error.name;
+  }
+}
+document.getElementById('passkey').addEventListener('click', () => ask(null));
+if (mode === 'conditional') ask('conditional');
+if (mode === 'modal') ask(null);
+password.focus();
+</script>
+</body>
+</html>

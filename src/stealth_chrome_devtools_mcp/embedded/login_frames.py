@@ -43,6 +43,7 @@ where it lands.
 
 from __future__ import annotations
 
+import json
 import re
 import urllib.parse
 from typing import TYPE_CHECKING, NamedTuple, NoReturn
@@ -647,6 +648,36 @@ async def holds(tab: Tab, field: Field, length: int, kind: str = "password") -> 
             "unreadable",
             "the field could not be read after it was typed",
         )
+
+
+#: The username as the field now holds it, compared by what was typed and not by how the
+#: page lays it out: letters and digits only, folded (NFKC, lower case). A masked field
+#: re-groups a phone number as it is typed (``5195550123`` shows ``519 555 0123``), so
+#: it holds more characters than were typed and every one of them is there.
+_SAME_LETTERS = (
+    "(e) => { const keep = (s) => [...String(s || '').normalize('NFKC').toLowerCase()]"
+    ".filter((c) => /[\\p{L}\\p{N}]/u.test(c)).join(''); const want = keep(%s); "
+    "return want !== '' && keep(e.value) === want; }"
+)
+
+
+async def holds_typed(
+    tab: Tab, field: Field, text: str, kind: str = "password"
+) -> bool:
+    """Whether ``field`` holds what was typed into it: :func:`holds` (as many
+    characters as were typed) and, for a USERNAME only, also the same letters and
+    digits in the same order when the page re-formatted them (a masked phone number).
+    The answer is a boolean computed in the page; a password is only ever counted,
+    never compared, so this adds no read of one. A dropped or a wrong key is still
+    refused: the letters and digits then differ."""
+    if await holds(tab, field, len(text), kind):
+        return True
+    if kind != "username":
+        return False
+    try:
+        return await field.apply(_SAME_LETTERS % json.dumps(text)) is True
+    except (ProtocolException, page_natives.ReadError):
+        return False
 
 
 def _refused(gate: Gate, what: str, url: str, noted: str = "not typed") -> str:

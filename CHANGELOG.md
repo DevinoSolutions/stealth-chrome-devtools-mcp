@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Login and CLI input fixes
+
+- **`stealthy login add/edit ... --password-stdin` no longer hangs on a pipe that never closes.** The password is read as one line from the descriptor itself (never waiting for EOF) with a 30 s bound; a silent open pipe ends with a clear refusal and a non-zero exit and changes nothing, and it never falls into a password prompt when there is no console.
+- **A browser started before the vault existed says what to do.** The `DevTools guard is not running` refusal now names the instance and says to close it and spawn a new one (same `session=` for a named session); its cause code is unchanged.
+- **A username a page re-groups as it is typed** (a masked phone number: `5195550123` shown as `519 555 012 3`) is no longer refused as `typing_failed`: the read-back compares letters and digits for a username. A dropped key is still refused, and a password is still only counted.
+- **Docs:** `stealthy.exe` over SSH on Windows (uv's "untrusted mount point") has its working install route in RUNBOOK.md.
+
+
 ## 2.1.82
 
 2.1.81 was tagged but never reached PyPI: its publish gate never completed (CI runner shortage, then a job time limit). This release carries the same changes.

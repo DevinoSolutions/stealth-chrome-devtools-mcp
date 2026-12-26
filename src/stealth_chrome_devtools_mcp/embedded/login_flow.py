@@ -879,7 +879,9 @@ async def _type_into(
         login_trace.typed_username(value)
     await login_frames.type_checked(tab, element, value, KEY_DELAY_S, kind)
     _at(f"reading back the {kind}")
-    return element if await login_frames.holds(tab, element, len(value), kind) else None
+    return (
+        element if await login_frames.holds_typed(tab, element, value, kind) else None
+    )
 
 
 async def _snapshot(
