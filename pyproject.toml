@@ -53,7 +53,7 @@ dependencies = [
     "websockets==17.4",
     "httpx==0.29.0",
     # The login vault's AES-256-GCM (embedded/vault_crypto.py); the KDF is stdlib scrypt.
-    "cryptography==50.0.2",
+    "cryptography==51.0.1",
 ]
 
 [project.urls]
