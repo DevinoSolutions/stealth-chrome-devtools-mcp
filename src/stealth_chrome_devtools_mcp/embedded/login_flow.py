@@ -320,6 +320,9 @@ async def sealed(
                 timed_out = True
             else:
                 windows = debug_port_guard.closed_windows(browser) - closed_before
+    except ToolError as error:
+        login_launch.advise(error, instance_id)  # a browser with no guard: what to do
+        raise
     finally:
         closed = await _finish(browser_manager, instance_id, tab)
     if timed_out:
