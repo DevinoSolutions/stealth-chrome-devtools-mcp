@@ -99,7 +99,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Set up Python 3.11
         run: uv python install 3.11
       - name: Install dependencies
@@ -184,7 +184,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Set up Python ${{ matrix.python-version }}
         run: uv python install ${{ matrix.python-version }}
       - name: Install dependencies
@@ -250,7 +250,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Set up Python 3.12
         run: uv python install 3.12
       - name: Install dependencies
@@ -337,7 +337,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Set up Python 3.12
         run: uv python install 3.12
       - name: Install dependencies
@@ -605,7 +605,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Set up Python 3.12
         run: uv python install 3.12
       - name: Install dependencies
@@ -799,7 +799,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Set up Python 3.12
         run: uv python install 3.12
       - name: Install dependencies
@@ -893,7 +893,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Set up Python 3.12
         run: uv python install 3.12
       - name: Build the distribution (the ONLY build in this run)
@@ -1101,7 +1101,7 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Set up Python 3.12
         run: uv python install 3.12
       - name: Install dependencies
@@ -1249,7 +1249,7 @@ jobs:
           # merge commit, so it owes exactly the cells `plan` ran.
           fetch-depth: 2
       - name: Install uv
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: Set up Python 3.12
         run: uv python install 3.12
       - name: Install dependencies
