@@ -302,3 +302,11 @@ async def test_a_page_that_cannot_be_read_for_the_hint_costs_only_the_hint(monke
 )
 def test_a_walk_starts_from_the_https_root_of_the_login_urls_host(login_url, root):
     assert login_home.walk_root(login_url) == root
+
+
+def test_a_sign_in_that_ended_on_another_page_names_it_and_the_command_to_ask_it():
+    said = login_home.landed("shop", "https://u:p@shop.test/members/my?x=1#f")
+    assert said.startswith("signed in (the page the login ended on, ")
+    assert "stealthy login edit shop --home-url https://shop.test/members/my" in said
+    assert "u:p" not in said
+    assert "x=1" not in said

@@ -105,6 +105,20 @@ async def seen(tab: Tab, hosts: list[str], url: str) -> str:
     )
 
 
+def landed(label: str, landing: str) -> str:
+    """What a sign-in says when the site's home page offers to sign in whoever is
+    signed in, and the page the login ENDED on (``login_flow._verdict``) offers no
+    form and no sign-in: that page (no query) and the command that makes it the page
+    asked from now on."""
+    page = command_address(landing)
+    return (
+        f"signed in (the page the login ended on, {clean(landing)}, shows no sign-in "
+        "form and no offer to sign in, though the site's home page does). To ask that "
+        f"page from now on: stealthy login edit {label or 'LABEL'} --home-url "
+        f"{page or PLACEHOLDER}"
+    )
+
+
 def advice(detail: str, label: str, home: str, suggested: str) -> str:
     """``detail`` with what to do when the sign-in may well have worked and the page
     asked did not show it. The command is plain text (no backticks): the answer's own

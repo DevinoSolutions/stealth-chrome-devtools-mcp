@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### `login`: the pages after the password, a remembered account, and a landing page that is the session
+
+Reported from a laptop on 2.1.80; each case has a fixture in the login bed (`tests/login_bed_forms.py`) that was run before the fix.
+
+- **A sign-in that ends on a page asking for a code says so (`needs_totp`, cause `code_needed`), a security question is `second_step`, a captcha or an error page names itself.** Walmart Seller's "2-step verification, enter the code we sent to your email", Job Bank's `/login/loginsecurityanswers` and the Mirakl e-mail code page were `not_confirmed` ("gave no sign of a session"), so the caller could not tell the password had been accepted. `login_after` reads the page when it has no form (its words and the number of visible text boxes only), and answers once two reads agree. A rejection with a puzzle on the page is `needs_user`, not a freeze, and a rejection now carries the page's own words (`Bad login.`).
+- **A page that lists remembered accounts presses this login's own.** Amazon's "Switch accounts" page was walked as a sign-in page and its "Add account" link followed, ending on a privacy notice; another person's row could have been pressed and the stored password typed on that account. `login_picker` matches the row that names the login's username (an e-mail address) exactly, and the walk never ranks the rows of other accounts.
+- **A sign-in that ends on another page of the site than the one it was typed on, with no form there, is `logged_in` when the home page still offers "Sign in".** domainagents.com, developers.tiktok.com and manage.gocardless.com land on a page that shows the account while their home page keeps a sign-in link. The page is asked the same question as a home page (host allowed, settled, no form, no "sign in"); a code, security, captcha or error page is classified first and never counts. The detail names the landing page and the `stealthy login edit LABEL --home-url ...` that asks it from now on.
+- **Already working on this branch, now pinned by a fixture:** a username-first form whose password step is on another host (Best Buy Marketplace to `login.mirakl.net`), a second host that is not allowed (refused naming the host, nothing typed), and Hacker News' two forms (the login form is typed into, the create-account form never).
+
 ## 2.1.82
 
 2.1.81 was tagged but never reached PyPI: its publish gate never completed (CI runner shortage, then a job time limit). This release carries the same changes.
