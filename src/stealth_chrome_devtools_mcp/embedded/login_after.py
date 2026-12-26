@@ -19,7 +19,10 @@ for it (``needs_totp``, ``needs_user`` / ``second_step``) or, for a puzzle, a
 are data: they go through :func:`login_trace.page_text`, never into a command.
 
 A code needs a box to type it in, so a signed-in page that merely says "set up two-step
-verification" is not one; a page with a sign-out control is a session, whatever it says.
+verification" is not one; a page with a sign-out control is a session, whatever it says
+(unless it says the account is on hold or waits on an approval or a method to choose: a
+``step``, which needs no box). A puzzle is a VISIBLE widget or frame, or words that ask
+for one; the invisible reCAPTCHA badge and its "protected by" line are on every page.
 The words are English: another language's page stays what it was.
 
 :func:`landed` is the other half of "did the sign-in take": the page the login ENDED on
@@ -48,7 +51,7 @@ if TYPE_CHECKING:
 
 #: What a page with no form can be (``""``: none of these): a puzzle, a code the person
 #: has to bring, a security answer, or an error the page states.
-KINDS = ("captcha", "code", "security", "error")
+KINDS = ("captcha", "code", "security", "step", "error")
 #: How many reads in a row must agree before the page is called one (a page still being
 #: drawn changes under the first).
 AGREE = 2
@@ -60,6 +63,8 @@ LINES = 2
 #: A code page is a page of a few sentences: past this many characters "two-step
 #: verification" is one mention among content.
 _SHORT_PAGE = 1500
+#: A landing page of fewer words than this ("Loading") is not taken for a session.
+_MIN_WORDS = 3
 
 #: Page-side: the visible text, the number of visible text boxes that are no search
 #: box, and whether the page draws a puzzle (reCAPTCHA, hCaptcha, Turnstile or a frame
@@ -76,20 +81,57 @@ READ_JS = (
         && !/search|query/i.test(String(el.name) + ' '
             + (attrOf.call(el, 'placeholder') || '') + ' '
             + (attrOf.call(el, 'role') || ''))).length;
-    const puzzle = document.querySelector(
-        '.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey], '
-        + 'iframe[src*=recaptcha], iframe[src*=hcaptcha], iframe[src*=captcha], '
-        + 'iframe[src*="challenges.cloudflare.com"]') !== null;
+    // a puzzle the person can SEE and has to answer: a widget or frame of real size on
+    // screen. An invisible reCAPTCHA's badge, a bare data-sitekey and a "protected by"
+    // line are on every login page and say nothing of this one.
+    const shown = (el) => {
+        if (el.closest('.grecaptcha-badge')) return false;
+        const box = el.getBoundingClientRect();
+        if (box.width < 100 || box.height < 50) return false;
+        const style = getComputedStyle(el);
+        return style.display !== 'none' && style.visibility === 'visible'
+            && parseFloat(style.opacity) >= 0.05 && box.right > 0 && box.bottom > 0
+            && box.left < innerWidth && box.top < innerHeight;
+    };
+    const puzzle = Array.from(document.querySelectorAll(
+        '.g-recaptcha, .h-captcha, .cf-turnstile, iframe[src*=recaptcha], '
+        + 'iframe[src*=hcaptcha], iframe[src*=captcha], '
+        + 'iframe[src*="challenges.cloudflare.com"]')).some(shown);
     return {text: text.replace(/[ \\t]+/g, ' ').slice(0, """
     + str(TEXT_CAP)
     + """), inputs: boxes, captcha: puzzle};
 })()"""
 )
 
+#: Words that ask for a puzzle. The bare word "captcha" is not one: "protected by
+#: reCAPTCHA" is the footer of every page that draws the invisible badge.
 _CAPTCHA = re.compile(
-    r"captcha|not a robot|are you (?:a )?(?:human|robot)|human verification|"
+    r"not a robot|are you (?:a )?(?:human|robot)|human verification|"
     r"verify (?:that )?you(?:'re| are) (?:a )?human|validation required|"
-    r"prove you(?:'re| are) (?:not a robot|human)",
+    r"prove you(?:'re| are) (?:not a robot|human)|"
+    r"(?:solve|complete|pass|enter|fill in) (?:the |this |a )?captcha|"
+    r"captcha (?:challenge|verification|is required)",
+    re.IGNORECASE,
+)
+#: A page that says the account is waiting on something no box answers: a method to
+#: choose, a link e-mailed, a request to approve on a phone. It needs no text box.
+_APPROVE = re.compile(
+    r"approve (?:this|the|your) (?:sign[\s-]?in|log[\s-]?in|request|attempt)|"
+    r"\b(?:tap|select|choose|press|enter) (?:the )?number\b|number (?:shown|displayed)|"
+    r"check your (?:e-?mail|inbox|phone|messages|device)|"
+    r"\b(?:we|i)(?:'ve| have)? (?:just )?(?:sent|e-?mailed) (?:you )?(?:an? )?"
+    r"(?:link|e-?mail)\b|resend (?:the )?(?:e-?mail|code|link)|"
+    r"(?:confirm|verify) (?:that )?it(?:'s| is) you|verify your identity|"
+    r"choose how to (?:get|receive|verify|confirm)|"
+    r"(?:text|e-?mail|call|send) me a code|"
+    r"send (?:a )?code (?:by|via|to)|(?:use|try) another (?:method|way)|"
+    r"another way to (?:verify|sign)",
+    re.IGNORECASE,
+)
+#: An account the site has put on hold: said whatever else the page offers.
+_LIMITED = re.compile(
+    r"\baccount (?:has been |is |was )?(?:temporarily )?"
+    r"(?:limited|restricted|locked|suspended|disabled|blocked|on hold)\b",
     re.IGNORECASE,
 )
 #: Words that ask for a code the page has sent or an app makes. Alone they are enough.
@@ -153,20 +195,36 @@ async def read(tab: Tab) -> Page | None:
 
 
 def classify(page: Page) -> str:
-    """One of :data:`KINDS`, or ``""`` (see the module doc)."""
+    """One of :data:`KINDS`, or ``""`` (see the module doc). A page that says the
+    account is on hold or is waiting on a step (a method to choose, a link, an
+    approval) is that whatever else it offers; the rest is read only when the page
+    does not offer to sign out. A code or a security answer needs a box, and a page
+    with one that says "we sent you an e-mail" is the code page, not the link one; a
+    page that asks for one with no box is a ``step``."""
     text = page.text
-    if page.captcha or _CAPTCHA.search(text):
-        return "captcha"
-    if login_signout.SIGNING_OUT.search(text):  # a session says how to leave it
-        return ""
-    if page.inputs and _SECURITY.search(text):
-        return "security"
-    if page.inputs and (
-        _CODE.search(text) or (len(text) <= _SHORT_PAGE and _STEP.search(text))
-    ):
-        return "code"
-    if _ERROR.search(text):
+    if _LIMITED.search(text):
         return "error"
+    session = login_signout.SIGNING_OUT.search(text) is not None
+    if not session and (page.captcha or _CAPTCHA.search(text)):
+        return "captcha"
+    boxed = "" if session or not page.inputs else _asks(page)
+    if boxed:
+        return boxed
+    if _APPROVE.search(text):
+        return "step"
+    if session:  # a session says how to leave it
+        return ""
+    return _asks(page) or ("error" if _ERROR.search(text) else "")
+
+
+def _asks(page: Page) -> str:
+    """``security``, ``code`` or ``step`` for a page whose words ask for one of them,
+    else ``""``."""
+    text = page.text
+    if _SECURITY.search(text):
+        return "security" if page.inputs else "step"
+    if _CODE.search(text) or (len(text) <= _SHORT_PAGE and _STEP.search(text)):
+        return "code" if page.inputs else "step"
     return ""
 
 
@@ -203,7 +261,7 @@ def answer(kind: str, page: Page) -> tuple[str, str]:
             "sent by e-mail or text, or an authenticator's), which this tool cannot "
             "give",
         )
-    if kind == "security":
+    if kind in ("security", "step"):
         return "needs_user", login_step.SECOND_STEP
     said = line(page)
     return "needs_user", _SAYS[kind] + (f' (the page says: "{said}")' if said else "")
@@ -227,7 +285,7 @@ class Reader:
             return None
         page = await read(self._tab)
         kind = classify(page) if page is not None else ""
-        if page is None or kind not in ("captcha", "code", "security"):
+        if page is None or kind not in ("captcha", "code", "security", "step"):
             self._agreed = 0
             return None
         result = answer(kind, page)
@@ -266,4 +324,5 @@ async def landed(tab: Tab, url: str, typed_at: str) -> tuple[bool, str]:
     said = line(page) if kind in ("captcha", "error") else ""
     said = f' (the page says: "{said}")' if said else ""
     here = bool(typed_at) and not login_step.same_place(typed_at, url)
-    return here and not kind, said
+    # next to nothing on the page is no evidence of a session: in doubt, a person asks
+    return here and not kind and len(page.text.split()) >= _MIN_WORDS, said

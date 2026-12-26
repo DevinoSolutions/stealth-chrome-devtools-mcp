@@ -42,9 +42,26 @@ def test_the_row_is_the_control_that_names_this_address_in_any_case():
     assert login_picker.row(ROWS, "") is None
 
 
-def test_an_address_that_only_ends_the_same_is_not_the_account():
-    longer = [control("malice@example.test", "/x")]
-    assert login_picker.row(longer, OWN) is None
+@pytest.mark.parametrize(
+    "other",
+    [
+        "malice@example.test",  # the same letters, a longer local part
+        "alice@example.test.au",  # the same address and more domain
+        "alice@example.test.evil.io",
+        "alice@example.testing",
+        "alice@example.test-2.io",
+    ],
+)
+def test_an_address_that_only_starts_or_ends_the_same_is_not_the_account(other):
+    assert login_picker.row([control(other, "/x")], OWN) is None
+
+
+@pytest.mark.parametrize(
+    "words", ["alice@example.test", "(alice@example.test)", "alice@example.test."]
+)
+def test_an_address_set_in_a_sentence_still_is_the_account(words):
+    row = control("Continue as " + words, "/x")
+    assert login_picker.row([row], OWN) is row
 
 
 @pytest.mark.parametrize(

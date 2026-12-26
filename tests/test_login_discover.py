@@ -301,6 +301,23 @@ async def test_the_second_hop_is_followed_too(web):
     assert (await find(site_entry())).form_url == SIGN_IN
 
 
+@pytest.mark.parametrize("username", ["", "alice", "+15195550123"])
+async def test_a_row_naming_somebody_elses_address_is_never_a_way_in(web, username):
+    """A page that lists the accounts it remembers: with a username that is no e-mail
+    address there is no row of ours to press, and another person's row (the page's way
+    "in" as them) must still never be ranked or followed."""
+    other = "https://www.amazon.ca/ap/signin?remembered=bob"
+    site = web(
+        {
+            HOME: {"links": [anchor("Sign in as bob@example.test", other)]},
+            other: {"state": BOTH},
+        }
+    )
+    entry = site_entry(**({"username": username} if username else {}))
+    found = await find(entry)
+    assert site.visits == [HOME], found  # the row was never opened
+
+
 async def test_a_link_to_another_site_is_never_followed(web):
     site = web(
         {

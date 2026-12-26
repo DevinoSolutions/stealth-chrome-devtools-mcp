@@ -38,6 +38,9 @@ SHAPES = (
     "code_spa",
     "code_nav",
     "security_text",
+    "landing_badge",
+    "badge_rejected",
+    "landing_step",
 )
 
 #: bestbuy's marketplace sign-in (Mirakl): ``input#username`` and "Next", nothing else.
@@ -139,6 +142,21 @@ SECURITY_TEXT = """<h1>Security questions</h1>
 MEMBERS = """<h1>My negotiations</h1><a href="/members/settings">Settings</a>
 <a href="/logout">Log out</a><p>Nothing here yet.</p>"""
 
+#: The invisible reCAPTCHA v3 badge and its footer line, which a login page and a
+#: signed-in page both carry: not a puzzle, and no evidence about the sign-in.
+BADGE = """<div class="grecaptcha-badge" data-style="bottomright"
+ style="width:256px;height:60px;position:fixed;bottom:14px;right:-186px">
+<iframe title="reCAPTCHA" src="/recaptcha/api2/anchor"
+ style="width:256px;height:60px;border:0"></iframe></div>
+<div class="g-recaptcha" data-sitekey="k" data-size="invisible"></div>
+<p>This site is protected by reCAPTCHA and the Google Privacy Policy.</p>"""
+
+#: A step with no box to type in: buttons that pick how a code is sent (reported as a
+#: kind of page the engine must never call a session).
+CHOOSE = """<h1>Choose how to get a verification code</h1>
+<button type=button>Text me a code</button> <button type=button>Email me a code</button>
+<a href="/other-method">Use another method</a>"""
+
 #: Where the landing shapes end the sign-in.
 FAILED = """<h1>We could not sign you in</h1>
 <p>Invalid email or password. Please try again later.</p><a href="/about">Help</a>"""
@@ -150,7 +168,9 @@ PUZZLE = """<h1>One more step</h1><p>Please verify you are human to continue.</p
 AFTER = {
     "two_host_password": "/home",
     "landing_home_signin": "/members/my-negotiations",
+    "landing_badge": "/members/my-negotiations",
     "landing_captcha": "/verify",
+    "landing_step": "/choose-method",
     "code_nav": "/auth/2sv",
     "security_text": "/login/loginsecurityanswers",
 }
@@ -198,10 +218,14 @@ class FormsSite:
         if shape.startswith("landing") and sub == "members/my-negotiations":
             if not signed_in:
                 return h._go("/login") or True
-            h._send(200, MEMBERS, title="My negotiations")
+            members = MEMBERS + (BADGE if shape == "landing_badge" else "")
+            h._send(200, members, title="My negotiations")
             return True
         if shape == "landing_error_page" and sub == "login/failed":
             h._send(200, FAILED, title="Sign-in failed")
+            return True
+        if shape == "landing_step" and sub == "choose-method":
+            h._send(200, CHOOSE, title="Verify")
             return True
         if shape == "landing_captcha" and sub == "verify":
             h._send(200, PUZZLE, title="Verify")
@@ -226,6 +250,9 @@ class FormsSite:
             return True
         if shape.startswith("landing") and sub == "login":
             h._send(200, FORM)
+            return True
+        if shape == "badge_rejected" and sub == "login":
+            h._send(200, FORM + BADGE)
             return True
         return False
 
@@ -308,7 +335,7 @@ class FormsSite:
                 h._send(200, HN_WRONG, title="Login")
             return True
         if shape.startswith("landing") and sub == "login":
-            if shape == "landing_home_signin":
+            if shape in ("landing_home_signin", "landing_badge"):
                 return self._post_session(h, correct, AFTER[shape])
             # a cookie the site sets for everyone (a CSRF token): not a session
             where = "/login/failed" if shape == "landing_error_page" else AFTER[shape]
@@ -316,6 +343,11 @@ class FormsSite:
             return True
         if shape in ("code_spa", "code_nav", "security_text"):
             return self._post_code(h, sub, correct)
+        if shape == "badge_rejected" and sub == "login":
+            # the login page again, with the site's own words and the badge it always has
+            wrong = "<p>Invalid email or password.</p>"
+            h._send(200, wrong + FORM + BADGE, title="Sign in")
+            return True
         return False
 
     def _post_session(self, h, correct: bool, where: str) -> bool:

@@ -255,8 +255,36 @@ CASES = [
         "landing_home_signin",
         **IN,
         posts=1,
-        says=("/members/my-negotiations", "--home-url"),
+        says=("/members", "--home-url"),
         reported="domainagents, tiktok developers, gocardless 2026-12-26 (not_confirmed)",
+    ),
+    # the invisible reCAPTCHA badge is on the signed-in page and on the login page: it is
+    # no puzzle, so the landing page still counts and a wrong password is still a freeze
+    Case(
+        "landing_badge",
+        **IN,
+        posts=1,
+        says=("/members", "--home-url"),
+        reported="review 2026-12-26 (a signed-in landing page with a reCAPTCHA badge)",
+    ),
+    Case(
+        "badge_rejected",
+        "rejected",
+        "password_rejected",
+        cookie=False,
+        frozen=True,
+        wrong=True,
+        posts=1,
+        says=("Invalid email or password",),
+        reported="review 2026-12-26 (a real rejection on a page with a reCAPTCHA badge)",
+    ),
+    Case(
+        "landing_step",
+        "needs_user",
+        "second_step",
+        cookie=False,
+        posts=1,
+        reported="review 2026-12-26 (a method chooser of buttons: never a session)",
     ),
     Case(
         "landing_error_page",

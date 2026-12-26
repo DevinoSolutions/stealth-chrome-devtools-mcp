@@ -353,7 +353,7 @@ async def _look(
     if own is not None and _key(own) not in followed:
         return own
     ranked = login_form.rank_links(
-        login_picker.without_accounts(records) if ops.account else records,
+        login_picker.without_accounts(records),  # nobody's row is a way in
         lambda href, here=url: _link_ok(href, here, trusted, ops.allowed),
     )
     fresh = [record for record in ranked if _key(record) not in followed]

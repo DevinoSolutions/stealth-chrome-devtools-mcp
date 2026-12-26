@@ -661,18 +661,24 @@ _SAME_LETTERS = (
 )
 
 
+#: What a phone-like username is made of: the only kind a masked field re-groups. Any
+#: other username (``first.last@x.com``) keeps the exact count, since a dropped ``.``,
+#: ``+``, ``-`` or ``_`` would otherwise read back as another account's address.
+_PHONE_LIKE = re.compile(r"[\d\s()+.-]+")
+
+
 async def holds_typed(
     tab: Tab, field: Field, text: str, kind: str = "password"
 ) -> bool:
     """Whether ``field`` holds what was typed into it: :func:`holds` (as many
-    characters as were typed) and, for a USERNAME only, also the same letters and
-    digits in the same order when the page re-formatted them (a masked phone number).
-    The answer is a boolean computed in the page; a password is only ever counted,
-    never compared, so this adds no read of one. A dropped or a wrong key is still
-    refused: the letters and digits then differ."""
+    characters as were typed) and, for a PHONE-LIKE USERNAME only (digits, spaces and
+    ``()-+.``), also the same letters and digits in the same order when the page
+    re-formatted them (a masked phone number). The answer is a boolean computed in the
+    page; a password is only ever counted, never compared, so this adds no read of one.
+    A dropped or a wrong key is still refused: the letters and digits then differ."""
     if await holds(tab, field, len(text), kind):
         return True
-    if kind != "username":
+    if kind != "username" or not _PHONE_LIKE.fullmatch(text):
         return False
     try:
         return await field.apply(_SAME_LETTERS % json.dumps(text)) is True

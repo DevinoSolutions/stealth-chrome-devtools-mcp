@@ -108,11 +108,16 @@ async def seen(tab: Tab, hosts: list[str], url: str) -> str:
 def landed(label: str, landing: str) -> str:
     """What a sign-in says when the site's home page offers to sign in whoever is
     signed in, and the page the login ENDED on (``login_flow._verdict``) offers no
-    form and no sign-in: that page (no query) and the command that makes it the page
-    asked from now on."""
-    page = command_address(landing)
+    form and no sign-in: that page by its host and FIRST path segment only (what comes
+    after may be the account's name or a token, and the answer is kept in the audit
+    log), and the command that makes it the page asked from now on. A person who needs
+    a deeper page gives it to the same command."""
+    parts = urllib.parse.urlsplit(landing)
+    first = next((one for one in parts.path.split("/") if one), "")
+    shallow = urllib.parse.urlunsplit((parts.scheme, parts.netloc, f"/{first}", "", ""))
+    page = command_address(shallow)
     return (
-        f"signed in (the page the login ended on, {clean(landing)}, shows no sign-in "
+        f"signed in (the page the login ended on, {clean(shallow)}, shows no sign-in "
         "form and no offer to sign in, though the site's home page does). To ask that "
         f"page from now on: stealthy login edit {label or 'LABEL'} --home-url "
         f"{page or PLACEHOLDER}"

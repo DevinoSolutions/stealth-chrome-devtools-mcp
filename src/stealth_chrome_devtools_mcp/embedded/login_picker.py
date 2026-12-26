@@ -55,7 +55,9 @@ def row(records: list[dict[str, object]], account: str) -> dict[str, object] | N
     choose it, else ``None``. A control that would submit a form is never it."""
     if not account:
         return None
-    own = re.compile(r"(?<![\w.+-])" + re.escape(account) + r"(?![\w-])", re.IGNORECASE)
+    own = re.compile(
+        r"(?<![\w.+-])" + re.escape(account) + r"(?![\w-]|\.\w)", re.IGNORECASE
+    )
     for record in records:
         words = _words(record)
         if (
