@@ -90,7 +90,7 @@ https://github.com/user-attachments/assets/f81fc0c2-9233-48cd-8a9d-2577b1d33d57
 ### The right way — `uv tool install` (persistent, fleet-safe)
 
 ```bash
-uv tool install stealth-chrome-devtools-mcp==2.1.81
+uv tool install stealth-chrome-devtools-mcp==2.1.82
 ```
 
 This installs a version-pinned executable at `~/.local/bin/stealth-chrome-devtools-mcp`
@@ -133,13 +133,13 @@ Zero-install trial (fine for a first look, not for fleets):
   "mcpServers": {
     "stealth-chrome-devtools-mcp": {
       "command": "uvx",
-      "args": ["stealth-chrome-devtools-mcp==2.1.81"]
+      "args": ["stealth-chrome-devtools-mcp==2.1.82"]
     }
   }
 }
 ```
 
-Or via pip (`pip install stealth-chrome-devtools-mcp==2.1.81`), then use the
+Or via pip (`pip install stealth-chrome-devtools-mcp==2.1.82`), then use the
 `stealth-chrome-devtools-mcp` console script from that environment as the
 `command`.
 

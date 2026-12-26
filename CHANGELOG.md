@@ -1,6 +1,8 @@
 # Changelog
 
-## 2.1.81
+## 2.1.82
+
+2.1.81 was tagged but never reached PyPI: its publish gate never completed (CI runner shortage, then a job time limit). This release carries the same changes.
 
 ### A login through a provider the browser is already signed in at stores no password
 
