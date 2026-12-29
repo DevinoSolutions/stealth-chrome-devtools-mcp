@@ -149,10 +149,10 @@ def forget_unused(header: Document) -> None:
 def _reopen(document: Document) -> tuple[str, dict[str, dict[str, object]]]:
     """``(passphrase, entries)``: both commands re-derive a key under a new
     header, so they need the passphrase itself and not only the old key."""
-    from stealth_chrome_devtools_mcp.cli_login import _hidden, _RefusedError
+    from stealth_chrome_devtools_mcp.cli_login import _passphrase, _RefusedError
     from stealth_chrome_devtools_mcp.embedded import vault_crypto
 
-    passphrase = _hidden("vault passphrase: ")
+    passphrase = _passphrase("vault passphrase: ")
     try:
         plaintext = vault_crypto.open_sealed(
             vault_crypto.derive_key(passphrase, document), document

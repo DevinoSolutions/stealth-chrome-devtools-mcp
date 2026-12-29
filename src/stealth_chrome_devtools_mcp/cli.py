@@ -19,18 +19,19 @@ running the CLI never kills a running server's browsers or touches its profiles.
 
 from __future__ import annotations
 
-import argparse
 import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from stealth_chrome_devtools_mcp import cli_login, cli_supervise
+from stealth_chrome_devtools_mcp import cli_login, cli_safety, cli_supervise
 from stealth_chrome_devtools_mcp.observability import sentry_init
 
 if TYPE_CHECKING:
     # Type-only: every embedded import in this file is LAZY, inside the function
     # that needs it, so a read-only verb never drags the backend in at import.
+    import argparse
+
     from stealth_chrome_devtools_mcp.embedded.backend_liveness import Surveyed
 
 
@@ -842,7 +843,7 @@ def _prog_name() -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = cli_safety.Parser(
         prog=_prog_name(),
         description="CLI for the stealth Chrome DevTools MCP server: inspect and "
         "operate the backend, and drive its tools from a shell.",
@@ -933,9 +934,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
-    # Ship errors to Sentry (on by default; no-op under
-    # STEALTH_MCP_NO_ERROR_REPORTING, and never raises).
-    sentry_init(lazy=True)
+    cli_safety.safe_output()  # printing never raises on an encoding
+    sentry_init(lazy=True)  # on by default; no-op under STEALTH_MCP_NO_ERROR_REPORTING
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:

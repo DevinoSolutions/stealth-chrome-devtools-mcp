@@ -5,17 +5,26 @@ passphrase, the way it may already supply a login's password (``--password-stdin
 2026-12-24). The trade is made on purpose: the passphrase now passes through whatever
 runs the command (an agent's tool call, a pipe), where before only a person at a
 terminal typed it. What does NOT change: a password, a second-factor seed, the
-passphrase, a key or any decrypted content is never printed, returned, put on a command
-line or in an environment variable, or written to a log, trace, debug bundle or audit
-record. The flag is a switch and takes no value: the parser has no ``--passphrase
-VALUE`` option.
+passphrase and a key are never printed, returned, put on a command line or in an
+environment variable, or written to a log, trace, debug bundle or audit record.
+Decrypted content is printed in ONE place only, as before and on purpose: ``list
+--usernames`` (with this flag too) prints each login's username and hosts, read from the
+encrypted file; nothing else of an entry, never a password. The flag is a switch and
+takes no value: the parser has no ``--passphrase VALUE`` option, and a value given
+anyway is refused without being repeated (``cli_safety``).
 
 **The rules, kept in this one place**
 
 * The passphrase is the FIRST line of stdin, read by ``secret_prompt.read_stdin_line``
-  (bounded, and it never waits for the end of input). A command that also reads a
-  password from stdin (``--password-stdin``) reads it SECOND. ``init`` takes the new
-  passphrase from that one line and does not ask for it twice.
+  (bounded, it never waits for the end of input, and it is UTF-8 whatever the console's
+  code page). A command that also reads a password from stdin (``--password-stdin``)
+  reads it SECOND. ``init`` takes the new passphrase from that one line and does not ask
+  for it twice. When stdin IS a terminal the flag is not used: the hidden prompt asks,
+  as without it, so what is typed is never echoed (:func:`from_stdin`).
+* Which secret is being asked for is a parameter of the caller
+  (``cli_login._passphrase`` and ``_new_secret(..., passphrase=True)`` take the line;
+  ``_hidden`` never does), never read off the words of a prompt: a login called
+  "passphrase" is asked for a password.
 * The flag means "use this passphrase": the command takes the passphrase path (it opens
   the file itself and rewrites it), exactly as ``--ask-passphrase`` does, instead of
   going through a backend that holds the vault unlocked. So the line is always used,
@@ -107,6 +116,12 @@ def active() -> bool:
     return _on[0]
 
 
+def from_stdin() -> bool:
+    """Whether the passphrase comes from the first line of stdin: the flag was given and
+    stdin is no terminal (at a terminal the hidden prompt asks, and echoes nothing)."""
+    return _on[0] and not secret_prompt.has_terminal()
+
+
 def available() -> bool:
     """Whether there is any way to give the passphrase: stdin by the flag, or a
     terminal to type it at."""
@@ -129,14 +144,28 @@ def take() -> str:
             "was changed)",
             hint="send the passphrase as the first line, then it is read at once",
         ) from None
-    except UnicodeDecodeError:
+    except secret_prompt.StdinNotUtf8Error:
         raise _RefusedError(
-            f"{FLAG}: the first line of stdin is not text in this terminal's encoding"
+            f"{FLAG}: the first line of stdin is not UTF-8 text (nothing was changed)",
+            hint="send the passphrase as UTF-8",
         ) from None
     if not line:
         raise _RefusedError(f"{FLAG}: stdin had no passphrase on its first line")
     _line.append(line)
     return line
+
+
+def no_terminal() -> _RefusedError:
+    """The error for a passphrase prompt that has no terminal and no flag."""
+    from stealth_chrome_devtools_mcp.cli_login import _RefusedError
+
+    return _RefusedError(
+        "no terminal to type the vault passphrase at: give it on stdin with "
+        f"{FLAG} (its first line), or run `stealthy login unlock {FLAG}` once and "
+        "then this again (while the backend holds the vault unlocked, `add`, `edit` "
+        "and `list` need no passphrase)",
+        code=2,
+    )
 
 
 def refusal(what: str) -> _RefusedError:

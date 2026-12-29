@@ -259,6 +259,38 @@ class Bundle(NamedTuple):
     share: bool
 
 
+async def _keep(
+    call: Call,
+    instance: str,
+    result: dict[str, object],
+    where: Bundle,
+    good: bool,
+) -> list[str]:
+    """Park a failed sign-in's window on its last page, then write the bundle."""
+    if not good and instance:
+        _first, last = _pages(result)
+        if last.startswith(("http://", "https://")):
+            with contextlib.suppress(Exception):  # parking the window is a courtesy
+                await call("navigate", {"instance_id": instance, "url": last})
+    return await write_bundle(call, instance, result, where)
+
+
+class _Printer:
+    """``out`` that remembers its first failure instead of raising it, so a print that
+    fails (an encoding, a closed pipe) cannot cut the verb short: the window is dealt
+    with and the trace is written first, then :func:`try_it` raises what it kept."""
+
+    def __init__(self, out: Callable[[str], None]) -> None:
+        self.out, self.failed = out, None
+
+    def __call__(self, text: str) -> None:
+        if self.failed is None:
+            try:
+                self.out(text)
+            except Exception as error:  # noqa: BLE001  PERMANENT(kept, raised by try_it once the verb's work is done)
+                self.failed = error
+
+
 async def try_it(
     call: Call,
     poll: Poll,
@@ -266,27 +298,35 @@ async def try_it(
     where: Bundle,
 ) -> tuple[dict[str, object], str, list[str]]:
     """The whole verb against a backend reached by ``call`` and ``poll``: run, report,
-    keep or close the browser, write the bundle. ``(result, instance, files)``."""
-    result, instance = await run(call, poll, out, where.label)
-    good = result.get("outcome") in _GOOD
-    outcome = str(result.get("outcome"))
-    out("")
-    out(
-        f"{(cli_style.ok if good else cli_style.warn)(outcome)}: {result.get('detail')}"
-    )
-    if result.get("cause"):
-        out(f"cause: {result['cause']}")
-    if result.get("next"):
-        out(f"next: {result['next']}")
+    keep or close the browser, write the bundle. ``(result, instance, files)``. What
+    printing raises is raised at the end, after the bundle and the close."""
+    out = printer = _Printer(out)
     files: list[str] = []
-    if not good and instance:
-        _first, last = _pages(result)
-        if last.startswith(("http://", "https://")):
-            with contextlib.suppress(Exception):  # parking the window is a courtesy
-                await call("navigate", {"instance_id": instance, "url": last})
-    files = await write_bundle(call, instance, result, where)
+    result: dict[str, object] = {}
+    instance, good = "", False
+    try:
+        result, instance = await run(call, poll, out, where.label)
+        good = result.get("outcome") in _GOOD
+        outcome = str(result.get("outcome"))
+        out("")
+        out(
+            f"{(cli_style.ok if good else cli_style.warn)(outcome)}: "
+            f"{result.get('detail')}"
+        )
+        if result.get("cause"):
+            out(f"cause: {result['cause']}")
+        if result.get("next"):
+            out(f"next: {result['next']}")
+    finally:
+        # Whatever printing did (it can fail on an encoding or a closed pipe): the
+        # trace is written, and a window whose sign-in worked is closed.
+        try:
+            if result:
+                files = await _keep(call, instance, result, where, good)
+        finally:
+            if good and instance:
+                await call("close_instance", {"instance_id": instance})
     if good and instance:
-        await call("close_instance", {"instance_id": instance})
         out(cli_style.dim("its browser is closed"))
     elif instance:
         out(
@@ -308,6 +348,8 @@ async def try_it(
                 "--share adds screenshots"
             )
         )
+    if printer.failed is not None:
+        raise printer.failed
     return result, instance, files
 
 
