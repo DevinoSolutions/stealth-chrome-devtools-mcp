@@ -30,6 +30,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     debug_port_guard,
     login_flow,
     login_frames,
+    login_launch,
     login_seal,
     tab_open,
 )
@@ -418,7 +419,7 @@ async def test_a_login_aborts_when_the_guard_drops_in_the_middle_of_it(
         before = {t for t, _u in await _listed(iid)}
         with pytest.raises(ToolError) as caught:
             await asyncio.wait_for(_run(iid), 30)
-        trace = _refusal(caught, debug_port_guard.GUARD_DOWN)
+        trace = _refusal(caught, login_launch.guard_down(iid))
         # the password WAS typed and the login was at Enter (the hook that drops the
         # guard is what Enter would have called), and the refusal came from there
         assert "typing the password" in trace, trace
@@ -447,7 +448,7 @@ async def test_a_login_in_a_browser_whose_guard_ended_refuses_to_type(site, tmp_
             await asyncio.sleep(0.05)
         with pytest.raises(ToolError) as caught:
             await _run(iid)
-        trace = _refusal(caught, debug_port_guard.GUARD_DOWN)
+        trace = _refusal(caught, login_launch.guard_down(iid))
         assert "typing the" not in trace, trace  # not a field was touched
         assert not login_seal.sealing(iid)
     assert site.posts == []
@@ -475,7 +476,7 @@ async def test_a_guard_that_ends_during_a_login_stops_it_before_the_password(
         monkeypatch.setattr(login_flow, "_after_username", drop_the_guard)
         with pytest.raises(ToolError) as caught:
             await _run(iid)
-        trace = _refusal(caught, debug_port_guard.GUARD_DOWN)
+        trace = _refusal(caught, login_launch.guard_down(iid))
         # no step after the username's Enter looked for, typed or read the password
         # field (the wait for one the page may still be drawing runs BEFORE the
         # username is typed, so only what follows the Enter is checked)

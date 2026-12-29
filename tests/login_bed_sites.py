@@ -27,6 +27,8 @@ import secrets
 import threading
 import urllib.parse
 
+import login_bed_forms as forms
+
 USER = "bed-user@example.test"
 RIGHT = secrets.token_urlsafe(18)
 WRONG = secrets.token_urlsafe(18)
@@ -310,7 +312,7 @@ LOGIN_PAGES = {
     "provider_frame": '<iframe src="__OTHER__/gsi/button" width=300 height=60></iframe>',
     "identity_site": ONE_FORM,  # never shown: ``login_bed_identity`` serves its pages
 }
-SHAPES = (*LOGIN_PAGES, "reauth", "reauth_page")
+SHAPES = (*LOGIN_PAGES, "reauth", "reauth_page", *forms.SHAPES)
 
 
 class Bed:
@@ -329,6 +331,8 @@ class Bed:
         #: a ``login_bed_identity.IdentitySite``: the site's own pages, and the
         #: identity host's on ``identity``
         self.idp = None
+        #: a ``login_bed_forms.FormsSite`` for the shapes of the 2026-12-26 report
+        self.forms = forms.FormsSite(shape) if shape in forms.SHAPES else None
         self.main: http.server.ThreadingHTTPServer | None = None
         self.other: http.server.ThreadingHTTPServer | None = None
         self.identity: http.server.ThreadingHTTPServer | None = None
@@ -342,6 +346,10 @@ class Bed:
         return [post for post in self.posts if post["path"].endswith(suffix)]
 
     def fetched(self, suffix: str) -> bool:
+        """Whether a path ending so was requested; a ``?`` in ``suffix`` asks for that
+        query too."""
+        if "?" in suffix:
+            return any(suffix in path for path in self.gets)
         return any(path.split("?")[0].endswith(suffix) for path in self.gets)
 
     def provider_fetched(self, suffix: str) -> bool:
@@ -425,6 +433,8 @@ def _handler(bed: Bed):
                 return self._send(200, "SIGNED-IN" if signed_in else "SIGNED-OUT")
             if sub == "grant":
                 return self._send(200, "granted", [self._session(shape)])
+            if bed.forms is not None and bed.forms.get(self, bed, sub, signed_in, USER):
+                return None
             if bed.idp is not None and bed.idp.site_get(self, bed, sub, signed_in):
                 return None
             if sub == "auth/google" and bed.provider is not None:
@@ -515,6 +525,10 @@ def _handler(bed: Bed):
             if self._provider_request():
                 return bed.provider.post(self, fields)
             shape, sub = bed.shape, path.strip("/")
+            if bed.forms is not None and bed.forms.post(
+                self, bed, sub, fields, USER, RIGHT
+            ):
+                return None
             if sub == "user":
                 step = self._fill(shape, PASSWORD_STEP, fields.get("username", ""))
                 return self._send(200, step)

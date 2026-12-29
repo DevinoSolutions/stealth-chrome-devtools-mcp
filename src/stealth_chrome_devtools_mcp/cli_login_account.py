@@ -23,7 +23,8 @@ Module scope imports only the standard library.
 from __future__ import annotations
 
 import argparse
-import sys
+
+from stealth_chrome_devtools_mcp import secret_prompt
 
 #: What ``add``'s question calls this way in, and the answer it returns for it.
 CHOICE = "signed-in"
@@ -96,11 +97,11 @@ def _complete(args: argparse.Namespace) -> None:
     from stealth_chrome_devtools_mcp.cli_login import _ask, _missing
 
     if not args.provider:
-        if not sys.stdin.isatty():
+        if not secret_prompt.has_terminal():
             raise _missing(["--provider"])
         args.provider = "google"
     if not args.account:
-        if not sys.stdin.isatty():
+        if not secret_prompt.has_terminal():
             raise _missing(["--account"])
         args.account = _ask(
             "account", "--account", f"the {args.provider} account (email) to pick"
@@ -120,7 +121,7 @@ def add(args: argparse.Namespace) -> int:
     from stealth_chrome_devtools_mcp.embedded import vault_edit
 
     _check(args)
-    if args.provider and not args.account and not sys.stdin.isatty():
+    if args.provider and not args.account and not secret_prompt.has_terminal():
         _refuse("a provider login needs --account (the email the provider shows)")
     if args.account and not args.provider:
         _refuse("--account needs --provider (google)")

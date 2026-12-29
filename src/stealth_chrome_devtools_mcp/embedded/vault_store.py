@@ -682,15 +682,17 @@ def freeze(label: str) -> None:
 
 
 #: What a refusal says when a sign-in page or a host is of another site: the one thing
-#: an agent cannot do, and the one command a person runs.
+#: a tool cannot do, and the one command that does it (the passphrase on stdin, or typed
+#: at a terminal).
 PAGE_ELSEWHERE = (
-    "the sign-in page must be on the login's site (or a subdomain of it): a person "
-    "adds a login for a page on another site with `stealthy login add` at a terminal"
+    "the sign-in page must be on the login's site (or a subdomain of it): `stealthy "
+    "login add ... --passphrase-stdin` adds a login for a page on another site (the "
+    "passphrase is the first line of stdin; a person can type it at a terminal)"
 )
 HOST_ELSEWHERE = (
     "every host a password may be typed on must be the login's site or a subdomain of "
-    "it: a person records any other with `stealthy login add` or `stealthy login "
-    "edit` at a terminal"
+    "it: `stealthy login add` or `stealthy login edit` with --passphrase-stdin (the "
+    "passphrase on stdin) records any other"
 )
 
 

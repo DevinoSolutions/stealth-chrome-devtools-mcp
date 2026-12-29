@@ -27,7 +27,10 @@ tab's own process (under this product's launch flags most provider iframes are:
 ``--disable-features=IsolateOrigins,site-per-process``), and
 ``Target.targetCreated`` / ``targetInfoChanged`` on the browser connection, for an
 iframe target of its own (``arm_popups`` already switches Target discovery on, so
-nothing new is asked of Chrome there). ``Page.enable`` is the one command a tab is
+nothing new is asked of Chrome there). A widget below a wrapper frame is told the
+same way: its target's parent is the wrapper, which is no tab's top frame, so every
+tab is hinted (``InstanceWatch.hint``) and the scan that follows finds it at any
+depth (``captcha_frames``). ``Page.enable`` is the one command a tab is
 sent for it, once. Both are only HINTS: an event wakes a scan, and the scan decides
 what is on the page, so an event of a frame that is no widget costs one scan and a
 missed one costs at most ``IDLE_POLL`` (the poll scans every tab regardless). A tab
@@ -55,7 +58,7 @@ if TYPE_CHECKING:
 
     from nodriver import Browser, Tab
 
-    from stealth_chrome_devtools_mcp.embedded.captcha_geometry import ScanResult
+    from stealth_chrome_devtools_mcp.embedded.captcha_geometry import ScanResult, Step
 
 #: A tab whose arming failed is tried again after this long, not on every sweep.
 REARM_AFTER = 10.0
@@ -112,6 +115,9 @@ class Known:
 
     frames: tuple[tuple[str, str, str], ...]
     out_of_process: bool
+    #: Each frame's chain from the top document (``(frame_id, steps)``): a frame
+    #: with none is a child of the top document.
+    paths: tuple[tuple[str, tuple[Step, ...]], ...] = ()
 
 
 @dataclass(eq=False)
@@ -217,6 +223,7 @@ class TabWatch:
             else Known(
                 tuple(f for f in result.frames if f[1] in pending),
                 result.out_of_process,
+                tuple((f, p) for f, p in result.paths.items() if f in pending),
             ),
         )
 

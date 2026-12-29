@@ -13,10 +13,12 @@ records them, in the two places one is at the terminal:
   hosts were recorded, or whose sign-in moved) and ADDS what it found to the entry's
   hosts; it never removes one (``login edit LABEL --host HOST ...`` does that).
 
-Both need a terminal, a backend of this release (the walk is the backend's: a browser
-and a sealed tab) and, for ``pin``, the passphrase, because it writes the vault. An
-agent's ``login`` has no way to do either, which is the point: the hosts are a person's
-decision and the person is shown the list.
+Both need a backend of this release (the walk is the backend's: a browser and a sealed
+tab) and, for ``pin``, the passphrase, because it writes the vault: typed at a terminal
+or on stdin with ``--passphrase-stdin``. The ``login`` TOOL has no way to record a host,
+which is the point: the hosts are the decision of whoever holds the passphrase, and
+whoever runs the command is shown the list (``vault add`` walks only where a person can
+see it, so an agent uses ``pin``).
 
 Module scope imports only the standard library, like ``cli_login_site``.
 """
@@ -53,7 +55,8 @@ def add_verbs(verb: Callable[[str, str], argparse.ArgumentParser]) -> None:
     pin = verb(
         "pin",
         "record the hosts a site-only login's sign-in uses, by walking to its sign-in "
-        "form (nothing is typed; a terminal only; the vault must be unlocked)",
+        "form (nothing is typed; the vault must be unlocked; the passphrase: a "
+        "terminal or --passphrase-stdin)",
     )
     pin.add_argument("label", nargs="?", help="the login's label")
 
@@ -218,7 +221,8 @@ def cmd_pin(args: argparse.Namespace) -> int:
         raise _RefusedError(
             "no backend of this release holds the vault unlocked, so no browser can "
             "look at the site",
-            hint="`stealthy login unlock` first (it asks for the passphrase)",
+            hint="`stealthy login unlock` first (`--passphrase-stdin` takes the "
+            "passphrase from the first line of stdin)",
         )
     site = str(entry["site"]).removeprefix("www.")
     print(cli_style.dim(f"looking at how {site} signs in; nothing is typed"))

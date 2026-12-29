@@ -954,7 +954,7 @@ OS_COMMAND_SITES = {
 WRITE_SITES = {
     ("embedded/reader_gone.py", "_abandon"): "the CLI's and the stdio proxy's own stdout (and the proxy's stderr) redirect to the null device, once the reader has gone",
     ("cli_login_try.py", "_put"): "`stealthy login try`: writes trace.json (and, with --share after a FAILURE, two fresh-load screenshots of the person's own tab, taken with nothing typed) to <state dir>/login-debug/<label>-<time>/; the label passes the vault's label rule (a-z, 0-9, -) in bundle_dir before any path exists, so no caller text can name another path; owner-only (mode / protected DACL); the trace holds no value, name, id, cookie or query string; a person at a terminal runs it, no tool calls it",
-    ("cli_login_device.py", "cmd_export"): "`stealthy login export`: a person at a terminal names the file; no tool calls it",
+    ("cli_login_device.py", "cmd_export"): "`stealthy login export`: whoever runs the command names the file; no tool calls it",
     ("cli_supervise.py", "cmd_supervise"): "the supervisor's own log",
     ("embedded/atomic_file.py", "write_text"): "THE atomic writer: its callers pass the product's own state files",
     ("embedded/atomic_file.py", "write_json"): "the same writer, serialising first",

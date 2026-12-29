@@ -87,7 +87,7 @@ _WATCH = "`stealthy login try {label} --watch`"
 #: cause -> the command that deals with it (``{label}`` is the login's label).
 _FIX: dict[str, str] = {
     "unknown_login": "`stealthy login list`",
-    "vault_locked": "`stealthy login unlock`",
+    "vault_locked": "`stealthy login unlock --passphrase-stdin`",
     "frozen": "`stealthy login edit {label}`",
     "page_unreachable": "`stealthy login edit {label} --login-url https://...`",
     "no_form": "`stealthy login edit {label} --login-url https://...`",
@@ -127,6 +127,9 @@ _RULES: tuple[tuple[str, str | None, str | None], ...] = (
     ("password_rejected", "rejected", None),
     ("code_needed", "needs_totp", None),
     ("second_step", "needs_user", "now showing another step"),
+    # a page with no form after the password (``login_after``): said in its own words
+    ("not_confirmed", "needs_user", "asks for a puzzle or captcha"),
+    ("not_confirmed", "needs_user", "shows no sign-in form but says it went wrong"),
     ("timed_out", "timed_out", None),
     ("vault_locked", "locked", None),
     ("unknown_login", None, "no stored login named"),

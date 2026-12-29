@@ -1,17 +1,20 @@
 """THE one hidden prompt of the CLI: a secret typed at a terminal, one ``*`` per key.
 
 ``cli_login._hidden`` (the passphrase, its confirmation, a site password) is the only
-caller. At a terminal each character shows as ``*`` and Backspace takes one back; the
-characters themselves are never written anywhere. **Without a terminal it REFUSES**
-(:class:`NoTerminalError`) and reads nothing: the standard library's hidden prompt
-reads the CONSOLE on Windows and the controlling terminal on POSIX, never the pipe the
-command was given, so it blocked forever with no output (an agent running
-``stealthy login add`` hung). A secret that has no terminal to be typed at is given on
-stdin by the flag that says so (``--password-stdin``), never asked for. Enter ends;
-Ctrl+C raises ``KeyboardInterrupt`` and Ctrl+D (or end of input) raises ``EOFError``.
-Pasted text is one ``*`` per character. A key that arrives in two parts (a Windows
-arrow key is ``\\x00`` or ``\\xe0`` and a code; a POSIX one is an escape sequence) is
-dropped whole and never becomes part of the secret.
+caller of ``read_secret``; ``read_stdin_line`` is the one reader of a secret line from
+stdin (``--password-stdin``, and ``--passphrase-stdin`` through
+``cli_login_passphrase``). At a terminal each character shows as ``*`` and Backspace
+takes one back; the characters themselves are never written anywhere. **Without a
+terminal it REFUSES** (:class:`NoTerminalError`) and reads nothing: the standard
+library's hidden prompt reads the CONSOLE on Windows and the controlling terminal on
+POSIX, never the pipe the command was given, so it blocked forever with no output (an
+agent running ``stealthy login add`` hung). A secret that has no terminal to be typed at
+is given on stdin by the flag that says so (``--password-stdin``,
+``--passphrase-stdin``), never asked for. Enter ends; Ctrl+C raises
+``KeyboardInterrupt`` and Ctrl+D (or end of input) raises ``EOFError``. Pasted text is
+one ``*`` per character. A key that arrives in two parts (a Windows arrow key is
+``\\x00`` or ``\\xe0`` and a code; a POSIX one is an escape sequence) is dropped whole
+and never becomes part of the secret.
 
 On Windows, at a real console, the keys are the console's own input events
 (``ReadConsoleInputW``): a key press carries the character it types, or none (an
@@ -31,7 +34,9 @@ from __future__ import annotations
 import collections
 import contextlib
 import functools
+import os
 import sys
+import time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -88,6 +93,109 @@ def _is_console(descriptor: int) -> bool:
         return False  # a descriptor with no handle is no console
     except AttributeError:
         return True  # no Windows API here (a test double): isatty's word stands
+
+
+#: How long ``--password-stdin`` waits for the first line before it gives up.
+STDIN_TIMEOUT_S = 30.0
+_STDIN_POLL_S = 0.02
+_STDIN_CHUNK = 4096
+_ERROR_BROKEN_PIPE = 109  # the writer closed its end: end of input
+
+
+class StdinTimeoutError(RuntimeError):
+    """Nothing that ends a line arrived on stdin in time (stdin is open, and silent)."""
+
+
+class StdinNotUtf8Error(ValueError):
+    """The line on stdin is not UTF-8. It carries no byte of it: a secret that did not
+    decode must not end up in an error message or a traceback."""
+
+
+def _windows_ready(descriptor: int, wait: float) -> bool:
+    """Whether a read of the pipe behind *descriptor* would not block, within *wait*
+    seconds. ``select`` cannot watch a Windows pipe, so it is asked what is in it
+    (``PeekNamedPipe``). A descriptor that is no pipe (a file, ``NUL``, a console) is
+    ready: a read of one ends by itself."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        handle = msvcrt.get_osfhandle(descriptor)
+    except OSError:
+        return True
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    available = wintypes.DWORD()
+    deadline = time.monotonic() + wait
+    while True:
+        if not kernel32.PeekNamedPipe(
+            handle, None, 0, None, ctypes.byref(available), None
+        ):
+            return True  # a closed pipe is the end of input; anything else is no pipe
+        if available.value:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_STDIN_POLL_S, remaining))
+
+
+def _posix_ready(descriptor: int, wait: float) -> bool:
+    import select
+
+    return bool(select.select([descriptor], [], [], wait)[0])
+
+
+def read_stdin_line(timeout: float | None = None) -> str:
+    """The first line of stdin without its line end, read in at most *timeout* seconds
+    and WITHOUT waiting for the end of input: a pipe a caller left open (Windows OpenSSH
+    gives every command one, and nothing ever closes it) answers as soon as a line is in
+    it, and a silent one raises :class:`StdinTimeoutError` instead of waiting for ever.
+    ``""`` when the input ended before any text. It reads the descriptor itself, so no
+    thread is left blocked on it when the command ends.
+
+    A read takes what the descriptor has, which can be more than one line (a passphrase
+    and a password written together): what follows the first line is kept for the NEXT
+    call (:func:`drop_buffered_stdin` forgets it), so two secrets on stdin are two calls
+    of this one reader.
+
+    The line is UTF-8, whatever the console's code page and with or without
+    ``PYTHONUTF8`` (a person types the same text at a terminal, and the key is made
+    from its UTF-8): a leading byte order mark is dropped, and bytes that are not UTF-8
+    raise :class:`StdinNotUtf8Error`, which shows none of them."""
+    try:
+        descriptor = sys.stdin.fileno()
+    except (AttributeError, OSError, ValueError):  # no descriptor: a test double
+        return sys.stdin.readline().rstrip("\r\n")
+    timeout = STDIN_TIMEOUT_S if timeout is None else timeout
+    ready = _windows_ready if sys.platform == "win32" else _posix_ready
+    deadline = time.monotonic() + timeout
+    data = _unread.pop() if _unread else b""
+    while b"\n" not in data:
+        if not ready(descriptor, max(deadline - time.monotonic(), 0.0)):
+            raise StdinTimeoutError(f"no line arrived on stdin in {timeout:g}s")
+        chunk = os.read(descriptor, _STDIN_CHUNK)
+        if not chunk:
+            break
+        data += chunk
+    first, newline, rest = data.partition(b"\n")
+    if newline and rest:
+        _unread.append(rest)
+    try:
+        text = first.decode("utf-8")
+    except UnicodeDecodeError:
+        raise StdinNotUtf8Error("the line on stdin is not UTF-8") from None
+    return text.removeprefix("\ufeff").rstrip("\r")
+
+
+#: What :func:`read_stdin_line` read past the line it returned (zero or one chunk).
+_unread: list[bytes] = []
+
+
+def drop_buffered_stdin() -> None:
+    """Forget what :func:`read_stdin_line` read past the last line it returned, so a
+    secret that was not asked for is not kept in memory."""
+    _unread.clear()
 
 
 def _always() -> bool:

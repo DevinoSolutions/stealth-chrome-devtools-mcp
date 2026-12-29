@@ -21,7 +21,7 @@ from vault_helpers import (
     unlocked_vault,
 )
 
-HINT = "a person must run `stealthy login unlock`"
+HINT = "`stealthy login unlock --passphrase-stdin`"
 PASSWORD = "Tr0ub4dor&3-marker"
 
 

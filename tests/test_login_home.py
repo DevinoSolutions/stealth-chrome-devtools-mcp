@@ -302,3 +302,31 @@ async def test_a_page_that_cannot_be_read_for_the_hint_costs_only_the_hint(monke
 )
 def test_a_walk_starts_from_the_https_root_of_the_login_urls_host(login_url, root):
     assert login_home.walk_root(login_url) == root
+
+
+def test_a_sign_in_that_ended_on_another_page_names_it_and_the_command_to_ask_it():
+    said = login_home.landed("shop", "https://u:p@shop.test/members/my?x=1#f")
+    assert said.startswith("signed in (the page the login ended on, ")
+    assert "stealthy login edit shop --home-url https://shop.test/members" in said
+    assert "u:p" not in said
+    assert "x=1" not in said
+    assert "/members/my" not in said
+
+
+@pytest.mark.parametrize(
+    "landing",
+    [
+        "https://shop.test/u/alice-smith/orders",
+        "https://shop.test/s/tok_9f8e7d6c5b4a/home",
+        "https://shop.test/members/alice@example.test",
+        "https://shop.test/a/b/c/d",
+    ],
+)
+def test_the_landing_page_is_said_by_its_first_path_segment_only(landing):
+    """What a path holds after its first segment may be the account's name or a token:
+    it is not put in the answer, where the audit log and a transcript keep it."""
+    said = login_home.landed("shop", landing)
+    first = "/" + landing.split("shop.test/")[1].split("/")[0]
+    assert f"https://shop.test{first}" in said
+    for private in ("alice", "tok_", "9f8e", "orders", "/b/c", "/home"):
+        assert private not in said
