@@ -376,29 +376,39 @@ class Measurer:
 
     async def solved(self, placed: Placed) -> bool:
         """Whether the widget of *placed* holds a response token: ``SOLVED_JS``, run
-        on its ``<iframe>`` in the session that element lives in."""
+        on its ``<iframe>`` in the session that element lives in. Raises
+        ``Unmeasured`` when that session (a wrapper's) cannot answer."""
         if placed.session is not None:
             self.resolved_in.add(placed.session)
-        remote = await self.send(
-            self.tab,
-            cdp.dom.resolve_node(
-                backend_node_id=cdp.dom.BackendNodeId(placed.iframe),
-                object_group=OBJECT_GROUP,
-            ),
-            placed.session,
-        )
-        if remote.object_id is None:
-            return False
-        answer, thrown = await self.send(
-            self.tab,
-            cdp.runtime.call_function_on(
-                SOLVED_JS,
-                object_id=remote.object_id,
-                return_by_value=True,
-                silent=True,
-            ),
-            placed.session,
-        )
+        try:
+            remote = await self.send(
+                self.tab,
+                cdp.dom.resolve_node(
+                    backend_node_id=cdp.dom.BackendNodeId(placed.iframe),
+                    object_group=OBJECT_GROUP,
+                ),
+                placed.session,
+            )
+            if remote.object_id is None:
+                return False
+            answer, thrown = await self.send(
+                self.tab,
+                cdp.runtime.call_function_on(
+                    SOLVED_JS,
+                    object_id=remote.object_id,
+                    return_by_value=True,
+                    silent=True,
+                ),
+                placed.session,
+            )
+        except ProtocolException as err:
+            if placed.session is None:
+                raise  # the TAB's own session ending is the caller's to read
+            # A wrapper's target went (or was replaced) since it was measured: this
+            # widget, this scan. Only the tab's own session ending means the tab is.
+            if err.code == SESSION_GONE:
+                sessions_of(self.tab).forget(placed.session)
+            raise Unmeasured from err
         return thrown is None and answer.value is True
 
     async def release(self) -> None:
@@ -412,6 +422,45 @@ class Measurer:
                 )
             except ProtocolException:
                 sessions_of(self.tab).forget(session)
+
+
+#: What a frame may differ by between two measurements of the same place: layout
+#: rounds, so equal boxes are not always bit-equal.
+_SAME_PX = 0.5
+_SAME_SCALE = 0.001
+
+
+async def unmoved(tab: Tab, send: Send, hit: CaptchaHit) -> bool:
+    """Whether every wrapper of *hit*'s chain that is a target of its own is still
+    where the click point was worked out. ``lands_through`` asks each wrapper's
+    session at the point's place in the wrapper's document, from where the scan put
+    the wrapper: a wrapper that has moved since (the page scrolled, a banner pushed
+    it down, a page moving it as the mouse comes) still answers its ``<iframe>`` on top
+    there, and the press would land on the wrapper's own page. So the whole chain is
+    measured again, and nothing is pressed unless every box, scale and offset of it
+    (the widget's own, so a wrapper's scroll too) is what the point came from."""
+    if not hit.levels:
+        return True  # the top document's hit test alone answers (the clicker's)
+    try:
+        now = await Measurer(tab, send).place(hit.steps)
+    except Unmeasured:
+        return False
+    if len(now.levels) != len(hit.levels):
+        return False
+    return all(
+        a.session == b.session
+        and a.owner == b.owner
+        and abs(a.x - b.x) <= _SAME_PX
+        and abs(a.y - b.y) <= _SAME_PX
+        and abs(a.scale - b.scale) <= _SAME_SCALE
+        for a, b in zip(now.levels, hit.levels, strict=True)
+    ) and (
+        abs(now.x - hit.iframe_x) <= _SAME_PX
+        and abs(now.y - hit.iframe_y) <= _SAME_PX
+        and abs(now.width - hit.iframe_width) <= _SAME_PX
+        and abs(now.height - hit.iframe_height) <= _SAME_PX
+        and abs(now.scale - hit.scale) <= _SAME_SCALE
+    )
 
 
 async def lands_through(
