@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### `captcha`: a widget inside another frame is clicked
+
+Signing in to Instagram lands on a page whose one iframe is a wrapper of the site's own (`/common/referer_frame.php`), and Google's reCAPTCHA Enterprise "I'm not a robot" frame sits INSIDE it. The auto-clicker only looked at the top document's own child frames, so `get_captcha_status` said `active: true, clicks: []` and nothing was ever clicked.
+
+- **A provider widget is now found and clicked at any depth:** a Turnstile, reCAPTCHA v2 (Enterprise too) or hCaptcha frame below one wrapper of the page's own site, below a wrapper of another site, or below two wrappers, mixed. The new `captcha_frames.py` follows each frame's parents up to the top document and measures it wrapper by wrapper, so the click lands where the checkbox really is in the page (the wrappers' borders, padding, scroll and CSS scale all counted).
+- **Everything a direct widget had, a nested one has:** it is left alone while a wrapper or the page has scrolled it out of sight, while anything covers it (an element of the page over the wrapper, or one inside it), and while a puzzle shows in a nested frame; the press checks, in each wrapper, that the widget is what is on top; the checkbox state, the retry timers, the click record in `get_captcha_status` and the idle-tab watching (a tab with only a nested widget is not left idle) work the same.
+- **Not found:** a provider frame that is in the page's own process but INSIDE a wrapper that is a process of its own (Chrome lists such a frame only in that wrapper's own frame tree, which is not asked for: it would cost every idle tab a call). A direct widget and a page with no widget send exactly the same calls as before.
+
 ### `login`: the pages after the password, a remembered account, and a landing page that is the session
 
 Reported from a laptop on 2.1.80; each case has a fixture in the login bed (`tests/login_bed_forms.py`) that was run before the fix.
