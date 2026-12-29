@@ -24,15 +24,15 @@ passphrase, refuses while any backend the registry knows has run caller Python
 the other); ``unlock`` and ``status`` run the same census; ``destroy`` locks every
 backend the registry records and deletes the file, which turns the mode off.
 
-**Who may type the passphrase.** ``init`` and ``unlock`` refuse to run unless
-stdin is a terminal, so a script or an agent cannot feed them: the passphrase is a
-person's, typed once. After that the backend holds the vault open, and ``add``,
-``edit`` and ``list`` go through it with NO terminal and no passphrase (a password
-comes on stdin, ``--password-stdin``; nothing here ever prints one). With no backend
-holding it open a verb that needs the passphrase and has no terminal REFUSES at once
-(``secret_prompt`` never waits on a console no pipe can answer), saying a person must
-run ``unlock``. ``remove`` and the passphrase path (``--ask-passphrase``) ask for the
-passphrase each time and rewrite the file themselves.
+**Who may give the passphrase.** A person types it at a terminal, or whoever runs the
+command gives it on stdin with ``--passphrase-stdin`` (``cli_login_passphrase``: the
+owner's decision of 2026-12-29, so an agent with no terminal runs every verb); a
+password comes on stdin too, ``--password-stdin``, after it. Nothing here ever prints
+one. After ``unlock`` the backend holds the vault open, and ``add``, ``edit`` and
+``list`` go through it with no passphrase at all. With neither a terminal nor the flag
+a verb that needs the passphrase REFUSES at once, naming the flag (``secret_prompt``
+never waits on a console no pipe can answer). ``remove`` and the passphrase path
+(``--ask-passphrase`` or the flag) rewrite the file themselves.
 
 Module scope imports only the standard library; every ``embedded`` import is
 inside the function that needs it, so building the parser for any other verb
@@ -57,6 +57,7 @@ from stealth_chrome_devtools_mcp import (
     cli_login_device,
     cli_login_edit,
     cli_login_fleet,
+    cli_login_passphrase,
     cli_login_pin,
     cli_login_site,
     cli_login_try,
@@ -137,9 +138,15 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     login.set_defaults(login_help=login.print_help)  # bare `stealthy login`
 
     def verb(name: str, help_text: str) -> argparse.ArgumentParser:
-        return verbs.add_parser(name, help=help_text, allow_abbrev=False)
+        return cli_login_passphrase.add_flag(
+            verbs.add_parser(name, help=help_text, allow_abbrev=False), name
+        )
 
-    verb("init", "create the vault (asks for a new passphrase twice)")
+    verb(
+        "init",
+        "create the vault (asks for a new passphrase twice at a terminal; with "
+        "--passphrase-stdin it is one line of stdin)",
+    )
 
     add = verb("add", "add a login; the password is asked for at a hidden prompt")
     add.epilog = (
@@ -235,7 +242,9 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     remove.add_argument("label", nargs="?")
 
     unlock = verb(
-        "unlock", "put the key in the running backend's memory (a terminal only)"
+        "unlock",
+        "put the key in the running backend's memory (the passphrase is typed at a "
+        "terminal or given with --passphrase-stdin)",
     )
     unlock.add_argument(
         "--for",
@@ -256,11 +265,6 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         action="store_true",
         help="also list what vault mode restricts",
     )
-    verb(
-        "destroy",
-        "delete the vault and every stored login (a terminal only); turns vault "
-        "mode off, so the tools it restricts work again",
-    )
 
     audit = verb("audit", "print the login attempts the backend recorded")
     audit.add_argument(
@@ -278,28 +282,28 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
 
 
 def _require_terminal(what: str) -> None:
-    if not secret_prompt.has_terminal():
-        raise _RefusedError(
-            f"`stealthy login {what}` asks for the passphrase at a terminal and "
-            "will not take it from a pipe or a script",
-            code=2,
-        )
+    """The verb needs the passphrase: a terminal to type it at, or the flag."""
+    if not cli_login_passphrase.available():
+        raise cli_login_passphrase.refusal(what)
 
 
 def _hidden(prompt: str) -> str:
     """THE one prompt for a secret: ``*`` per character at a terminal (see
     ``secret_prompt``). Without a terminal it is a refusal that says what to do, never
-    a wait: the passphrase is a person's, typed once at ``stealthy login unlock``; a
-    password is given with ``--password-stdin``."""
+    a wait: the passphrase is given with ``--passphrase-stdin``
+    (``cli_login_passphrase``) and a password with ``--password-stdin``."""
+    if "passphrase" in prompt and cli_login_passphrase.active():
+        return cli_login_passphrase.take()
     try:
         return secret_prompt.read_secret(prompt)
     except secret_prompt.NoTerminalError:
         if "passphrase" in prompt:
             raise _RefusedError(
-                "no terminal to type the vault passphrase at: a person must run "
-                "`stealthy login unlock` once at a terminal, then run this again "
-                "(while the backend holds the vault unlocked, `add`, `edit` and "
-                "`list` need no passphrase)",
+                "no terminal to type the vault passphrase at: give it on stdin with "
+                "--passphrase-stdin (its first line), or run `stealthy login unlock "
+                "--passphrase-stdin` once and then this again (while the backend "
+                "holds the vault unlocked, `add`, `edit` and `list` need no "
+                "passphrase)",
                 code=2,
             ) from None
         raise _RefusedError(
@@ -353,7 +357,10 @@ _LABEL = ("LABEL", "label")
 
 
 def _new_secret(what: str) -> str:
-    """A secret typed twice, so a typo cannot be stored unnoticed."""
+    """A secret typed twice, so a typo cannot be stored unnoticed (the passphrase on
+    stdin is one line: there is nothing to retype)."""
+    if what == "new passphrase" and cli_login_passphrase.active():
+        return cli_login_passphrase.take()
     first = _hidden(f"{what}: ")
     if not first:
         raise _RefusedError(f"{what} cannot be empty")
@@ -366,6 +373,8 @@ def _password(args: argparse.Namespace) -> str:
     """The new password, typed twice or read from stdin. The tools refuse an ordinary
     one at the door; a person is let keep it and told once (naming no value)."""
     if args.password_stdin:
+        if cli_login_passphrase.active():
+            cli_login_passphrase.take()  # its line comes first
         try:
             password = secret_prompt.read_stdin_line()
         except secret_prompt.StdinTimeoutError:
@@ -758,48 +767,6 @@ def _lock_everywhere() -> list[str]:
     return warnings
 
 
-def _cmd_destroy(_args: argparse.Namespace) -> int:
-    from stealth_chrome_devtools_mcp.embedded import vault_mode
-
-    _require_terminal("destroy")
-    path = _store().VAULT_PATH
-    if not vault_mode.vault_exists():
-        raise _RefusedError("there is no vault to delete")
-    if path.is_dir() and not path.is_symlink():
-        raise _RefusedError(
-            f"{path} is a directory, not a vault file",
-            hint="remove it yourself; vault mode stays on while anything is there",
-        )
-    print(
-        cli_style.warn(
-            f"this deletes {path} and every login in it (the audit log stays), and "
-            "turns vault mode off in every backend"
-        )
-    )
-    if input("type DESTROY to go on: ").strip() != "DESTROY":
-        raise _RefusedError("nothing was deleted")
-    warnings = _lock_everywhere()  # drop every key a backend still holds, first
-    forget = cli_login_device.forgetter()
-    try:
-        path.unlink()
-    except OSError as exc:
-        raise _RefusedError(
-            f"could not delete {path} ({exc.strerror or type(exc).__name__}); "
-            "vault mode stays on"
-        ) from None
-    forget()
-    for warning in warnings:
-        print(
-            cli_style.warn(
-                f"warning: {warning}; it may still hold the key until it restarts",
-                sys.stderr,
-            ),
-            file=sys.stderr,
-        )
-    print(cli_style.ok("deleted the vault"))
-    return 0
-
-
 def _cmd_remove(args: argparse.Namespace) -> int:
     _fill(args, {"label": _LABEL})
     header, key, entries = _open()
@@ -954,7 +921,6 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "lock": _cmd_lock,
     "status": _cmd_status,
     "audit": _cmd_audit,
-    "destroy": _cmd_destroy,
     **cli_login_device.COMMANDS,
     **cli_login_pin.COMMANDS,
     **cli_login_try.COMMANDS,
@@ -969,6 +935,7 @@ def cmd_login(args: argparse.Namespace) -> int:
     if args.login_command is None:
         args.login_help()
         return 0
+    cli_login_passphrase.begin(args)
     try:
         return _COMMANDS[args.login_command](args)
     except _RefusedError as exc:
@@ -982,6 +949,8 @@ def cmd_login(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return cli_call.EXIT_INTERRUPTED
+    finally:
+        cli_login_passphrase.end()
 
 
 #: Verb name -> body, for ``cli``'s ``_DISPATCH`` (``cli_supervise.DISPATCH``'s shape).

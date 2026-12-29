@@ -5,14 +5,15 @@ exist, ``login`` signs one in, and ``add_login`` and ``edit_login`` put one in o
 change one, so an agent can set the vault up without a terminal. The vault, the sealed
 tab and the page-driving live in ``vault_store``, ``login_seal`` and ``login_flow``;
 this module is only the surface, and the one thing it adds is turning a locked vault
-into the sentence that tells the agent what a person has to do.
+into the sentence that tells the agent the command that unlocks it.
 
 **The rule is that a password is never returned and never written to a log**, not that
 only a person can put one in (the owner's decision). So nothing here can return a
 secret: ``list_logins`` returns ``vault_store``'s public rows, ``login`` returns an
 outcome, and ``add_login`` and ``edit_login`` return labels and field NAMES. The
-passphrase is still a person's, typed once at ``stealthy login unlock``; these work only
-while a person has done that. A password passed to the two writers is masked
+passphrase is given once, to ``stealthy login unlock`` (typed at a terminal, or on stdin
+with ``--passphrase-stdin`` so an agent with no terminal can run it); these work only
+while that has been done. A password passed to the two writers is masked
 (``secret_registry.scoped``) for the whole of the call, so every line it can write (a
 log, the debug ring, a Sentry event, an error) masks it, and is forgotten when the call
 ends unless the vault kept it: a refused call leaves nothing registered, which a caller
@@ -37,14 +38,19 @@ from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 SECTION = "logins"
 
-LOCKED = "the login vault is locked: a person must run `stealthy login unlock`"
+LOCKED = (
+    "the login vault is locked: `stealthy login unlock --passphrase-stdin` unlocks it "
+    "(the passphrase is the first line of stdin; a person can type it at a terminal "
+    "with `stealthy login unlock`)"
+)
 
 
 async def list_logins() -> dict[str, object]:
     """
     List the logins a person stored in the login vault.
 
-    A person unlocks the vault once with `stealthy login unlock`; add_login and
+    The vault is unlocked once with `stealthy login unlock --passphrase-stdin` (the
+    passphrase on stdin; a person can type it at a terminal instead); add_login and
     edit_login then put logins in and change them. Nothing returns a password,
     and a username only for a login whose owner chose to show it. A login that
     was rejected once is `frozen` until edit_login(label, unfreeze=True).
@@ -187,8 +193,9 @@ def _writer_refusal(error: Exception, label: str | None) -> ToolError:
         ),
         vault_store.HostsWidenedError: (
             "that would let this login be typed on a host it does not allow now (a "
-            "new password in the same call does not change that); a person with the "
-            f"passphrase runs `stealthy login edit {label} ... --ask-passphrase`"
+            "new password in the same call does not change that); whoever has the "
+            f"passphrase runs `stealthy login edit {label} ... --passphrase-stdin` "
+            "(the passphrase on stdin; a person at a terminal: --ask-passphrase)"
         ),
     }
     for kind, sentence in sentences.items():
@@ -297,9 +304,9 @@ async def add_login(  # noqa: PLR0913  PERMANENT(the tool's arguments are the lo
     login (username and password), or, with provider and account, a login for a
     site that has a "Continue with <provider>" button, which stores no password.
 
-    The vault must be unlocked (a person ran `stealthy login unlock` once). The
-    password is stored encrypted and is never returned, logged or readable again
-    by any tool; it is typed only on the hosts named below. A label that exists
+    The vault must be unlocked (`stealthy login unlock --passphrase-stdin` was run
+    once). The password is stored encrypted and is never returned, logged or readable
+    again by any tool; it is typed only on the hosts named below. A label that exists
     is refused: edit_login changes it. The login is for a site you are allowed to
     use; the owner can see every add in `stealthy login audit`.
 
@@ -323,9 +330,9 @@ async def add_login(  # noqa: PLR0913  PERMANENT(the tool's arguments are the lo
             form is not found from it.
         hosts (list[str] | None): More hosts the password may be typed on, each the
             site or a subdomain of it (accounts.amazon.ca); any other host, and a
-            sign-in page on another site, is a person's to add with `stealthy login
-            add` at a terminal. Not for a login that signs in on its page, where
-            they REPLACE the page's host.
+            sign-in page on another site, is added with `stealthy login add
+            --passphrase-stdin` (the passphrase on stdin). Not for a login that signs
+            in on its page, where they REPLACE the page's host.
         home_url (str | None): The one page that shows you are signed in, when the
             site's home page does not (read only: never typed on).
         show_username (bool): Let list_logins show this username.
@@ -417,17 +424,17 @@ async def edit_login(  # noqa: PLR0913  PERMANENT(the tool's arguments are the l
     page (or clear one frozen after a rejected sign-in), or a provider login's
     account, provider, sign-in page or consent setting.
 
-    The vault must be unlocked (a person ran `stealthy login unlock` once). Only
-    what you pass changes; the password is never returned or readable again. A
-    frozen login is cleared by `unfreeze=True` (or by giving a new password:
+    The vault must be unlocked (`stealthy login unlock --passphrase-stdin` was run
+    once). Only what you pass changes; the password is never returned or readable
+    again. A frozen login is cleared by `unfreeze=True` (or by giving a new password:
     that clears it too). Changing the site, or letting a login be typed on a host
     it was not allowed on before (login_url or hosts on a new host), is a
-    person's change with the passphrase (`stealthy login edit LABEL ...
-    --ask-passphrase`): it is refused here, with a new password or without. You
-    may narrow the hosts. A provider login that signs in through a password login
-    (`via`) is changed by a person; one that names a provider and an account takes
-    `account`, `provider`, `login_url` and `allow_consent` here, and none of a
-    password login's fields.
+    change made with the passphrase (`stealthy login edit LABEL ...
+    --passphrase-stdin`, or --ask-passphrase at a terminal): it is refused here, with
+    a new password or without. You may narrow the hosts. A provider login that signs
+    in through a password login (`via`) is changed with the passphrase; one that
+    names a provider and an account takes `account`, `provider`, `login_url` and
+    `allow_consent` here, and none of a password login's fields.
 
     Args:
         label (str): The login's label, from list_logins.

@@ -13,23 +13,24 @@ work and the passphrase is not asked:
   that would let the login's STORED password be typed on a host it was not allowed on
   (the backend refuses it, and says so): a password is never sent anywhere new on the
   say of whoever has no passphrase. ``--ask-passphrase`` takes the passphrase path
-  anyway.
+  anyway, and so does ``--passphrase-stdin``, which gives the passphrase on stdin when
+  there is no terminal (``cli_login_passphrase``): then every change is allowed.
 * ``list`` asks the backend for exactly what the ``list_logins`` tool shows a model
   (``vault_store.public_entries``). ``--usernames`` and ``--ask-passphrase`` need the
   passphrase (the hosts and every username are in the encrypted file only).
 
-With no backend holding the vault open and no terminal both REFUSE at once
-(``cli_login._hidden``), saying a person must run ``stealthy login unlock``; they never
-wait. What a change MEANS is ``embedded.vault_edit``'s, for the passphrase path and the
-backend alike. Its own module because ``cli_login`` is at its line cap. Module scope
-imports only the standard library.
+With no backend holding the vault open, no terminal and no ``--passphrase-stdin`` both
+REFUSE at once (``cli_login._hidden``), naming the flag and ``stealthy login unlock``;
+they never wait. What a change MEANS is ``embedded.vault_edit``'s, for the passphrase
+path and the backend alike. Its own module because ``cli_login`` is at its line cap.
+Module scope imports only the standard library.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from stealth_chrome_devtools_mcp import secret_prompt
+from stealth_chrome_devtools_mcp import cli_login_passphrase, secret_prompt
 
 if TYPE_CHECKING:
     import argparse
@@ -108,11 +109,12 @@ def _backend(args: argparse.Namespace) -> dict[str, object] | None:
     if only and not secret_prompt.has_terminal():
         raise _RefusedError(
             f"{', '.join(only)} change where the stored password is typed or what a "
-            "model may see, so they need the passphrase, which only a person at a "
-            "terminal types",
+            "model may see, so they need the passphrase, which is typed at a terminal "
+            "or given on stdin",
             code=2,
             hint=(
-                f"at a terminal: stealthy login edit {args.label} ... --ask-passphrase"
+                f"give it: stealthy login edit {args.label} ... --passphrase-stdin "
+                "(a person at a terminal: --ask-passphrase)"
             ),
         )
     if only:
@@ -148,8 +150,8 @@ def _through(
             f"{why}; nothing was changed",
             code=2,
             hint=(
-                f"a person with the passphrase: stealthy login edit {args.label} "
-                "... --ask-passphrase"
+                f"with the passphrase: stealthy login edit {args.label} ... "
+                "--passphrase-stdin (a person at a terminal: --ask-passphrase)"
                 if outcome == cli_login_fleet.WIDENS
                 else None
             ),
@@ -266,10 +268,11 @@ def cmd_list(args: argparse.Namespace) -> int:
     from stealth_chrome_devtools_mcp.cli_login import _open, _RefusedError
     from stealth_chrome_devtools_mcp.embedded import vault_mode
 
-    if args.usernames and not secret_prompt.has_terminal():
+    if args.usernames and not cli_login_passphrase.available():
         raise _RefusedError(
             "--usernames reads the usernames and hosts from the encrypted file, which "
-            "needs the passphrase typed by a person at a terminal",
+            "needs the passphrase: give it on stdin with --passphrase-stdin (there is "
+            "no terminal to type it at)",
             code=2,
             hint="`stealthy login list` shows what the list_logins tool shows",
         )

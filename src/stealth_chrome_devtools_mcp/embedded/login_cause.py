@@ -87,7 +87,7 @@ _WATCH = "`stealthy login try {label} --watch`"
 #: cause -> the command that deals with it (``{label}`` is the login's label).
 _FIX: dict[str, str] = {
     "unknown_login": "`stealthy login list`",
-    "vault_locked": "`stealthy login unlock`",
+    "vault_locked": "`stealthy login unlock --passphrase-stdin`",
     "frozen": "`stealthy login edit {label}`",
     "page_unreachable": "`stealthy login edit {label} --login-url https://...`",
     "no_form": "`stealthy login edit {label} --login-url https://...`",

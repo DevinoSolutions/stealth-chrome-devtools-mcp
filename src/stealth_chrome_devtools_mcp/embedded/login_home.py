@@ -131,7 +131,7 @@ def advice(detail: str, label: str, home: str, suggested: str) -> str:
     (browsers leave ``;`` ``$`` ``(`` ``|`` ``'`` unencoded in a path), so it is put in
     the command the way ``next`` puts one: :func:`command_address`, which encodes every
     character a shell reads, once; a page that cannot be made safe gets the
-    placeholder, which a person completes at a terminal."""
+    placeholder, which its reader completes."""
     page = command_address(suggested) if suggested else None
     return (
         f"{detail}. The sign-in may have worked, but {clean(home)} did not show it. "

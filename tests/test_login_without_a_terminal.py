@@ -330,7 +330,6 @@ def test_the_read_only_verbs_that_need_no_passphrase_end_without_a_terminal(
     [
         ("pin", "work"),
         ("remove", "work"),
-        ("try", "--watch", "work"),
         ("unlock",),
         ("init",),
         ("bind",),
@@ -338,7 +337,7 @@ def test_the_read_only_verbs_that_need_no_passphrase_end_without_a_terminal(
         ("destroy",),
     ],
 )
-def test_a_verb_that_is_a_persons_alone_is_refused_at_once_without_a_terminal(
+def test_a_verb_that_needs_the_passphrase_is_refused_at_once_without_a_terminal(
     unlocked, argv
 ):
     code, _out, err, took = unlocked.cli(*argv)

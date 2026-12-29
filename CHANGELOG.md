@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### `stealthy login`: an agent with no terminal can now run every vault command
+
+The owner decided that an AI agent must be able to run the `stealthy login ...` and `stealthy vault ...` commands itself, instead of those commands being locked to a person at a terminal. An earlier decision already let an agent give a login's password with `--password-stdin`. This one lets it give the vault **passphrase** too: `--passphrase-stdin` on `init`, `unlock`, `add`, `list`, `edit`, `remove`, `bind`, `export` and `pin` reads the passphrase from the FIRST line of stdin (a command that also takes `--password-stdin` reads the passphrase line first, the password line second). For example `printf '%s\n' "$PASSPHRASE" | stealthy login unlock --passphrase-stdin`; `init --passphrase-stdin` takes one line as the new passphrase and does not ask twice. `destroy` asks for no passphrase, so it takes `--yes` instead of typing DESTROY (without it, and without a terminal, nothing is deleted). `try` no longer needs a terminal: it asks nothing.
+
+The trade the owner made: until now the passphrase was the one thing only a person at a terminal could type, so a process that could run commands could not open the vault. Now it can, if it has the passphrase, so the passphrase passes through whatever runs the command (an agent, a script, its logs if that tool keeps its own command or input log). What does not change: a password, a 2FA seed, the passphrase, a key or any decrypted vault content is never printed, returned to a model, put on a command line or in an environment variable, or written to a log, trace, debug bundle or audit record, and `export` still writes only the encrypted copy. The passphrase is never an argument (`--passphrase VALUE` does not exist) and is not read from an environment variable.
+
+Without the flag and without a terminal a command still stops at once, in under a second, and its error names `--passphrase-stdin`; it never waits. The one line is read once with a 30 second bound and never waits for the end of the input, so a silent open pipe is a clear error, not a hang. The `login` and `list_logins` tools' locked-vault error, and the tool help that told an agent to "run ... at a terminal", now give the command that works.
+
 ### `login`: the pages after the password, a remembered account, and a landing page that is the session
 
 Reported from a laptop on 2.1.80; each case has a fixture in the login bed (`tests/login_bed_forms.py`) that was run before the fix.

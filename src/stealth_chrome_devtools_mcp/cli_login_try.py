@@ -2,7 +2,8 @@
 the person can see, narrating each step as it happens, and keep what it found.
 
 For the time a login "just says needs_user". It needs the vault UNLOCKED (it does not
-ask for the passphrase itself: ``stealthy login unlock`` does, once) and a terminal.
+ask for the passphrase itself: ``stealthy login unlock`` does, once) and NO terminal:
+every line it prints goes to stdout, so an agent can run it and read the narration.
 It spawns its own disposable browser (a clone, headed), runs the ordinary ``login``
 tool in it, and while that runs reads the backend's live trace (``login_trace.live``,
 the same scrubbed steps the result will carry) to print each step. The sign-in itself
@@ -62,8 +63,8 @@ def add_verbs(verb: Callable[[str, str], argparse.ArgumentParser]) -> None:
     watch = verb(
         "try",
         "sign a login in, in a window you can see, narrating each step; on a "
-        "failure the window stays open and a debug bundle is written (a terminal "
-        "only; the vault must be unlocked)",
+        "failure the window stays open and a debug bundle is written (the vault "
+        "must be unlocked)",
     )
     watch.add_argument("label", help="the login's label")
     watch.add_argument(
@@ -371,16 +372,16 @@ def reach(backend: dict[str, object]) -> tuple[Call, Route]:
 def cmd_try(args: argparse.Namespace) -> int:
     """``stealthy login try LABEL --watch``; see the module docstring."""
     from stealth_chrome_devtools_mcp import cli_login_fleet
-    from stealth_chrome_devtools_mcp.cli_login import _RefusedError, _require_terminal
+    from stealth_chrome_devtools_mcp.cli_login import _RefusedError
     from stealth_chrome_devtools_mcp.embedded import vault_routes
 
-    _require_terminal("try")
     backend = cli_login_fleet.unlocked_backend()
     if backend is None:
         raise _RefusedError(
             "no backend of this release holds the vault unlocked, so nothing can "
             "be signed in",
-            hint="`stealthy login unlock` first (it asks for the passphrase)",
+            hint="`stealthy login unlock` first (`--passphrase-stdin` takes the "
+            "passphrase from the first line of stdin)",
         )
     call, route = reach(backend)
 
