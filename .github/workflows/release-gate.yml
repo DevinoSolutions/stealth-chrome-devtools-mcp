@@ -237,7 +237,11 @@ jobs:
           if-no-files-found: error
 
   coverage:
-    needs: plan
+    # After unit-tests, not beside it: the org has ONE macOS arm64 runner in effect
+    # (run 51991146668 ran its macOS jobs one after another), and GitHub cancels a
+    # job no runner took in about 30 min. Beside unit-tests this queued three 16 min
+    # macOS jobs at once, and the third was cancelled on five runs of v2.1.82.
+    needs: [plan, unit-tests]
     name: coverage (${{ matrix.runner_os }}/${{ matrix.runner_arch }})
     runs-on: ${{ matrix.os }}
     # The Windows cell measured 23.0, 23.3 and 24.9 min on v2.1.81 and was cut

@@ -292,4 +292,5 @@ async def test_one_login_typing_does_not_shorten_another_logins_times(monkeypatc
 
     await asyncio.gather(typist(), bystander())
     assert seen["typist"] < BOUND_MS
-    assert seen["bystander"] >= 5000
+    # 4999 was read once on CI: the two clock reads differ by a float short of 5 s.
+    assert seen["bystander"] >= 4990

@@ -142,8 +142,10 @@ def test_the_gate_takes_a_bounded_share_of_the_runner_pool(gate_jobs):
         )
     smoke_needs = gate_jobs["install-smoke"]["needs"]
     assert "build-dist" in smoke_needs, "install-smoke downloads build-dist's artifact"
-    for name in ("unit-tests", "coverage"):
-        assert gate_jobs[name]["needs"] == "plan", f"{name} is first-wave: only plan"
+    assert gate_jobs["unit-tests"]["needs"] == "plan", "unit-tests is first-wave"
+    # coverage waits for unit-tests: three macOS jobs queued at once lose one to the
+    # single macOS arm64 runner (cancelled unacquired on five v2.1.82 runs).
+    assert gate_jobs["coverage"]["needs"] == ["plan", "unit-tests"]
 
 
 def test_a_pull_request_runs_a_strict_subset_and_every_other_event_the_full_ledger():
