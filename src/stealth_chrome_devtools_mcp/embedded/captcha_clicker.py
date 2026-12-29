@@ -15,8 +15,10 @@ parent frame (``Target.getTargets``; an in-process frame comes from
 sits in the viewport. That works where a page script cannot: real Turnstile
 puts its iframe in a CLOSED shadow root, which ``querySelectorAll`` never sees.
 Neither call resets the session's node ids, unlike ``DOM.getDocument`` (F-884).
-Only a widget whose iframe is a direct child of the tab's top document is clicked
-(a box model inside another frame is in that frame's coordinates).
+At ANY depth (T-26931): a widget inside a wrapper iframe (Instagram's sign-in holds
+reCAPTCHA Enterprise's frame in one) is found by following its frame's parents up to
+the top document, and measured wrapper by wrapper into the top viewport, the one a
+click is sent in (``captcha_frames``: what Chrome answers at each level).
 
 **How fast.** A scan is a handful of CDP calls of 1-30 ms in all (measured), so
 the default interval is ``DEFAULT_INTERVAL`` (0.25 s), and the loop sleeps only until
@@ -87,6 +89,7 @@ from nodriver.core.connection import ProtocolException
 
 from stealth_chrome_devtools_mcp.embedded import (
     captcha_checkbox,
+    captcha_frames,
     captcha_watch,
     page_natives,
     tab_open,
@@ -98,12 +101,10 @@ from stealth_chrome_devtools_mcp.embedded.captcha_geometry import (
 from stealth_chrome_devtools_mcp.embedded.debug_logger import debug_logger
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator, Sequence
+    from collections.abc import Generator, Sequence
 
     from stealth_chrome_devtools_mcp.embedded.browser_manager import BrowserManager
-
-    #: Lists the browser's targets for a scan of one tab (``_provider_frames``).
-    TargetLister = Callable[[Tab], Awaitable[Sequence[cdp.target.TargetInfo]]]
+    from stealth_chrome_devtools_mcp.embedded.captcha_frames import TargetLister
 
 #: The tool section the three captcha tools register under, and the one name
 #: ``--disable-captcha`` puts in ``DISABLED_SECTIONS``: a disabled section also
@@ -185,34 +186,6 @@ _RECAPTCHA_PATHS = {
     "/recaptcha/enterprise/bframe": CHALLENGE,
 }
 _HCAPTCHA_FRAMES = {"checkbox": "hcaptcha", "challenge": CHALLENGE}
-
-#: The object group every remote object a scan creates goes into, released at
-#: the end of each scan so the page's heap does not grow with the monitor.
-_OBJECT_GROUP = "stealth-captcha-scan"
-
-#: Called ON the widget's ``<iframe>`` element: does its widget hold a response
-#: token yet? Climbs out of shadow roots (Turnstile's is closed, but the element
-#: handed in by ``DOM.resolveNode`` is already inside it) and then up a few
-#: ancestors to the first one holding a response field, which every provider
-#: renders next to its iframe.
-SOLVED_JS = r"""
-function () {
-  let node = this;
-  for (let root = node.getRootNode(); root && root.host; root = node.getRootNode()) {
-    node = root.host;
-  }
-  const selector = 'input[name*="response"], textarea[name*="response"]';
-  for (let scope = node.parentElement, depth = 0; scope && depth < 5;
-       scope = scope.parentElement, depth += 1) {
-    const fields = scope.querySelectorAll(selector);
-    if (fields.length) {
-      return Array.from(fields).some((f) => (f.value || '').length > 0);
-    }
-  }
-  return false;
-}
-"""
-
 
 #: The checkbox element inside each provider's checkbox frame. Turnstile has
 #: none to read: its checkbox is in a closed shadow root of its own frame.
@@ -346,55 +319,6 @@ async def _own_targets(tab: Tab) -> Sequence[cdp.target.TargetInfo]:
     return await _send(tab, cdp.target.get_targets())
 
 
-async def _provider_frames(
-    tab: Tab, targets: TargetLister = _own_targets
-) -> tuple[list[tuple[str, str, str]], bool]:
-    """``(kind, frame_id, url)`` of every provider frame that is a direct child
-    of ``tab``'s top document, and whether any of them is out of process.
-
-    *targets* lists the browser's targets (browser-wide, and the only place an
-    out-of-process frame shows): a sweep hands every tab ONE shared answer, and a
-    scan that knows of no such frame hands none.
-    """
-    tree = await _send(tab, cdp.page.get_frame_tree())
-    main = str(tree.frame.id_)
-    urls: dict[str, str] = {}
-    for child in tree.child_frames or []:
-        urls[str(child.frame.id_)] = child.frame.url + (child.frame.url_fragment or "")
-    out_of_process: set[str] = set()
-    for info in await targets(tab):
-        if info.type_ == "iframe" and str(info.parent_frame_id) == main:
-            urls[str(info.target_id)] = info.url
-            out_of_process.add(str(info.target_id))
-    frames = [
-        (kind, frame_id, url)
-        for frame_id, url in urls.items()
-        if (kind := classify(url)) is not None
-    ]
-    return frames, any(frame_id in out_of_process for _, frame_id, _ in frames)
-
-
-async def _solved(tab: Tab, backend_node_id: cdp.dom.BackendNodeId) -> bool:
-    remote = await _send(
-        tab,
-        cdp.dom.resolve_node(
-            backend_node_id=backend_node_id, object_group=_OBJECT_GROUP
-        ),
-    )
-    if remote.object_id is None:
-        return False
-    answer, thrown = await _send(
-        tab,
-        cdp.runtime.call_function_on(
-            SOLVED_JS,
-            object_id=remote.object_id,
-            return_by_value=True,
-            silent=True,
-        ),
-    )
-    return thrown is None and answer.value is True
-
-
 async def scan(
     tab: Tab,
     targets: TargetLister = _own_targets,
@@ -407,7 +331,10 @@ async def scan(
     try:
         result.hits.extend(await captcha_checkbox.find(tab, _send))
     except Exception as err:  # whatever fails it must not cost a provider its click
-        if isinstance(err, ProtocolException) and err.code == _SESSION_GONE:
+        if (
+            isinstance(err, ProtocolException)
+            and err.code == captcha_frames.SESSION_GONE
+        ):
             raise
         debug_logger.log_debug("captcha_clicker", "scan", f"no page read: {err!r}")
     return result
@@ -419,61 +346,63 @@ async def _scan_frames(
     known: captcha_watch.Known | None,
 ) -> ScanResult:
     """Every provider frame on ``tab``: its checkboxes and whether a puzzle shows.
-    *targets* is ``_provider_frames``'s. Given *known* (a parked tab's frames) it
-    only measures them: no frame tree, no target list, no ``SOLVED_JS`` in the page."""
+    *targets* is ``captcha_frames.provider_frames``'s. Given *known* (a parked tab's
+    frames) it only measures them: no frame tree, no target list, no ``SOLVED_JS``
+    in the page."""
     if known is None:
-        frames, out_of_process = await _provider_frames(tab, targets)
+        frames, paths, out_of_process = await captcha_frames.provider_frames(
+            tab, targets, _send, classify
+        )
     else:
-        frames, out_of_process = list(known.frames), known.out_of_process
-    result = ScanResult(out_of_process=out_of_process, frames=frames)
+        frames, paths = list(known.frames), dict(known.paths)
+        out_of_process = known.out_of_process
+    result = ScanResult(out_of_process=out_of_process, frames=frames, paths=paths)
     if not frames:
         return result
     metrics = await _send(tab, cdp.page.get_layout_metrics())
     viewport = metrics[4]  # cssVisualViewport: CSS px, as the box model is
+    measurer = captcha_frames.Measurer(tab, _send)
     try:
         for kind, frame_id, url in frames:
             try:
-                backend_node_id, _ = await _send(
-                    tab, cdp.dom.get_frame_owner(cdp.page.FrameId(frame_id))
+                placed = await measurer.place(
+                    paths.get(frame_id) or captcha_frames.direct(frame_id)
                 )
-                box = await _send(
-                    tab, cdp.dom.get_box_model(backend_node_id=backend_node_id)
-                )
-            except ProtocolException:
-                # Detached since the listing, or not laid out yet (Chrome:
-                # "Could not compute box model"): this frame only, this scan only.
+            except captcha_frames.Unmeasured:
+                # Detached since the listing, or not laid out yet (Chrome: "Could
+                # not compute box model"): this frame only, this scan only.
                 if kind != CHALLENGE:
                     result.unmeasured.append(frame_id)
                 continue
-            xs, ys = box.content[0::2], box.content[1::2]
-            width, height = max(xs) - min(xs), max(ys) - min(ys)
             hit = CaptchaHit(
                 type=kind,
                 frame_id=frame_id,
-                iframe_x=min(xs),
-                iframe_y=min(ys),
-                iframe_width=width,
-                iframe_height=height,
+                iframe_x=placed.x,
+                iframe_y=placed.y,
+                iframe_width=placed.width,
+                iframe_height=placed.height,
                 src=url,
                 already_checked=False,
                 viewport_width=viewport.client_width,
                 viewport_height=viewport.client_height,
-                owner_node_id=int(backend_node_id),
+                owner_node_id=placed.owner,
                 scroll_x=viewport.page_x,
                 scroll_y=viewport.page_y,
-                scale=width / box.width if box.width > 0 and width > 0 else 1.0,
+                scale=placed.scale,
+                levels=placed.levels,
+                clip=placed.clip,
             )
             if kind == CHALLENGE:
                 result.challenge_showing = result.challenge_showing or hit.visible()
                 continue
             # Asked whatever ``on_screen`` says: a solved widget scrolled out of
             # view that read as unsolved would keep its tab hot for good.
-            if known is None and await _solved(tab, backend_node_id):
+            if known is None and await measurer.solved(placed):
                 hit = replace(hit, already_checked=True)
             result.hits.append(hit)
     finally:
         if known is None:
-            await _send(tab, cdp.runtime.release_object_group(_OBJECT_GROUP))
+            await measurer.release()
     return result
 
 
@@ -482,8 +411,10 @@ async def _lands_on(
 ) -> bool:
     """Whether a click at viewport point ``(cx, cy)`` reaches ``hit``'s widget: the
     ``DOM.getNodeForLocation`` answer (DOCUMENT coordinates, so the page's *scroll*
-    is added) is its own ``<iframe>``, or a node inside it; for a box in the page,
-    what the page itself answers at that point (``captcha_checkbox.lands_on``)."""
+    is added) is its own ``<iframe>`` (or the first wrapper's that is a target of its
+    own, then asked again inside each: ``captcha_frames.lands_through``), or a node
+    inside it; for a box in the page, what the page itself answers at that point
+    (``captcha_checkbox.lands_on``)."""
     if hit.type in captcha_checkbox.TYPES:
         return await captcha_checkbox.lands_on(tab, hit, (cx, cy), scroll, _send)
     try:
@@ -495,7 +426,9 @@ async def _lands_on(
         )
     except ProtocolException:
         return False  # "No node found at given location"
-    return int(node) == hit.owner_node_id or str(frame_id) == hit.frame_id
+    if int(node) != hit.owner_node_id and str(frame_id) != hit.frame_id:
+        return False
+    return await captcha_frames.lands_through(tab, _send, hit, cx, cy)
 
 
 async def aim(tab: Tab, hit: CaptchaHit) -> tuple[float, float] | None:
@@ -583,10 +516,6 @@ def _tab_key(tab: Tab) -> str:
 
 
 _MAX_CLICK_LOG = 100
-
-#: Chrome's answer to a command for a target that no longer exists ("Session
-#: with given id not found"), measured on a tab nodriver kept after its close.
-_SESSION_GONE = -32001
 
 
 @dataclass
@@ -713,7 +642,10 @@ class CaptchaMonitor:
             async with asyncio.timeout(STATE_WAIT):
                 state = await _read_state(tab, hit, widget)
         except Exception as err:  # noqa: BLE001  PERMANENT(the state is advisory: any failed read leaves the timers in charge)
-            if isinstance(err, ProtocolException) and err.code == _SESSION_GONE:
+            if (
+                isinstance(err, ProtocolException)
+                and err.code == captcha_frames.SESSION_GONE
+            ):
                 widget.session = None  # its frame's target went: attach anew
             debug_logger.log_debug(
                 "captcha_clicker", "state", f"unread: {type(err).__name__}"
@@ -767,7 +699,7 @@ class CaptchaMonitor:
             )
             self._settle(instance_id, tab_key, result, blocked)
         except ProtocolException as err:
-            if err.code == _SESSION_GONE:
+            if err.code == captcha_frames.SESSION_GONE:
                 # nodriver still lists a tab whose target is closed: it holds
                 # no widget, which is an answer, not a failure.
                 return set()

@@ -21,7 +21,12 @@ from nodriver.core.connection import ProtocolException
 
 from captcha_timeline import assert_one_quick_retry
 from fakes import FakeBrowser, FakeBrowserManager, FakeTab, fake_instance
-from stealth_chrome_devtools_mcp.embedded import captcha_clicker, page_natives, tab_open
+from stealth_chrome_devtools_mcp.embedded import (
+    captcha_clicker,
+    captcha_frames,
+    page_natives,
+    tab_open,
+)
 from stealth_chrome_devtools_mcp.embedded.captcha_clicker import (
     CHALLENGE,
     FIRST_CLICK_AGE,
@@ -555,19 +560,13 @@ class TestScan:
         (hit,) = (await scan(tab)).hits
         assert (hit.type, hit.src) == ("hcaptcha", HCAPTCHA_SRC)
 
-    async def test_a_widget_inside_another_frame_is_left_alone(self):
-        """Its box model would be in that frame's coordinates, not the page's."""
+    async def test_a_widget_of_a_frame_that_is_not_this_pages_is_left_alone(self):
+        """``Target.getTargets`` lists the whole browser: a frame whose parent is no
+        frame of THIS page's tree belongs to another page. (A widget inside a frame
+        of this page is found at any depth: ``tests/test_captcha_nested.py``.)"""
         tab = CaptchaTab(
             frame("turnstile", parent="SOMEOTHERFRAME"),
             frame("recaptcha-v2", in_process=True, parent=MAIN),
-        )
-        hits = (await scan(tab)).hits
-        assert [hit.type for hit in hits] == ["recaptcha-v2"]
-
-    async def test_an_in_process_widget_inside_another_frame_is_left_alone(self):
-        tab = CaptchaTab(
-            frame("hcaptcha", in_process=True, parent="SOMEOTHERFRAME"),
-            frame("recaptcha-v2", frame_id="F-r"),
         )
         hits = (await scan(tab)).hits
         assert [hit.type for hit in hits] == ["recaptcha-v2"]
@@ -663,8 +662,8 @@ class TestScan:
             for f in tab.cdp_frames
             if f["method"] == "Runtime.releaseObjectGroup"
         ]
-        assert groups == {captcha_clicker._OBJECT_GROUP}
-        assert released == [captcha_clicker._OBJECT_GROUP]
+        assert groups == {captcha_frames.OBJECT_GROUP}
+        assert released == [captcha_frames.OBJECT_GROUP]
         # the release ends the provider scan; the look at the page follows it
         assert tab.methods()[-3:] == [
             "Runtime.releaseObjectGroup",

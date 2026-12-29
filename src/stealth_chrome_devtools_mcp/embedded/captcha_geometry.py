@@ -1,6 +1,6 @@
 """Where a captcha widget is on the page, as one scan measured it (T-26615).
 
-The two plain records ``captcha_clicker`` scans into, and the geometry that says
+The plain records ``captcha_clicker`` scans into, and the geometry that says
 whether a checkbox can be clicked yet; nothing here talks to Chrome.
 """
 
@@ -19,6 +19,30 @@ CHECKBOX_OFFSETS: dict[str, tuple[float, float]] = {
 
 
 @dataclass(frozen=True)
+class Step:
+    """One frame of the chain from the top document down to a provider frame
+    (``captcha_frames``): its id, the target (None: the tab) whose process holds the
+    document its ``<iframe>`` element is in, and whether it is a target of its own."""
+
+    frame_id: str
+    owner_root: str | None
+    target: bool
+
+
+@dataclass(frozen=True)
+class Level:
+    """A wrapper of the chain that is a target of its own, as a click's hit test
+    must ask it: its flattened session, where its viewport is in the top viewport
+    (``x``, ``y``) and at what scale, and the ``<iframe>`` that must be on top in it."""
+
+    session: str
+    x: float
+    y: float
+    scale: float
+    owner: int
+
+
+@dataclass(frozen=True)
 class CaptchaHit:
     type: str
     frame_id: str
@@ -30,7 +54,8 @@ class CaptchaHit:
     already_checked: bool
     viewport_width: float | None = None
     viewport_height: float | None = None
-    #: The ``<iframe>`` element, which a hit test at the checkbox must answer.
+    #: The ``<iframe>`` element, which a hit test at the checkbox must answer: the
+    #: widget's own, or the first wrapper of its chain that is a target of its own.
     owner_node_id: int | None = None
     #: The page's scroll (``cssVisualViewport.pageX/Y``): viewport + scroll is
     #: the document point ``DOM.getNodeForLocation`` takes.
@@ -39,6 +64,13 @@ class CaptchaHit:
     #: A CSS ``transform: scale()`` on the widget: its box on screen over its
     #: layout width. The checkbox offsets are in the widget's own pixels.
     scale: float = 1.0
+    #: The wrappers below the first target of the chain, top-down (``Level``): each one
+    #: a click's hit test is asked again in; empty for a widget a hit test of the top
+    #: document alone answers.
+    levels: tuple[Level, ...] = ()
+    #: What every wrapper above the widget shows of it, in the top viewport
+    #: (left, top, right, bottom); None for a widget with no wrapper.
+    clip: tuple[float, float, float, float] | None = None
     #: A box found IN the page (``captcha_checkbox``), not a provider's iframe: what
     #: it is called (the checkbox's accessible name, or the rule's note) and the id
     #: the page-side registry knows its element by. ``iframe_*`` hold its own box.
@@ -70,6 +102,10 @@ class CaptchaHit:
             return False
         if self.viewport_width is not None and x > self.viewport_width:
             return False
+        if self.clip is not None:
+            left, top, right, bottom = self.clip
+            if not (left <= x <= right and top <= y <= bottom):
+                return False
         return self.viewport_height is None or y <= self.viewport_height
 
     def visible(self) -> bool:
@@ -82,6 +118,15 @@ class CaptchaHit:
             or self.iframe_y + self.iframe_height <= 0
         ):
             return False
+        if self.clip is not None:
+            left, top, right, bottom = self.clip
+            if (
+                self.iframe_x + self.iframe_width <= left
+                or self.iframe_x >= right
+                or self.iframe_y + self.iframe_height <= top
+                or self.iframe_y >= bottom
+            ):
+                return False
         if self.viewport_width is not None and self.iframe_x >= self.viewport_width:
             return False
         return self.viewport_height is None or self.iframe_y < self.viewport_height
@@ -100,6 +145,8 @@ class ScanResult:
     out_of_process: bool = False
     #: ``(kind, frame_id, url)`` of every provider frame the scan looked at.
     frames: list[tuple[str, str, str]] = field(default_factory=list)
+    #: Each of them: the chain of frames from the top document down to it.
+    paths: dict[str, tuple[Step, ...]] = field(default_factory=dict)
 
     def clickable(self) -> list[CaptchaHit]:
         return [hit for hit in self.hits if not hit.already_checked and hit.on_screen()]
