@@ -23,6 +23,7 @@ import collections
 
 import pytest
 from nodriver import cdp
+from nodriver.core.connection import ProtocolException
 
 from captcha_events import frame_navigated, target_event
 from captcha_nested import Nested, NestedTab
@@ -44,6 +45,7 @@ from test_captcha_clicker import (
     TURNSTILE_SRC,
     manager_with,
     presses,
+    scans,
     until,
 )
 
@@ -462,6 +464,92 @@ class TestTheClick:
             await captcha_clicker.press(tab, *point, await_hit)
         assert presses(tab) == []
 
+    @pytest.mark.parametrize(
+        ("name", "frame", "move"),
+        [
+            ("other_site", "F-wrap", {"y": 100}),
+            ("other_site", "F-wrap", {"x": 10}),
+            ("other_site", "F-wrap", {"scale": 0.5}),
+            ("two_deep", "F-mid", {"y": 40}),
+            ("two_deep", "F-wrap", {"y": 40}),
+            ("two_deep", "F-mid", {"scale": 0.5}),
+        ],
+        ids=[
+            "other-wrapper-down",
+            "other-wrapper-right",
+            "other-wrapper-scaled",
+            "two-outer-down",
+            "two-inner-down",
+            "two-outer-scaled",
+        ],
+    )
+    async def test_a_wrapper_that_moved_after_the_scan_is_never_pressed_through(
+        self, name, frame, move
+    ):
+        """The point is still inside the wrapper after it moves, so the top page's
+        own hit test still answers its ``<iframe>``: it is the whole chain, measured
+        again, that says the widget is no longer there (the press would land on the
+        wrapper's own document)."""
+
+        class Moves(NestedTab):
+            def _reply(self, method, params):
+                if (
+                    method == "Input.dispatchMouseEvent"
+                    and params["type"] == "mouseMoved"
+                ):
+                    moved = self.node(frame)
+                    for key, by in move.items():
+                        setattr(
+                            moved,
+                            key,
+                            by if key == "scale" else getattr(moved, key) + by,
+                        )
+                return super()._reply(method, params)
+
+        # big enough that the point is still inside the wrapper once it has moved
+        tab = Moves(
+            *shape(
+                name,
+                wrapper={"width": 600, "height": 500},
+                mid={"width": 700, "height": 600},
+                y=200,
+            )
+        )
+        hit = await hit_of(tab)
+        point = await captcha_clicker.aim(tab, hit)
+        assert point is not None
+        with pytest.raises(captcha_clicker.PageMoved):
+            await captcha_clicker.press(tab, *point, hit)
+        assert presses(tab) == []
+        assert tab.landed == []
+
+    async def test_a_wrapper_that_did_not_move_is_pressed_through(self):
+        tab = NestedTab(
+            *shape(
+                "two_deep",
+                wrapper={"width": 600, "height": 500},
+                mid={"width": 700, "height": 600},
+                y=200,
+            )
+        )
+        hit = await hit_of(tab)
+        point = await captcha_clicker.aim(tab, hit)
+        assert point is not None
+        await captcha_clicker.press(tab, *point, hit)
+        assert tab.landed == [ANCHOR]
+
+    async def test_a_widget_with_no_wrapper_target_is_not_measured_again(self):
+        """The same calls a widget with no wrapper that is a target of its own has
+        always sent: the press re-check costs nothing there."""
+        tab = the_tab("same_site")
+        hit = await hit_of(tab)
+        point = await captcha_clicker.aim(tab, hit)
+        before = len(tab.cdp_frames)
+        await captcha_clicker.press(tab, *point, hit)
+        sent = [f["method"] for f in tab.cdp_frames[before:]]
+        assert "DOM.getFrameOwner" not in sent
+        assert "DOM.getBoxModel" not in sent
+
     async def test_the_checkbox_is_read_in_the_widgets_own_session(self, monitor):
         tab = the_tab("two_deep", widget={"checkbox": "idle"})
         monitor.start("i1", manager_with(tab))
@@ -484,6 +572,66 @@ class TestTheClick:
         await until(lambda: monitor.status("i1")["clicks"])
         (click,) = monitor.status("i1")["clicks"]
         assert set(click) >= {"type", "clicked_at", "src", "attempt", "timestamp"}
+
+
+class TestAWrapperThatGoesAwayMidScan:
+    """A wrapper's session ending costs the widgets inside it that scan, never the
+    tab's records: ``-32001`` from a CHILD session is not "the tab is closed"."""
+
+    @pytest.mark.parametrize("method", ["DOM.resolveNode", "Runtime.callFunctionOn"])
+    async def test_the_tabs_records_and_the_cap_survive(
+        self, monitor, monkeypatch, method
+    ):
+        class Replaced(NestedTab):
+            gone = False
+
+            def _reply(self, reply_method, params):
+                if self.gone and self.session is not None and reply_method == method:
+                    raise ProtocolException(
+                        {"code": -32001, "message": "Session with given id not found."}
+                    )
+                return super()._reply(reply_method, params)
+
+        for kind in RETRY_AFTER:
+            monkeypatch.setitem(RETRY_AFTER, kind, 600.0)
+        tab = Replaced(
+            *shape("other_site"),
+            Nested("F-direct", MAIN, RECAPTCHA_SRC, x=700, y=10, width=304, height=78),
+        )
+        monitor.start("i1", manager_with(tab))
+        await until(lambda: len(presses(tab)) == 2)
+        cap = captcha_clicker.MAX_ATTEMPTS
+        records = monitor._widgets["i1"]
+        assert len(records) == 2
+        for record in records.values():
+            record.clicks = cap
+        before = dict(records)
+        tab.gone = True
+        await scans(tab, 4)
+        assert records == before
+        assert all(record.clicks == cap for record in records.values())
+        tab.gone = False
+        await scans(tab, 4)
+        assert records == before
+        assert len(presses(tab)) == 2  # the cap held: nothing was handed a fresh record
+
+    async def test_the_widget_outside_the_wrapper_is_still_seen(self, monitor):
+        class Replaced(NestedTab):
+            def _reply(self, method, params):
+                if self.session is not None and method == "DOM.resolveNode":
+                    raise ProtocolException(
+                        {"code": -32001, "message": "Session with given id not found."}
+                    )
+                return super()._reply(method, params)
+
+        tab = Replaced(
+            *shape("other_site"),
+            Nested("F-direct", MAIN, RECAPTCHA_SRC, x=700, y=10, width=304, height=78),
+        )
+        seen = await monitor._scan_tab("i1", tab)
+        assert seen == {"F-direct", ANCHOR}  # not set(): the tab is alive
+        # the one it could not look at has no record to keep yet; the other has
+        assert {frame for (_, frame) in monitor._widgets["i1"]} == {"F-direct"}
 
 
 # ---------------------------------------------------------------------------

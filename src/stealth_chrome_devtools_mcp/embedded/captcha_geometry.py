@@ -68,6 +68,9 @@ class CaptchaHit:
     #: a click's hit test is asked again in; empty for a widget a hit test of the top
     #: document alone answers.
     levels: tuple[Level, ...] = ()
+    #: The chain of frames the box was measured through (``Step``): what the press
+    #: measures again to know that no wrapper has moved since (``captcha_frames``).
+    steps: tuple[Step, ...] = ()
     #: What every wrapper above the widget shows of it, in the top viewport
     #: (left, top, right, bottom); None for a widget with no wrapper.
     clip: tuple[float, float, float, float] | None = None

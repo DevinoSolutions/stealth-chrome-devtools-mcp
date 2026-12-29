@@ -364,10 +364,9 @@ async def _scan_frames(
     measurer = captcha_frames.Measurer(tab, _send)
     try:
         for kind, frame_id, url in frames:
+            steps = paths.get(frame_id) or captcha_frames.direct(frame_id)
             try:
-                placed = await measurer.place(
-                    paths.get(frame_id) or captcha_frames.direct(frame_id)
-                )
+                placed = await measurer.place(steps)
             except captcha_frames.Unmeasured:
                 # Detached since the listing, or not laid out yet (Chrome: "Could
                 # not compute box model"): this frame only, this scan only.
@@ -390,6 +389,7 @@ async def _scan_frames(
                 scroll_y=viewport.page_y,
                 scale=placed.scale,
                 levels=placed.levels,
+                steps=steps if placed.levels else (),
                 clip=placed.clip,
             )
             if kind == CHALLENGE:
@@ -397,8 +397,14 @@ async def _scan_frames(
                 continue
             # Asked whatever ``on_screen`` says: a solved widget scrolled out of
             # view that read as unsolved would keep its tab hot for good.
-            if known is None and await measurer.solved(placed):
-                hit = replace(hit, already_checked=True)
+            try:
+                if known is None and await measurer.solved(placed):
+                    hit = replace(hit, already_checked=True)
+            except captcha_frames.Unmeasured:
+                # Its wrapper's session went since it was measured: this widget
+                # only, this scan only (never "the tab is closed").
+                result.unmeasured.append(frame_id)
+                continue
             result.hits.append(hit)
     finally:
         if known is None:
@@ -452,7 +458,8 @@ async def press(tab: Tab, cx: float, cy: float, hit: CaptchaHit | None = None) -
     with its left button held down. Given the *hit* it aimed at, the hit test
     runs again once the mouse has moved (the 50 ms before the press is time for a
     scroll or a layout shift, and a page that reacts to the move shows it) and
-    ``PageMoved`` is raised, nothing pressed, when the point no longer reaches it.
+    ``PageMoved`` is raised, nothing pressed, when the point no longer reaches it
+    or a wrapper it was worked out through (``captcha_frames.unmoved``) has moved.
     A box in the page is looked at again right after the press: True when a frame
     or a control is where it went (``landed_safely``)."""
     await _send(
@@ -469,7 +476,10 @@ async def press(tab: Tab, cx: float, cy: float, hit: CaptchaHit | None = None) -
     await asyncio.sleep(0.05)
     if hit is not None:
         now = (await _send(tab, cdp.page.get_layout_metrics()))[4]  # as scan() reads
-        if not await _lands_on(tab, hit, cx, cy, (now.page_x, now.page_y)):
+        if not (
+            await _lands_on(tab, hit, cx, cy, (now.page_x, now.page_y))
+            and await captcha_frames.unmoved(tab, _send, hit)
+        ):
             raise PageMoved
     try:
         await _send(

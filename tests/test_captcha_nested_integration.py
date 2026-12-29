@@ -59,8 +59,17 @@ TOP = """<!DOCTYPE html><html><body style="margin:0">
 __COVER__
 <script>
   window.__passed = 0;
+  window.__wrapperClicked = 0;
+  window.__moved = 0;
+  // A page that moves its wrapper (a banner pushing it down, a scroll, a script):
+  // ``moveWrapper(px)`` is what a test calls to do it at the moment it chooses.
+  function moveWrapper(px) {
+    document.getElementById('w').style.marginTop = px + 'px';
+    window.__moved = Date.now();
+  }
   addEventListener('message', (e) => {
     if (e.data === 'captcha-passed') window.__passed = Date.now();
+    if (e.data === 'wrapper-clicked') window.__wrapperClicked = Date.now();
   });
 </script></body></html>"""
 
@@ -79,6 +88,7 @@ MID = """<!DOCTYPE html><html><body style="margin:0;padding:25px 0 0 15px">
 #: The widget, put in after ``__DELAY__`` ms, below ``__SPACER__`` px of nothing.
 WRAPPER = """<!DOCTYPE html><html><body style="margin:0;padding:12px 0 0 24px">
 <div>wrapper</div>
+__TRAP__
 <div style="height:__SPACER__px"></div>
 <script>
   function onSuccess(token) { if (token) parent.postMessage('captcha-passed', '*'); }
@@ -110,6 +120,14 @@ WRAPPER = """<!DOCTYPE html><html><body style="margin:0;padding:12px 0 0 24px">
     document.body.appendChild(script);
   }, __DELAY__);
 </script></body></html>"""
+
+#: A control of the wrapper's own page where a press lands once the wrapper has been
+#: moved 100 px down from under it: the checkbox's place less 100 px, in the wrapper.
+TRAP = (
+    '<button id="trap" style="position:absolute;left:0;top:120px;width:300px;'
+    "height:80px\" onclick=\"parent.postMessage('wrapper-clicked', '*')\">"
+    "not a captcha</button>"
+)
 
 COVER = (
     '<div id="cover" style="position:fixed;left:0;top:0;width:100%;height:100%;'
@@ -144,12 +162,13 @@ def _serve():
                 "key": query.get("key", key),
                 "script": script,
                 "puzzle": "true" if "puzzle" in query else "false",
+                "trap": TRAP if "trap" in query else "",
                 "puzzle_src": PUZZLE_SRC + query.get("key", key),
             }
             height = query.get("h", 240)
             passed_on = "".join(
                 f"&{name}={query[name]}"
-                for name in ("spacer", "late", "key", "puzzle")
+                for name in ("spacer", "late", "key", "puzzle", "trap")
                 if name in query
             )
             wrapper_path = f"/wrap?kind={kind}{passed_on}"
@@ -360,3 +379,36 @@ async def test_a_widget_a_wrapper_shows_late_is_found_by_chromes_events(
             instance_id=iid, url=_url(site, shape, kind, late=4000)
         )
         await _took(iid, kind)
+
+
+async def test_a_wrapper_that_moves_between_aim_and_press_is_never_pressed_through(
+    tmp_path, site, monkeypatch
+):
+    """The wrapper moves 100 px down after the click point was worked out (a banner
+    pushes it, the page scrolls it, a script moves it), so the point is a different
+    place in the wrapper's own page, where a control of its own is. The point is
+    still inside the wrapper, so the top page's hit test still answers its
+    ``<iframe>``: no press may reach the wrapper's document, and the widget is
+    clicked where it is now."""
+    kind = "recaptcha-v2"
+    real_aim = captcha_clicker.aim
+    moved: list[str] = []
+    instance: list[str] = []
+
+    async def aim_then_move(tab, hit):
+        point = await real_aim(tab, hit)
+        if point is not None and not moved:
+            moved.append("once")
+            await eval_js(instance[0], "moveWrapper(100); return true;")
+        return point
+
+    monkeypatch.setattr(captcha_clicker, "aim", aim_then_move)
+    async with _browser(tmp_path, kind) as iid:
+        instance.append(iid)
+        await get_fn("navigate")(
+            instance_id=iid,
+            url=_url(site, "other_site", kind, spacer=200, h=360, trap=1),
+        )
+        await _took(iid, kind)
+        assert await eval_js(iid, "return window.__moved || 0;"), "the page never moved"
+        assert not await eval_js(iid, "return window.__wrapperClicked || 0;")
