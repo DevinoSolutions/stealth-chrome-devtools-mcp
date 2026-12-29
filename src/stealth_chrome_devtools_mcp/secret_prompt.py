@@ -106,6 +106,11 @@ class StdinTimeoutError(RuntimeError):
     """Nothing that ends a line arrived on stdin in time (stdin is open, and silent)."""
 
 
+class StdinNotUtf8Error(ValueError):
+    """The line on stdin is not UTF-8. It carries no byte of it: a secret that did not
+    decode must not end up in an error message or a traceback."""
+
+
 def _windows_ready(descriptor: int, wait: float) -> bool:
     """Whether a read of the pipe behind *descriptor* would not block, within *wait*
     seconds. ``select`` cannot watch a Windows pipe, so it is asked what is in it
@@ -152,7 +157,12 @@ def read_stdin_line(timeout: float | None = None) -> str:
     A read takes what the descriptor has, which can be more than one line (a passphrase
     and a password written together): what follows the first line is kept for the NEXT
     call (:func:`drop_buffered_stdin` forgets it), so two secrets on stdin are two calls
-    of this one reader."""
+    of this one reader.
+
+    The line is UTF-8, whatever the console's code page and with or without
+    ``PYTHONUTF8`` (a person types the same text at a terminal, and the key is made
+    from its UTF-8): a leading byte order mark is dropped, and bytes that are not UTF-8
+    raise :class:`StdinNotUtf8Error`, which shows none of them."""
     try:
         descriptor = sys.stdin.fileno()
     except (AttributeError, OSError, ValueError):  # no descriptor: a test double
@@ -171,7 +181,10 @@ def read_stdin_line(timeout: float | None = None) -> str:
     first, newline, rest = data.partition(b"\n")
     if newline and rest:
         _unread.append(rest)
-    text = first.decode(sys.stdin.encoding or "utf-8")
+    try:
+        text = first.decode("utf-8")
+    except UnicodeDecodeError:
+        raise StdinNotUtf8Error("the line on stdin is not UTF-8") from None
     return text.removeprefix("\ufeff").rstrip("\r")
 
 

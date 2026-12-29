@@ -152,7 +152,7 @@ def test_the_clis_passphrase_prompt_without_a_terminal_names_what_a_person_does(
     no pipe can answer. The prompt now ends the command, and says who types what."""
     monkeypatch.setattr(sys, "stdin", Tty(tty=False))
     with pytest.raises(cli_login._RefusedError) as raised:
-        cli_login._hidden("vault passphrase: ")
+        cli_login._passphrase("vault passphrase: ")
     assert raised.value.code == 2
     assert "stealthy login unlock" in str(raised.value)
     assert "no terminal" in str(raised.value)

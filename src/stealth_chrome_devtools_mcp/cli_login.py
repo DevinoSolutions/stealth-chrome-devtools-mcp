@@ -94,6 +94,10 @@ class _RefusedError(Exception):
         self.hint = hint
 
 
+class _NoTerminalError(_RefusedError):
+    """A secret was asked for at a prompt and there is no terminal to type it at."""
+
+
 class _NoBackendError(_RefusedError):
     """No backend answered (exit 3): the one refusal some verbs treat as news."""
 
@@ -291,22 +295,13 @@ def _hidden(prompt: str) -> str:
     """THE one prompt for a secret: ``*`` per character at a terminal (see
     ``secret_prompt``). Without a terminal it is a refusal that says what to do, never
     a wait: the passphrase is given with ``--passphrase-stdin``
-    (``cli_login_passphrase``) and a password with ``--password-stdin``."""
-    if "passphrase" in prompt and cli_login_passphrase.active():
-        return cli_login_passphrase.take()
+    (``cli_login_passphrase``) and a password with ``--password-stdin``. It never
+    reads stdin and never looks at the words of *prompt*: which secret is asked for is
+    the caller's (:func:`_passphrase` for the vault passphrase)."""
     try:
         return secret_prompt.read_secret(prompt)
     except secret_prompt.NoTerminalError:
-        if "passphrase" in prompt:
-            raise _RefusedError(
-                "no terminal to type the vault passphrase at: give it on stdin with "
-                "--passphrase-stdin (its first line), or run `stealthy login unlock "
-                "--passphrase-stdin` once and then this again (while the backend "
-                "holds the vault unlocked, `add`, `edit` and `list` need no "
-                "passphrase)",
-                code=2,
-            ) from None
-        raise _RefusedError(
+        raise _NoTerminalError(
             "no terminal to type a password at",
             code=2,
             hint="give it on stdin: --password-stdin",
@@ -356,10 +351,21 @@ def _fill(
 _LABEL = ("LABEL", "label")
 
 
-def _new_secret(what: str) -> str:
+def _passphrase(prompt: str) -> str:
+    """The vault passphrase: the first line of stdin with ``--passphrase-stdin`` (and no
+    terminal), else the hidden prompt."""
+    if cli_login_passphrase.from_stdin():
+        return cli_login_passphrase.take()
+    try:
+        return _hidden(prompt)
+    except _NoTerminalError:
+        raise cli_login_passphrase.no_terminal() from None
+
+
+def _new_secret(what: str, *, passphrase: bool = False) -> str:
     """A secret typed twice, so a typo cannot be stored unnoticed (the passphrase on
     stdin is one line: there is nothing to retype)."""
-    if what == "new passphrase" and cli_login_passphrase.active():
+    if passphrase and cli_login_passphrase.from_stdin():
         return cli_login_passphrase.take()
     first = _hidden(f"{what}: ")
     if not first:
@@ -372,8 +378,8 @@ def _new_secret(what: str) -> str:
 def _password(args: argparse.Namespace) -> str:
     """The new password, typed twice or read from stdin. The tools refuse an ordinary
     one at the door; a person is let keep it and told once (naming no value)."""
-    if args.password_stdin:
-        if cli_login_passphrase.active():
+    if args.password_stdin and not secret_prompt.has_terminal():
+        if cli_login_passphrase.from_stdin():
             cli_login_passphrase.take()  # its line comes first
         try:
             password = secret_prompt.read_stdin_line()
@@ -384,10 +390,11 @@ def _password(args: argparse.Namespace) -> str:
                 "nothing was changed)",
                 hint="send the password as the first line, then it is read at once",
             ) from None
-        except UnicodeDecodeError:
+        except secret_prompt.StdinNotUtf8Error:
             raise _RefusedError(
-                "--password-stdin: the first line of stdin is not text in this "
-                "terminal's encoding"
+                "--password-stdin: the first line of stdin is not UTF-8 text "
+                "(nothing was changed)",
+                hint="send the password as UTF-8",
             ) from None
         if not password:
             raise _RefusedError(
@@ -435,7 +442,7 @@ def _open() -> tuple[Document, bytes, dict[str, dict[str, object]]]:
 
     document = _read_header()
     try:
-        key = vault_crypto.derive_key(_hidden("vault passphrase: "), document)
+        key = vault_crypto.derive_key(_passphrase("vault passphrase: "), document)
         plaintext = vault_crypto.open_sealed(key, document)
     except vault_crypto.VaultError as exc:
         raise _RefusedError(vault_crypto.refusal(exc)) from None
@@ -701,7 +708,7 @@ def _cmd_init(_args: argparse.Namespace) -> int:
         raise _RefusedError(f"a vault already exists at {path}; nothing was changed")
     _refuse_while_resident(_backend_problems(), "no vault was created")
     print(vault_mode.notice())
-    passphrase = _new_secret("new passphrase")
+    passphrase = _new_secret("new passphrase", passphrase=True)
     if len(passphrase) < _SHORT_PASSPHRASE:
         print(
             cli_style.warn(
@@ -788,7 +795,7 @@ def _cmd_unlock(args: argparse.Namespace) -> int:
     # the census runs here too, before a passphrase is typed.
     _refuse_while_resident(_backend_problems(), "nothing was unlocked")
     try:
-        key = vault_crypto.derive_key(_hidden("vault passphrase: "), document)
+        key = vault_crypto.derive_key(_passphrase("vault passphrase: "), document)
         vault_crypto.open_sealed(key, document)
     except vault_crypto.VaultError as exc:
         raise _RefusedError(vault_crypto.refusal(exc)) from None

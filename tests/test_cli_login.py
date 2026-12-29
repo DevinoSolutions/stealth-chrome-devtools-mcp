@@ -270,13 +270,13 @@ def test_password_stdin_reads_the_first_line_and_needs_a_user(term):
     init(term)
     ok = term.run(
         "add", "w", "--site", "s", "--login-url", URL, "--user", "u", "--password-stdin",
-        hidden=[PASSPHRASE], stdin=FakeStdin(PASSWORD + "\nsecond line\n"),
+        hidden=[PASSPHRASE], stdin=FakeStdin(PASSWORD + "\nsecond line\n", tty=False),
     )  # fmt: skip
     assert ok == 0
     assert decrypted()["w"]["password"] == PASSWORD
     bad = term.run(
         "add", "x", "--site", "s", "--login-url", URL, "--password-stdin",
-        hidden=[PASSPHRASE], stdin=FakeStdin("pw\n"),
+        hidden=[PASSPHRASE], stdin=FakeStdin("pw\n", tty=False),
     )  # fmt: skip
     assert bad == 2
     assert "x" not in decrypted()
