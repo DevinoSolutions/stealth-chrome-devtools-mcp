@@ -64,7 +64,12 @@ from typing import TYPE_CHECKING, NamedTuple, TypeVar, cast
 
 from nodriver.core.connection import ProtocolException
 
-from stealth_chrome_devtools_mcp.embedded import login_form, login_trace, vault_site
+from stealth_chrome_devtools_mcp.embedded import (
+    login_form,
+    login_picker,
+    login_trace,
+    vault_site,
+)
 from stealth_chrome_devtools_mcp.embedded.click_target import InputSent, synthetic_click
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
@@ -136,6 +141,10 @@ class Ops(NamedTuple):
     at: Callable[[str], None]
     site: str = ""
     found: Callable[[Tab], Awaitable[bool]] | None = None
+    #: The e-mail address this login signs in as (``login_picker.account_of``), ``""``
+    #: for a login that names none: the remembered account a page lists for it is the
+    #: way in, and any other account it lists is not (:mod:`login_picker`).
+    account: str = ""
 
 
 class Blocked(NamedTuple):
@@ -340,8 +349,12 @@ async def _look(
         return seen
     state, kind, records = seen
     look.note(url, records)
+    own = _own_account(ops, trusted, url, records)
+    if own is not None and _key(own) not in followed:
+        return own
     ranked = login_form.rank_links(
-        records, lambda href, here=url: _link_ok(href, here, trusted, ops.allowed)
+        login_picker.without_accounts(records),  # nobody's row is a way in
+        lambda href, here=url: _link_ok(href, here, trusted, ops.allowed),
     )
     fresh = [record for record in ranked if _key(record) not in followed]
     _noted(records, fresh)
@@ -353,6 +366,35 @@ async def _look(
     if kind == "weak":
         look.weak = Found(state, url, url)
     return None
+
+
+def _own_account(
+    ops: Ops, trusted: Container[str], url: str, records: list[dict[str, object]]
+) -> dict[str, object] | None:
+    """The control of the page that names this login's own address, when it may be
+    followed (:mod:`login_picker`)."""
+    chosen = login_picker.row(records, ops.account)
+    href = None if chosen is None else chosen.get("href")
+    if href is not None and not _link_ok(str(href), url, trusted, ops.allowed):
+        return None
+    return chosen
+
+
+async def pick(ops: Ops, trusted: Container[str]) -> bool:
+    """Press the remembered account the PAGE THE TAB IS ON lists for this login's own
+    address, if it does: ``True`` once it was pressed. A page that lists none, or other
+    accounts only, is left alone (:mod:`login_picker`)."""
+    if not ops.account:
+        return False  # a username that is no address names no row of a page
+    url, _loader = await ops.main()
+    chosen = _own_account(ops, trusted, url, await login_form.link_records(ops.tab))
+    if chosen is None or not ops.allowed(url):
+        return False
+    ops.at("choosing the remembered account")
+    login_trace.note(
+        link=_name(chosen), kind="link" if chosen.get("href") else "button"
+    )
+    return await _follow(ops, chosen) is None
 
 
 async def _page(

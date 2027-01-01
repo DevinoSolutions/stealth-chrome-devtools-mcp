@@ -61,7 +61,7 @@ def test_add_through_password_stdin_says_it_too(term):
     init(term)
     code = term.run(
         "add", "work", "--site", "example.com", "--login-url", URL, "--user", "a@b.co",
-        "--password-stdin", hidden=[PASSPHRASE], stdin=FakeStdin("monkey\n"),
+        "--password-stdin", hidden=[PASSPHRASE], stdin=FakeStdin("monkey\n", tty=False),
     )  # fmt: skip
 
     assert code == 0

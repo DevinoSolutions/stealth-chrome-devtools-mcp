@@ -77,6 +77,8 @@ class Case:
     grant: bool = False  #: the profile is signed in before the login
     posts: int | None = None  #: exactly how many POSTs may reach the site
     never: tuple[str, ...] = ()  #: paths that must never be requested or posted to
+    says: tuple[str, ...] = ()  #: words the detail must hold
+    unsent: tuple[str, ...] = ()  #: form fields no POST may carry
     reported: str = ""
     #: Why this case is still RED: it is expected to fail, strictly, so the day a fix
     #: turns it green the suite says so and this line has to go.
@@ -179,6 +181,151 @@ CASES = [
         start="signin",
         posts=1,
         reported="amazon 2026-12-23 (the re-entry page itself: type the password there)",
+    ),
+    # ---- reported from a laptop on 2.1.80, 2026-12-26 (``tests/login_bed_forms.py``)
+    Case(
+        "two_host_password",
+        **IN,
+        posts=2,
+        reported="bestbuy 2026-12-26 (the password step is on another host)",
+    ),
+    Case(
+        "two_host_code",
+        "needs_totp",
+        "code_needed",
+        cookie=False,
+        posts=2,
+        says=("code",),
+        reported="bestbuy 2026-12-26 (then an e-mailed code: /u/mfa-email-challenge)",
+    ),
+    # the second host is one this login does not allow: nothing is typed there, and the
+    # refusal names the host (a ToolError, which the helper turns into REFUSED)
+    Case(
+        "two_host_not_allowed",
+        "REFUSED",
+        "",
+        cookie=False,
+        posts=1,
+        says=("localhost",),
+        reported="bestbuy 2026-12-26 (the second host is not one this login allows)",
+    ),
+    Case(
+        "amazon_picker",
+        "needs_totp",
+        "code_needed",
+        cookie=False,
+        start="ap/signin",
+        posts=1,
+        never=("/privacy-notice",),
+        reported="amazon 2026-12-26 (Switch accounts, then the password, then /ap/mfa)",
+    ),
+    # the page lists another person's account only: it is never pressed (the stored
+    # password would go to that account), and "Add account" is the way to sign in as ours
+    Case(
+        "amazon_picker_other",
+        "needs_totp",
+        "code_needed",
+        cookie=False,
+        start="ap/signin",
+        posts=1,
+        never=("?remembered=other", "/privacy-notice"),
+        reported="amazon 2026-12-26 (a remembered account that is not this login's)",
+    ),
+    Case(
+        "hn_two_forms",
+        **IN,
+        start="login",
+        posts=1,
+        unsent=("creating",),
+        reported="hackernews 2026-12-26 (a login form and a create-account form)",
+    ),
+    Case(
+        "hn_two_forms_wrong",
+        "rejected",
+        "password_rejected",
+        cookie=False,
+        frozen=True,
+        wrong=True,
+        posts=1,
+        unsent=("creating",),
+        says=("Bad login.",),
+        reported="hackernews 2026-12-26 (rejected, and no error text read)",
+    ),
+    Case(
+        "landing_home_signin",
+        **IN,
+        posts=1,
+        says=("/members", "--home-url"),
+        reported="domainagents, tiktok developers, gocardless 2026-12-26 (not_confirmed)",
+    ),
+    # the invisible reCAPTCHA badge is on the signed-in page and on the login page: it is
+    # no puzzle, so the landing page still counts and a wrong password is still a freeze
+    Case(
+        "landing_badge",
+        **IN,
+        posts=1,
+        says=("/members", "--home-url"),
+        reported="review 2026-12-26 (a signed-in landing page with a reCAPTCHA badge)",
+    ),
+    Case(
+        "badge_rejected",
+        "rejected",
+        "password_rejected",
+        cookie=False,
+        frozen=True,
+        wrong=True,
+        posts=1,
+        says=("Invalid email or password",),
+        reported="review 2026-12-26 (a real rejection on a page with a reCAPTCHA badge)",
+    ),
+    Case(
+        "landing_step",
+        "needs_user",
+        "second_step",
+        cookie=False,
+        posts=1,
+        reported="review 2026-12-26 (a method chooser of buttons: never a session)",
+    ),
+    Case(
+        "landing_error_page",
+        "needs_user",
+        "not_confirmed",
+        cookie=False,
+        wrong=True,
+        posts=1,
+        says=("Invalid email or password",),
+    ),
+    Case(
+        "landing_captcha",
+        "needs_user",
+        "not_confirmed",
+        cookie=False,
+        posts=1,
+        says=("human",),
+    ),
+    Case(
+        "code_spa",
+        "needs_totp",
+        "code_needed",
+        cookie=False,
+        posts=1,
+        reported="walmart seller 2026-12-26 (2-step verification, a code sent by e-mail)",
+    ),
+    Case(
+        "code_nav",
+        "needs_totp",
+        "code_needed",
+        cookie=False,
+        posts=1,
+        reported="walmart seller 2026-12-26 (the same page as a new document)",
+    ),
+    Case(
+        "security_text",
+        "needs_user",
+        "second_step",
+        cookie=False,
+        never=("/answer",),
+        reported="jobbank 2026-12-26 (not_confirmed on /login/loginsecurityanswers)",
     ),
 ]
 
@@ -343,9 +490,20 @@ async def test_shape(case, bed_for):
         for path in case.never
         if bed.fetched(path) or bed.posted_to(path)
     )
+    wrong.extend(
+        f"{name!r} was sent in a POST"
+        for name in case.unsent
+        if any(name in post for post in bed.posts)
+    )
+    detail = str(result.get("detail"))
+    wrong.extend(
+        f"the detail lacks {text!r}" for text in case.says if text not in detail
+    )
     for post in bed.posts:
-        sent = post.get("password", "") + post.get("answer", "")
-        if sent and not post["path"].endswith(("/login", "/pass", "/api")):
+        sent = post.get("password", "") + post.get("pw", "") + post.get("answer", "")
+        if sent and not post["path"].endswith(
+            ("/login", "/pass", "/api", "/signin", "/password")
+        ):
             wrong.append(f"a password was posted to {post['path']}")
     assert not wrong, "; ".join(wrong) + story
 

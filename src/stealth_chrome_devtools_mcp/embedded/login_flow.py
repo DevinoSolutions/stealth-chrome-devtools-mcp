@@ -8,19 +8,18 @@ OUTCOME, never a credential: ``logged_in``, ``already_logged_in``, ``needs_totp`
 **The sequence** (the design's §6), every step of which is a guard or a cleanup:
 
 1. the entry exists and is not frozen; the browser passes :func:`launch_refusal`;
-2. :func:`login_seal.begin`, then a backend-owned tab opened BEHIND the caller's
-   (``background=True``), marked internal and sealed. It is never adopted by
-   ``tab_binding``, so the network interceptor and dynamic hooks never arm it;
+2. :func:`login_seal.begin`, then a backend-owned tab opened BEHIND the caller's and
+   sealed; it is never adopted by ``tab_binding``, so no hook or capture arms it;
 3. navigate to the entry's ``login_url`` and wait up to :data:`FIELD_WAIT_S` for a
-   field (:mod:`login_form`); an entry with no ``login_url`` (T-22231) opens its site's
-   home page and, unless that is a session (:mod:`login_session`), finds the form itself
-   (:mod:`login_discover`), as does one that shows none;
-4. before EACH field, re-read that frame's URL from the browser (not from page
-   script) and require :func:`origin_allowed`; a page that fails it gets nothing
-   typed and the call raises;
+   field (:mod:`login_form`); an entry with no ``login_url`` (T-22231), or a page with
+   none, is walked to a form from the site's home page (:mod:`login_session`,
+   :mod:`login_discover`), where a remembered account of this login's own is chosen
+   (:mod:`login_picker`);
+4. before EACH field, re-read that frame's URL from the browser and require
+   :func:`origin_allowed`; a page that fails it gets nothing typed and the call raises;
 5. type with :func:`login_frames.type_checked` (real key events, the field checked
-   before each; :func:`login_live.wait` first), :func:`login_frames.before_enter`
-   (field focused again, form target re-read), Enter, wait :data:`OUTCOME_WAIT_S`;
+   before each), :func:`login_frames.before_enter`, Enter, wait :data:`OUTCOME_WAIT_S`;
+   a page with no form that asks for a code or a puzzle is said so (:mod:`login_after`);
 6. in ``finally``, always: clear every password field, close the tab, drop the
    seal. A call cancelled mid-login still runs the cleanup to its end.
 
@@ -53,6 +52,7 @@ from nodriver import cdp
 from stealth_chrome_devtools_mcp.embedded import (
     browser_trust,
     debug_port_guard,
+    login_after,
     login_cause,
     login_close,
     login_discover,
@@ -63,6 +63,7 @@ from stealth_chrome_devtools_mcp.embedded import (
     login_home,
     login_launch,
     login_live,
+    login_picker,
     login_seal,
     login_session,
     login_settle,
@@ -95,10 +96,9 @@ FIELD_WAIT_S = 15.0
 OUTCOME_WAIT_S = 15.0
 RELOAD_WAIT_S = 8.0
 #: The longest a whole login may take: finding the form (at most 50 s: a login URL's
-#: waits and re-reads, 15 + 8 + 2 s, and the walk with ``login_session.already``'s look
-#: inside it, ``FALLBACK_BUDGET_S`` 25 s or a site-only entry's ``SITE_BUDGET_S`` 45 s),
-#: then typing it (a two-step login with every wait spent is about 70 s). 50 + 70 =
-#: 120 s. A provider login (``login_provider_account``) types nothing: about 100 s.
+#: waits and re-reads, and the walk with its look at the home page inside it), then
+#: typing it (a two-step login with every wait spent is about 70 s): 50 + 70 = 120 s.
+#: A provider login (``login_provider_account``) types nothing: about 100 s.
 LOGIN_BUDGET_S = 120.0
 #: The longest the caller waits for the cleanup (clear, close, verify). The cleanup
 #: itself is not cancelled: it ends the seal when it finishes.
@@ -118,8 +118,7 @@ _STABLE_POLLS = 2
 #: A rejection (and the freeze it causes) needs POSITIVE evidence, seen on this
 #: many polls in a row AND for at least this long: the login form is back in a NEW
 #: document, or the page shows an error it did not show before Enter. An emptied
-#: password field is not evidence: a single-page app blanks it while its request is
-#: still in flight and signs in seconds later.
+#: password field is not evidence (a single-page app blanks it mid-request).
 _REJECT_POLLS = 3
 _REJECT_SETTLE_S = 2.0
 
@@ -148,8 +147,7 @@ _T = TypeVar("_T")
 LoginResult = dict[str, object]
 
 
-#: What the login is doing now, for the message of a login that ran out of its
-#: budget (never a secret: a fixed phrase per step).
+#: What the login is doing now, for a login that ran out of its budget (a fixed phrase).
 _STEP: contextvars.ContextVar[str] = contextvars.ContextVar(
     "login_step", default="starting"
 )
@@ -160,8 +158,8 @@ def _at(step: str) -> None:
     login_trace.at(step)
 
 
-#: The host a sign-in form was FOUND on by the walk of :mod:`login_discover` (empty
-#: when the entry's own ``login_url`` showed it): in the detail and the audit line.
+#: The host a form was FOUND on by the walk of :mod:`login_discover` (empty when the
+#: entry's own ``login_url`` showed it): in the detail and the audit line.
 _FORM_HOST: contextvars.ContextVar[str] = contextvars.ContextVar(
     "form_host", default=""
 )
@@ -172,8 +170,7 @@ _SAID_CAP = 1500
 
 #: The label of the login being run, for the command a person is told to type.
 _LABEL: contextvars.ContextVar[str] = contextvars.ContextVar("login_label", default="")
-#: Its site when it names only that, ``""`` when its hosts are exact, ``None`` while
-#: unknown (a command is then offered for no host).
+#: Its site when it names only that, ``""`` when its hosts are exact, ``None`` unknown.
 _SITE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "login_site", default=None
 )
@@ -281,12 +278,11 @@ async def sealed(
     instance_id: str,
     work: Callable[[Tab], Awaitable[_T]],
 ) -> tuple[_T, int, bool]:
-    """Run ``work(tab)`` in a tab of this backend's own, sealed (:mod:`login_seal`), in
+    """Run ``work(tab)`` in a sealed tab (:mod:`login_seal`) of this backend's own, in
     ``instance_id``'s browser: ``(its answer, the DevTools windows closed meanwhile,
     whether the tab is known closed)``. The ONE place a sealed tab is begun, guarded,
     bounded by :data:`LOGIN_BUDGET_S` and cleaned up, for a login and for a person's
-    walk to a sign-in form (:mod:`login_pin`) alike; raises :class:`LoginTimedOutError`
-    when the budget runs out."""
+    walk (:mod:`login_pin`) alike; :class:`LoginTimedOutError` past the budget."""
     data = await browser_manager.get_instance(instance_id)
     if not data:
         raise instance_not_found(instance_id)
@@ -320,6 +316,9 @@ async def sealed(
                 timed_out = True
             else:
                 windows = debug_port_guard.closed_windows(browser) - closed_before
+    except ToolError as error:
+        login_launch.advise(error, instance_id)  # a browser with no guard: what to do
+        raise
     finally:
         closed = await _finish(browser_manager, instance_id, tab)
     if timed_out:
@@ -361,13 +360,11 @@ def _answer(
 
 async def _open_sealed_tab(browser: Browser, instance_id: str) -> Tab:
     """Open the login's own tab and seal it, with no moment in which it exists and
-    can be reached: every target that is not in the list read BEFORE the open is
-    held sealed (:func:`login_seal.hold_new`) until the tab is sealed by id.
-
-    Before it opens, the browser must be guarded and hold no inspector
-    (:func:`debug_port_guard.verify_clean`). If the open is cancelled or fails
-    after Chrome made the tab but before it was sealed by id, the tab is closed by
-    a task that outlives the cancellation, and stays held until it is gone."""
+    can be reached: every target not in the list read BEFORE the open is held sealed
+    (:func:`login_seal.hold_new`) until the tab is sealed by id. The browser must be
+    guarded and hold no inspector first (:func:`debug_port_guard.verify_clean`). A
+    tab made but not yet sealed when the open fails is closed by a task that outlives
+    the cancellation, and stays held until it is gone."""
     await debug_port_guard.verify_clean(browser)
     await tab_open.update_targets(browser)
     known = [str(getattr(t.target, "target_id", t)) for t in browser.tabs]
@@ -469,11 +466,9 @@ async def _finish(
     """Clean up, close the tab, and ONLY THEN end the seal; ``True`` when the tab
     is gone.
 
-    It runs as a task of its own behind a shield. A cancellation of the login
-    (anyio's scopes are level-triggered: every ``await`` in a cancelled scope
-    raises again) therefore raises HERE at once, while the task keeps going and
-    ends the seal itself after the close, so there is never a moment when the tab
-    is open and the seal is down."""
+    It runs as a task of its own behind a shield: a cancellation of the login (anyio's
+    scopes are level-triggered) raises HERE at once, while the task goes on and ends
+    the seal itself after the close, so the tab is never open with the seal down."""
     task = asyncio.ensure_future(_cleanup(browser_manager, instance_id, tab))
     _CLEANUPS.add(task)
     task.add_done_callback(_CLEANUPS.discard)
@@ -603,10 +598,10 @@ async def _navigate(tab: Tab, url: str) -> str | None:
 
 
 def ops(
-    tab: Tab, hosts: list[str], home: str = "", site: str = ""
+    tab: Tab, hosts: list[str], home: str = "", site: str = "", account: str = ""
 ) -> login_discover.Ops:
-    """The tab, navigation, URL read, host gate and landing note the walk of
-    :mod:`login_discover` uses (looked up at call time, so each stays one function)."""
+    """What the walk of :mod:`login_discover` uses: the tab, navigation, URL read, host
+    gate and landing note, looked up at call time."""
     return login_discover.Ops(
         tab,
         lambda url: _navigate(tab, url),
@@ -615,6 +610,7 @@ def ops(
         lambda url: land(hosts, url),
         _at,
         site,
+        account=account,
     )
 
 
@@ -628,19 +624,19 @@ async def _find_form(
 ) -> login_discover.Found | tuple[str, str]:
     """The page that shows the sign-in form, or the outcome that ends the login.
 
-    Most specific first. An entry's own ``login_url`` is opened first, exactly as it
-    always was. When it shows no form AND the root of that URL's own host may be typed
-    on by the entry's host list (no entry is widened), that page is walked next
-    (:func:`login_discover.discover`), so a sign-in page that moved is found again; if
-    that finds nothing the login URL's own outcome stands. An entry with no
-    ``login_url`` goes straight to the walk from its site's home page.
+    An entry's own ``login_url`` is opened first. When it shows no form AND the root of
+    that URL's own host may be typed on by the entry's host list (no entry is widened),
+    that page is walked next (:func:`login_discover.discover`), so a sign-in page that
+    moved is found again; if that finds nothing the login URL's own outcome stands. An
+    entry with no ``login_url`` goes straight to the walk from its site's home page.
 
-    One convention for "the page shows no form": the ``needs_user`` outcome, for both
-    kinds of entry (a person must give the page). A ``ToolError`` is a refusal or a
-    failure of the machinery, never a page that was merely not what was hoped."""
+    "The page shows no form" is the ``needs_user`` outcome for both kinds of entry. A
+    ``ToolError`` is a refusal or a failure of the machinery, never a page that was
+    merely not what was hoped."""
     login_url = entry.get("login_url")
     site = str(entry.get("site") or urllib.parse.urlsplit(str(login_url)).hostname)
     stopped: tuple[str, str] | None = None
+    account = login_picker.account_of(entry)  # the address a page may list as its own
     if login_url is not None:
         _at("loading the login page")
         error = await _navigate(tab, str(login_url))
@@ -664,6 +660,11 @@ async def _find_form(
             if not await _navigate(tab, str(login_url)):
                 more = max(RELOAD_WAIT_S, FIELD_WAIT_S - waited)
                 state, url = await _wait_for(tab, more, login_form.strong_form)
+        if not _has_form(state, url) and await login_discover.pick(
+            ops(tab, hosts, site=site, account=account),
+            login_discover.trusted_hosts(site),
+        ):  # a page that lists the accounts it remembers: this login's own
+            state, url = await _wait_for(tab, RELOAD_WAIT_S, login_form.strong_form)
         if _has_form(state, url):
             return login_discover.Found(state, url, str(login_url))
         stopped = await _no_form(tab, hosts, str(login_url), url)
@@ -677,7 +678,9 @@ async def _find_form(
     if login_url is None:
         trusted |= frozenset(hosts)
     began = time.monotonic()
-    signed, walk = await login_session.already(ops(tab, hosts, site=site), home)
+    signed, walk = await login_session.already(
+        ops(tab, hosts, site=site, account=account), home
+    )
     if signed:
         return "already_logged_in", signed  # a session: no sign-in link is followed
     budget = login_session.remaining(budget, began)  # the look is part of the walk
@@ -851,15 +854,10 @@ def _moved_on(url: str, hosts: list[str], login_url: str) -> bool:
 async def _type_into(
     tab: Tab, kind: str, text: object, hosts: list[str]
 ) -> login_frames.Field | None:
-    """Type ``text`` into the visible ``kind`` field, after three checks, each read
-    from the browser (never from page script): the field's own frame is on a login
-    host, the TOP frame is too (a login host's page framed inside another site is
-    not typed into), and the form around the field submits to a login host.
-
-    The field (the very element the gate judged and the keys went to) when it then
-    holds as many characters as were typed. A dropped key would otherwise submit a
-    WRONG username or password, which the site rejects and the vault then FREEZES a
-    good entry for; ``None`` ends the login as ``needs_user`` with nothing submitted."""
+    """Type ``text`` into the visible ``kind`` field once the browser (never page
+    script) says its frame, the TOP frame and the form's target are on a login host.
+    The field the keys went to when the read-back holds what was typed, else ``None``
+    (``needs_user``): a dropped key would submit a WRONG password and FREEZE it."""
     _at(f"looking for the {kind} field")
     await debug_port_guard.verify_clean(tab.browser)
     found = await login_form.find_field(tab, kind)
@@ -876,16 +874,16 @@ async def _type_into(
         login_trace.typed_username(value)
     await login_frames.type_checked(tab, element, value, KEY_DELAY_S, kind)
     _at(f"reading back the {kind}")
-    return element if await login_frames.holds(tab, element, len(value), kind) else None
+    held = await login_frames.holds_typed(tab, element, value, kind)
+    return element if held else None
 
 
 async def _snapshot(
     tab: Tab, hosts: list[str]
 ) -> tuple[dict[str, bool], str, str | None]:
     """``(probe, main URL, loader id)`` of ONE document, a form only counting in the
-    page itself or a frame on the login's hosts: the loader id is read before
-    and after the probe, and is ``None`` when they differ (a navigation committed
-    between the reads, so the probe may describe the page that was just left)."""
+    page itself or a frame on the login's hosts: the loader id is ``None`` when it
+    differs before and after the probe (a navigation committed between the reads)."""
     _url, first = await _main(tab)
     state = await login_form.probe(tab, allowed=lambda url: origin_allowed(url, hosts))
     login_trace.fields(state)
@@ -905,6 +903,7 @@ async def _outcome(
     deadline = time.monotonic() + OUTCOME_WAIT_S
     settled = 0
     watch = login_step.Watch(_REJECT_POLLS, _REJECT_SETTLE_S)
+    after = login_after.Reader(tab)
     typed_at = baseline.at or baseline.login_url
     while True:
         state, url, loader = await _snapshot(tab, hosts)
@@ -919,9 +918,11 @@ async def _outcome(
             if state["password"]:
                 settled = 0
                 if said := watch.read(typed_at, url, state, baseline.error, reloaded):
-                    return said  # a step is never a freeze (:mod:`login_step`)
+                    return await after.refine(said)  # a step is never a freeze
             elif state["username"] and reloaded:
                 return "needs_user", "the page went back to its first step"
+            elif said := await after.poll(state):
+                return said  # a code, a puzzle or an answer is asked for (login_after)
             elif _left(url, hosts) or reloaded:
                 watch.reset()
                 settled += 1
@@ -943,12 +944,10 @@ async def _verdict(
 
     ONE rule for every kind of entry (:func:`_confirm`): the site's own home page,
     opened afresh, must stay on the entry's hosts, settle, and show no form and no
-    "sign in". A cookie alone proves nothing (sites set one on every response, a
-    "locked" page included), and neither does being sent to another page or host
-    (a sign-in URL is redirected for reasons other than a session). What comes first
-    is only a reason to ask: a cookie for the login hosts that is new or changed
-    since before Enter, or the page leaving them (their cookies are not ours to
-    read)."""
+    "sign in". A cookie alone proves nothing, and neither does being sent to another
+    page or host; they are only a reason to ask. A home page that still offers "Sign
+    in" to a signed-in person is asked about the page the login ENDED on instead
+    (:func:`login_after.landed`, then the same question of that page)."""
     left = _left(url, hosts)
     if not left:
         now = await login_evidence.session_marks(
@@ -966,7 +965,15 @@ async def _verdict(
     home = baseline.home or login_home.root(baseline.login_url if left else url)
     seen = "" if left else await login_home.seen(tab, hosts, url)
     lead = "the page left the login's hosts" if left else "a cookie was set"
-    return await _confirm(tab, hosts, home, lead, seen)
+    typed_at = baseline.at or baseline.login_url
+    # asked before _confirm moves the tab off the page the login ended on
+    ok, said = (False, "") if left else await login_after.landed(tab, url, typed_at)
+    answer = await _confirm(tab, hosts, home, lead, seen)
+    if answer[0] == "logged_in":
+        return answer
+    if ok and await login_discover.signed_in(ops(tab, hosts, url), url) is None:
+        return "logged_in", login_home.landed(_LABEL.get(), url)
+    return answer[0], answer[1] + said
 
 
 async def _confirm(
@@ -976,12 +983,10 @@ async def _confirm(
     lead: str = "a cookie was set",
     seen: str = "",
 ) -> tuple[str, str]:
-    """Was the sign-in taken? Ask ``home`` (:func:`login_discover.signed_in`): it must
-    be on the entry's hosts, settle, and show neither a form nor a "sign in". Anything
-    but that clear answer is ``needs_user`` with the reason, never a guessed
-    ``logged_in``; it also names the command that points the entry at the page that
-    does show the account (:func:`login_home.advice`, ``seen`` a page this run saw
-    signing out)."""
+    """Was the sign-in taken? Ask ``home`` (:func:`login_discover.signed_in`): on the
+    entry's hosts, settled, with neither a form nor a "sign in". Anything but that
+    clear answer is ``needs_user`` with the reason, and the command that points the
+    entry at the page that does show the account (:func:`login_home.advice`)."""
     why = await login_discover.signed_in(ops(tab, hosts, home), home)
     if why is not None:
         detail = f"{lead}, but {why}; look at it"

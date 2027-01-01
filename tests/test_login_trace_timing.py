@@ -220,7 +220,8 @@ def test_a_hidden_block_with_no_clock_leaves_none_behind(monkeypatch):
     before = secret_clock.now()
     with secret_clock.hidden():
         offset[0] += 5
-    assert secret_clock.now() - before >= 5
+    # 4.99, not 5: the two readings are floats, and CI read 1024.8899999999999 - 1019.89.
+    assert secret_clock.now() - before >= 4.99
     assert secret_clock._CLOCK.get() is None
 
 
@@ -292,4 +293,5 @@ async def test_one_login_typing_does_not_shorten_another_logins_times(monkeypatc
 
     await asyncio.gather(typist(), bystander())
     assert seen["typist"] < BOUND_MS
-    assert seen["bystander"] >= 5000
+    # 4999 was read once on CI: the two clock reads differ by a float short of 5 s.
+    assert seen["bystander"] >= 4990

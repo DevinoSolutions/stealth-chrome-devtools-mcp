@@ -1,4 +1,4 @@
-"""``stealthy login bind`` and ``export`` (T-22092): the vault's second factor.
+"""``stealthy login bind``, ``export``, ``destroy`` (T-22092): the second factor.
 
 A vault made by ``init`` is tied to this OS account when the machine has a key
 store (``embedded.device_key``): its key needs the passphrase AND a secret the
@@ -8,9 +8,14 @@ from that, and live here because ``cli_login`` is at its line cap:
 - ``bind`` ties an existing passphrase-only vault (one made before 2.1.70, or
   one carried here by ``export``) to this account.
 - ``export FILE`` writes a passphrase-only copy, the one thing that can be
-  opened on another machine, after an OS reinstall or by another account.
+  opened on another machine, after an OS reinstall or by another account. Only the
+  ENCRYPTED copy is ever written.
+- ``destroy`` deletes the vault and forgets the key store item it named (here with
+  the other two: all three end with the second factor). It needs no passphrase; it asks
+  you to type DESTROY at a terminal, and ``--yes`` is the answer when there is none.
 
-Both ask for the passphrase at a terminal, and neither prints a secret. The key
+``bind`` and ``export`` ask for the passphrase, at a terminal or on stdin with
+``--passphrase-stdin`` (``cli_login_passphrase``), and none prints a secret. The key
 changes on ``bind``, so every backend is locked and ``unlock`` is asked for again.
 
 Module scope imports only the standard library, as ``cli_login`` does.
@@ -43,14 +48,25 @@ def add_verbs(verb: Callable[[str, str], argparse.ArgumentParser]) -> None:
     verb(
         "bind",
         "tie the vault to this OS account, so a copy of the file cannot be opened "
-        "on another machine (a terminal only)",
+        "on another machine (the passphrase: a terminal or --passphrase-stdin)",
     )
     export = verb(
         "export",
         "write a passphrase-only copy to carry to another machine or keep before "
-        "an OS reinstall (a terminal only)",
+        "an OS reinstall (the passphrase: a terminal or --passphrase-stdin)",
     )
     export.add_argument("file", help="where to write the copy; must not exist")
+    destroy = verb(
+        "destroy",
+        "delete the vault and every stored login (asks you to type DESTROY; --yes "
+        "answers for you); turns vault mode off, so the tools it restricts work again",
+    )
+    destroy.add_argument(
+        "--yes",
+        action="store_true",
+        help="delete without asking you to type DESTROY (the only way with no "
+        "terminal; without it and without a terminal nothing is deleted)",
+    )
 
 
 def describe(document: Document) -> str:
@@ -133,10 +149,10 @@ def forget_unused(header: Document) -> None:
 def _reopen(document: Document) -> tuple[str, dict[str, dict[str, object]]]:
     """``(passphrase, entries)``: both commands re-derive a key under a new
     header, so they need the passphrase itself and not only the old key."""
-    from stealth_chrome_devtools_mcp.cli_login import _hidden, _RefusedError
+    from stealth_chrome_devtools_mcp.cli_login import _passphrase, _RefusedError
     from stealth_chrome_devtools_mcp.embedded import vault_crypto
 
-    passphrase = _hidden("vault passphrase: ")
+    passphrase = _passphrase("vault passphrase: ")
     try:
         plaintext = vault_crypto.open_sealed(
             vault_crypto.derive_key(passphrase, document), document
@@ -239,8 +255,59 @@ def cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_destroy(args: argparse.Namespace) -> int:
+    from stealth_chrome_devtools_mcp.cli_login import (
+        _lock_everywhere,
+        _RefusedError,
+        _require_terminal,
+        _store,
+    )
+    from stealth_chrome_devtools_mcp.embedded import vault_mode
+
+    yes = getattr(args, "yes", False)
+    if not yes:
+        _require_terminal("destroy")  # the question is typed at a terminal
+    path = _store().VAULT_PATH
+    if not vault_mode.vault_exists():
+        raise _RefusedError("there is no vault to delete")
+    if path.is_dir() and not path.is_symlink():
+        raise _RefusedError(
+            f"{path} is a directory, not a vault file",
+            hint="remove it yourself; vault mode stays on while anything is there",
+        )
+    print(
+        cli_style.warn(
+            f"this deletes {path} and every login in it (the audit log stays), and "
+            "turns vault mode off in every backend"
+        )
+    )
+    if not yes and input("type DESTROY to go on: ").strip() != "DESTROY":
+        raise _RefusedError("nothing was deleted")
+    warnings = _lock_everywhere()  # drop every key a backend still holds, first
+    forget = forgetter()
+    try:
+        path.unlink()
+    except OSError as exc:
+        raise _RefusedError(
+            f"could not delete {path} ({exc.strerror or type(exc).__name__}); "
+            "vault mode stays on"
+        ) from None
+    forget()
+    for warning in warnings:
+        print(
+            cli_style.warn(
+                f"warning: {warning}; it may still hold the key until it restarts",
+                sys.stderr,
+            ),
+            file=sys.stderr,
+        )
+    print(cli_style.ok("deleted the vault"))
+    return 0
+
+
 #: Verb name -> body, merged into ``cli_login``'s command table.
 COMMANDS: dict[str, Callable[[argparse.Namespace], int]] = {
     "bind": cmd_bind,
     "export": cmd_export,
+    "destroy": cmd_destroy,
 }

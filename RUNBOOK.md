@@ -520,7 +520,7 @@ Things worth knowing:
 
 ### Recover from a locked or frozen login vault (T-19366)
 
-- **`list_logins` / `login` say the vault is locked.** The key lives only in the running backend's memory, so every backend restart and every expired `unlock --for` locks it. A person runs `stealthy login unlock [--for 8h]` at a terminal (it refuses a pipe or a script, by design). `stealthy login status` says whether the backend holds it; exit 3 means no backend is running, and any `stealthy` tool call starts one.
+- **`list_logins` / `login` say the vault is locked.** The key lives only in the running backend's memory, so every backend restart and every expired `unlock --for` locks it. Run `stealthy login unlock [--for 8h]` at a terminal, or with no terminal `printf '%s\n' "$PASSPHRASE" | stealthy login unlock [--for 8h] --passphrase-stdin` (without the flag a pipe or a script is refused at once, naming it; the passphrase is the first line of stdin, read once, never an argument or an environment variable). `stealthy login status` says whether the backend holds it; exit 3 means no backend is running, and any `stealthy` tool call starts one.
 - **A login is `frozen`.** The site refused its password once, and the vault will not retry it into an account lockout. Fix the password where the site keeps it, then `stealthy login edit LABEL --password-stdin` (or, with the vault unlocked, the `edit_login` tool: an agent can do it, no terminal needed); any `edit` clears the frozen state. `stealthy login list` shows which entries are frozen and since when.
 - **`login` refuses the browser.** It was started with a proxy or with `--host-resolver-rules`, `--host-rules`, `--ignore-certificate-errors`, `--ignore-certificate-errors-spki-list`, `--allow-insecure-localhost`, `--unsafely-treat-insecure-origin-as-secure` or `--proxy-server`: with those the host check proves nothing. Spawn a browser without them.
 - **"a vault login is running in this browser".** Every tool is refused on the login's tab, and `execute_cdp_command` / `switch_tab` on the whole browser, while a login runs (at most about 30 s). Retry when it finishes.
@@ -829,6 +829,33 @@ leaves the other shims (`stealthy.exe`, `stealth-chrome-devtools.exe`) deleted f
 Copy the missing `.exe` shims from `%APPDATA%/uv/tools/stealth-chrome-devtools-mcp/Scripts`
 into `~/.local/bin`, then check `stealthy --version`. Or close the Claude Code
 sessions that hold the proxy first and re-run the upgrade.
+
+### `stealthy.exe` over SSH on Windows: "untrusted mount point"
+
+Run from an SSH session (Windows OpenSSH), `stealthy.exe` can fail with `did not find
+executable at ...\uv\python\cpython-3.13-windows-x86_64-none\python.exe: The path
+cannot be traversed because it contains an untrusted mount point`. It is uv's launcher
+(the `.exe` shim is a uv trampoline), not this package: a tool installed with a bare
+`--python 3.13` (or none) has a venv whose interpreter is reached through uv's
+*minor-version directory* (`cpython-3.13-...`, a junction), and an SSH logon is refused
+when it crosses a junction (Windows error 448). The same command works at the desktop.
+
+The route that works is a venv whose interpreter is a real path. uv links a venv to the
+junction only when the Python was not asked for by patch version; a venv created with an
+explicit patch version points at the patch directory (uv's concept page, "Minor version
+directories", says such a venv is not transparently upgraded). Read the patch version
+from `uv python list --only-installed`, install with it, and check where the tool's venv
+points:
+
+```powershell
+uv tool install --python 3.13.18 stealth-chrome-devtools-mcp==<version>
+Get-Content $env:APPDATA\uv\tools\stealth-chrome-devtools-mcp\pyvenv.cfg | Select-String '^home'
+```
+
+`home` must name `cpython-3.13.18-...`, not `cpython-3.13-...`. Checked with `uv venv
+--python 3.13.18` on uv 0.9.29 (its `pyvenv.cfg` `home` is the patch directory); the same
+flag on `uv tool install` was not run for this note. A venv pinned to a patch version
+stays on it until you reinstall with a newer one.
 
 ### Headed spawn fails: "cannot display a window"
 

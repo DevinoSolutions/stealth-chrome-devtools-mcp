@@ -13,7 +13,11 @@ from __future__ import annotations
 
 import asyncio
 
-from stealth_chrome_devtools_mcp.embedded import browser_cmdline, browser_trust
+from stealth_chrome_devtools_mcp.embedded import (
+    browser_cmdline,
+    browser_trust,
+    debug_port_guard,
+)
 from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 #: A live Linux Chrome reads an EMPTY argv for a moment while its launcher execs.
@@ -53,3 +57,24 @@ async def check(options: object, browser: object) -> None:
     )
     if reason:
         raise ToolError(reason)
+
+
+def guard_down(instance_id: str) -> str:
+    """:data:`debug_port_guard.GUARD_DOWN` and what to do about it, for the browser
+    ``instance_id``: a browser cannot be given a guard once it is running (it was
+    started before the vault existed, or its guard's connection dropped), so it is
+    closed and a new one spawned. The sentence still opens with ``GUARD_DOWN`` and names
+    the browser, so the cause code stays ``browser_not_ready``."""
+    return (
+        f"{debug_port_guard.GUARD_DOWN}. A browser cannot be given a guard once it "
+        f"is running: close this one (close_instance, instance_id {instance_id}) and "
+        "spawn a new one (spawn_browser, with the same session= if it was a named "
+        "session), then run the login in that"
+    )
+
+
+def advise(error: ToolError, instance_id: str) -> None:
+    """Make ``error`` say what to do, when it is the guard's refusal (a refusal of
+    anything else is left as it was)."""
+    if error.args == (debug_port_guard.GUARD_DOWN,):
+        error.args = (guard_down(instance_id),)

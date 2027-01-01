@@ -135,7 +135,7 @@ def test_the_password_can_come_from_stdin(term):
     init(term)
     code = term.run(
         "add", "amazon.ca", "--user", USER, "--password-stdin",
-        hidden=[PASSPHRASE], stdin=FakeStdin(PASSWORD + "\n"),
+        hidden=[PASSPHRASE], stdin=FakeStdin(PASSWORD + "\n", tty=False),
     )  # fmt: skip
     assert code == 0
     assert decrypted()["amazon"]["password"] == PASSWORD

@@ -131,7 +131,7 @@ def allow_command(label: str, hosts: list[str], host: str) -> str:
     ``login pin``). ``--host`` REPLACES the allowed hosts, so the current ones are named
     too (a site-only login's are its site, ``www.`` and what a person recorded). Every
     piece is checked shell-safe first (:data:`SAFE_HOST`; a label is a vault label): a
-    page that is not gets the bare command, which a person completes at a terminal.
+    page that is not gets the bare command, which its reader completes.
     ``host`` may be :data:`ANY_HOST`: the same additive form, for a host to be named."""
     named = f"stealthy login edit {label or 'LABEL'}"
     allowed = hosts if host == ANY_HOST else [*hosts, host]

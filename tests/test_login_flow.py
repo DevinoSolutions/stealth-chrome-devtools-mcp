@@ -591,11 +591,13 @@ async def test_a_home_url_names_the_page_that_shows_the_session(site, tmp_path):
     assert site.posts == [{"path": "/login", "username": USER, "password": RIGHT}]
 
 
-async def test_without_a_home_url_the_same_site_is_needs_user_and_says_how_to_fix_it(
+async def test_without_a_home_url_the_page_the_login_ended_on_is_asked_and_named(
     site, tmp_path
 ):
-    """The other half, and the hint: the page this run landed on after submit shows a
-    sign-out control, so the answer names it (path only, no query) as the page to give."""
+    """The home page never shows the session, but the page this run landed on after
+    submit is another page of the site with a sign-out control and no form: it is the
+    session (the same question a home page is asked), and the answer names it (path
+    only, no query) as the page to give. Before 2.1.82 this was ``needs_user``."""
     site.home_html = ROOT_NEVER_SHOWS_THE_SESSION
     site.landing_html = (
         '<html><body>Welcome <a href="/sign-out">Sign out</a></body></html>'
@@ -603,10 +605,9 @@ async def test_without_a_home_url_the_same_site_is_needs_user_and_says_how_to_fi
     unlocked_vault({"work": _entry(site)})
     async with _browser(tmp_path) as iid:
         result = await _run(iid)
-        assert result["outcome"] == "needs_user", result
-        assert result["cause"] == "not_confirmed", result
+        assert result["outcome"] == "logged_in", result
+        assert result["cause"] == "signed_in", result
         detail = result["detail"]
-        assert "The sign-in may have worked" in detail, detail
         assert f"stealthy login edit work --home-url {site.url('/home')}" in detail, (
             detail
         )

@@ -90,6 +90,11 @@ def _place(url: str) -> tuple[str, str]:
     return host, path.rstrip("/")
 
 
+def same_place(one: str, other: str) -> bool:
+    """Whether two addresses are the same host and path (:func:`_place`)."""
+    return _place(one) == _place(other)
+
+
 def new_step(typed_at: str, url: str, shows_username: bool, new_error: bool) -> bool:
     """Whether the password input at ``url`` is NOT clearly the form that was typed on
     (``typed_at``): another host or path, no username field (that is the full sign-in

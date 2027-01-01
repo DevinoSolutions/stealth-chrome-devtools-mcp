@@ -48,7 +48,7 @@ OTHER = "Ot" + secrets.token_urlsafe(12)
 USER = "writer@example.test"
 TOKEN = "t" * 43
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
-LOCKED = "a person must run `stealthy login unlock`"
+LOCKED = "`stealthy login unlock --passphrase-stdin`"
 
 
 @pytest.fixture(autouse=True)
