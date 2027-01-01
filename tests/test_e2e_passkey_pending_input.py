@@ -15,10 +15,19 @@ ours that makes a pending request swallow input turns them red; they are evidenc
 about the fixture's Chrome, not a proof about amazon.ca (where the request, the
 account and the passkey sheet are Amazon's and a person's).
 
+CI on 2.1.82 (Chrome 159, first run of these nodes off Windows) read two differences:
+on Linux and macOS a MODAL request's sheet takes the keyboard, so no key reaches the
+page and ``type_text`` says so ("did not arrive") instead of returning True; and on
+macOS the conditional request ends ``rejected:OperationError`` once the passkey button
+starts a second one. The modal node therefore pins, off Windows, that the tool either
+delivers the keys or refuses in those words, never a silent True with an empty field.
+
 The fixture must be reached as ``localhost`` (an IP is not a valid WebAuthn rpId).
 """
 
 from __future__ import annotations
+
+import sys
 
 import pytest
 
@@ -31,6 +40,7 @@ from e2e_helpers import (
     warmup_once,
 )
 from stealth_chrome_devtools_mcp.embedded import display_context
+from stealth_chrome_devtools_mcp.embedded.tool_errors import ToolError
 
 pytestmark = [
     integration_pytestmark(),
@@ -66,12 +76,19 @@ async def test_keys_and_clicks_arrive_while_a_passkey_request_is_pending(
     try:
         expected = "none" if mode == "plain" else "pending"
         assert await eval_js(iid, "window.__webauthn") == expected
-        assert (
-            await get_fn("type_text")(
+        try:
+            typed = await get_fn("type_text")(
                 instance_id=iid, selector="#ap_password", text=SECRET
             )
-            is True
-        )
+        except ToolError as error:
+            # The sheet of a modal request holds the keyboard on Linux and macOS.
+            if mode != "modal" or sys.platform == "win32":
+                raise
+            assert "did not arrive" in str(error)
+            value = await eval_js(iid, "document.getElementById('ap_password').value")
+            assert value == ""
+            return
+        assert typed is True
         assert (
             await eval_js(iid, "document.getElementById('ap_password').value") == SECRET
         )
@@ -87,7 +104,12 @@ async def test_keys_and_clicks_arrive_while_a_passkey_request_is_pending(
         } <= seen
         assert (
             await eval_js(iid, "window.__webauthn")
-            in {"pending", "rejected:NotAllowedError", "resolved"}
+            in {
+                "pending",
+                "rejected:NotAllowedError",
+                "rejected:OperationError",
+                "resolved",
+            }
             or mode == "plain"
         )
     finally:
