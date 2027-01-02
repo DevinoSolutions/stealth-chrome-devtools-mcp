@@ -227,9 +227,12 @@ async def test_arming_the_probe_twice_leaves_one_listener(
             }};
             try {{
                 const arm = ({arm}), read = ({read});
+                // Only what ARMING adds: the captcha watcher keeps its own
+                // registry in this world and may have scanned the page first.
+                const before = Object.getOwnPropertyNames(window);
                 arm(document.body);
                 const named = Object.getOwnPropertyNames(window)
-                    .filter((n) => n.indexOf('stealth') !== -1);
+                    .filter((n) => before.indexOf(n) === -1);
                 arm(document.body);
                 read(document.body);
                 window.dispatchEvent(new MouseEvent('mousemove'));
